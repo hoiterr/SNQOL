@@ -1,0 +1,467 @@
+{
+ "generated": "2026-12-01T15:33:12Z",
+ "levels": {
+  "level_ru_02_01_crop": {
+   "mapX": 1008.0,
+   "mapZ": 2016.0,
+   "region": "ru_02",
+   "tasks": 12,
+   "zones": 75
+  },
+  "level_ru_02_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_02",
+   "tasks": 18,
+   "zones": 99
+  },
+  "level_ru_02_03": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "ru_02",
+   "tasks": 11,
+   "zones": 59
+  },
+  "level_ru_02_04": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "ru_02",
+   "tasks": 9,
+   "zones": 47
+  },
+  "level_ru_03_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_03",
+   "tasks": 22,
+   "zones": 135
+  },
+  "level_ru_03_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_03",
+   "tasks": 19,
+   "zones": 98
+  },
+  "level_ru_04_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_04",
+   "tasks": 20,
+   "zones": 99
+  },
+  "level_ru_04_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_04",
+   "tasks": 22,
+   "zones": 89
+  },
+  "level_ru_04_03": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_04",
+   "tasks": 13,
+   "zones": 57
+  },
+  "level_ru_04_04": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_04",
+   "tasks": 19,
+   "zones": 124
+  },
+  "level_ru_05_01": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "ru_05",
+   "tasks": 11,
+   "zones": 81
+  },
+  "level_ru_05_02": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "ru_05",
+   "tasks": 8,
+   "zones": 58
+  },
+  "level_ru_08_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_08",
+   "tasks": 22,
+   "zones": 143
+  },
+  "level_ru_08_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_08",
+   "tasks": 12,
+   "zones": 106
+  },
+  "level_ru_08_03": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_08",
+   "tasks": 15,
+   "zones": 105
+  },
+  "level_ru_08_04": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_08",
+   "tasks": 13,
+   "zones": 82
+  },
+  "level_ru_13_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_13",
+   "tasks": 28,
+   "zones": 216
+  },
+  "level_ru_17_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_17",
+   "tasks": 21,
+   "zones": 182
+  },
+  "level_ru_17_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "ru_17",
+   "tasks": 17,
+   "zones": 216
+  },
+  "level_trial_01_01": {
+   "mapX": 480.0,
+   "mapZ": 480.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 6
+  },
+  "level_trial_01_02": {
+   "mapX": 768.0,
+   "mapZ": 768.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 5
+  },
+  "level_trial_02_01": {
+   "mapX": 480.0,
+   "mapZ": 480.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 7
+  },
+  "level_trial_02_02": {
+   "mapX": 528.0,
+   "mapZ": 528.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 6
+  },
+  "level_trial_03_01": {
+   "mapX": 480.0,
+   "mapZ": 480.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 8
+  },
+  "level_trial_03_02": {
+   "mapX": 720.0,
+   "mapZ": 960.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 6
+  },
+  "level_trial_03_03": {
+   "mapX": 768.0,
+   "mapZ": 1008.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 6
+  },
+  "level_trial_04_01": {
+   "mapX": 576.0,
+   "mapZ": 576.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 8
+  },
+  "level_trial_04_02": {
+   "mapX": 1344.0,
+   "mapZ": 1344.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 3
+  },
+  "level_trial_05_01": {
+   "mapX": 864.0,
+   "mapZ": 864.0,
+   "region": "trials",
+   "tasks": 1,
+   "zones": 6
+  },
+  "level_us_01_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_01",
+   "tasks": 20,
+   "zones": 101
+  },
+  "level_us_01_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_01",
+   "tasks": 21,
+   "zones": 106
+  },
+  "level_us_01_03": {
+   "mapX": 2016.0,
+   "mapZ": 1008.0,
+   "region": "us_01",
+   "tasks": 11,
+   "zones": 73
+  },
+  "level_us_01_04_new": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "us_01",
+   "tasks": 10,
+   "zones": 52
+  },
+  "level_us_02_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_02",
+   "tasks": 21,
+   "zones": 118
+  },
+  "level_us_02_02_new": {
+   "mapX": 1008.0,
+   "mapZ": 1008.0,
+   "region": "us_02",
+   "tasks": 7,
+   "zones": 62
+  },
+  "level_us_02_03_new": {
+   "mapX": 1344.0,
+   "mapZ": 2016.0,
+   "region": "us_02",
+   "tasks": 10,
+   "zones": 81
+  },
+  "level_us_02_04_new": {
+   "mapX": 1344.0,
+   "mapZ": 1104.0,
+   "region": "us_02",
+   "tasks": 9,
+   "zones": 47
+  },
+  "level_us_03_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_03",
+   "tasks": 18,
+   "zones": 174
+  },
+  "level_us_03_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_03",
+   "tasks": 17,
+   "zones": 159
+  },
+  "level_us_04_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_04",
+   "tasks": 23,
+   "zones": 215
+  },
+  "level_us_04_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_04",
+   "tasks": 19,
+   "zones": 159
+  },
+  "level_us_06_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_06",
+   "tasks": 16,
+   "zones": 125
+  },
+  "level_us_06_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_06",
+   "tasks": 17,
+   "zones": 130
+  },
+  "level_us_07_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_07",
+   "tasks": 19,
+   "zones": 162
+  },
+  "level_us_09_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_09",
+   "tasks": 17,
+   "zones": 134
+  },
+  "level_us_09_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_09",
+   "tasks": 16,
+   "zones": 131
+  },
+  "level_us_10_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_10",
+   "tasks": 23,
+   "zones": 157
+  },
+  "level_us_10_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_10",
+   "tasks": 16,
+   "zones": 84
+  },
+  "level_us_11_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_11",
+   "tasks": 17,
+   "zones": 137
+  },
+  "level_us_11_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_11",
+   "tasks": 15,
+   "zones": 111
+  },
+  "level_us_12_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_12",
+   "tasks": 12,
+   "zones": 123
+  },
+  "level_us_12_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_12",
+   "tasks": 14,
+   "zones": 122
+  },
+  "level_us_12_03": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_12",
+   "tasks": 15,
+   "zones": 94
+  },
+  "level_us_12_04": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_12",
+   "tasks": 15,
+   "zones": 117
+  },
+  "level_us_14_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_14",
+   "tasks": 15,
+   "zones": 163
+  },
+  "level_us_14_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_14",
+   "tasks": 18,
+   "zones": 145
+  },
+  "level_us_15_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_15",
+   "tasks": 19,
+   "zones": 134
+  },
+  "level_us_15_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_15",
+   "tasks": 13,
+   "zones": 139
+  },
+  "level_us_16_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_16",
+   "tasks": 17,
+   "zones": 168
+  },
+  "level_us_16_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_16",
+   "tasks": 14,
+   "zones": 157
+  },
+  "level_us_16_03": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_16",
+   "tasks": 15,
+   "zones": 152
+  },
+  "level_us_18_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_18",
+   "tasks": 20,
+   "zones": 170
+  },
+  "level_us_18_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_18",
+   "tasks": 18,
+   "zones": 228
+  },
+  "level_us_19_01": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_19",
+   "tasks": 17,
+   "zones": 166
+  },
+  "level_us_19_02": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_19",
+   "tasks": 17,
+   "zones": 189
+  },
+  "level_us_19_03": {
+   "mapX": 2016.0,
+   "mapZ": 2016.0,
+   "region": "us_19",
+   "tasks": 17,
+   "zones": 154
+  }
+ }
+}

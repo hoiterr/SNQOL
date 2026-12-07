@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: MIT
+// Spatial quest & cargo logistics engine (pure C++20, platform-independent).
+#pragma once
+
+#include "progression.h"
+#include "road_graph.h"
+#include "types.h"
+
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+enum class QuestStatus {
+    Tracked,
+    Active,
+    Contract,
+    Discovered,
+    Unaccepted,
+};
+
+struct PinCargoItem {
+    std::string cargoId;
+    std::string cargoName;
+    int remaining = 0;
+    int aim = 0;
+    int slots = 1;  // per unit; -1 = log carrier
+    int actionId = 0;
+};
+
+struct OpenPin {
+    std::string questId;
+    std::string questTitle;
+    std::string questKind;
+    std::string infraTag;
+    QuestStatus status = QuestStatus::Unaccepted;
+    std::string zoneId;
+    std::string zoneName;
+    std::string giverZoneId;
+    float x = 0.0f;
+    float z = 0.0f;
+    float dist = 0.0f;
+    float relAngleRad = 0.0f;  // 0 = ahead, +pi/2 = right, -pi/2 = left
+    std::vector<PinCargoItem> cargos;
+    int totalSlots = 0;
+    bool hasLogs = false;
+    std::string nonCargoSummary;
+    bool sharesTrackedCargo = false;
+    bool onRoute = false;
+    float detourMeters = 0.0f;
+    int rewardMoney = 0;
+    int rewardExp = 0;
+};
+
+struct TrackedCargoRow {
+    std::string cargoId;
+    std::string cargoName;
+    std::string dropoffZoneId;
+    std::string dropoffZoneName;
+    int cur = 0;
+    int aim = 0;
+    int slots = 1;  // per unit; -1 = log carrier
+    bool hasLocalSource = false;
+    bool sourceIsCraft = false;
+    std::string craftRecipeHint;
+    std::string sourceZoneId;
+    std::string sourceZoneName;
+    float sourceX = 0.0f;
+    float sourceZ = 0.0f;
+    float sourceDist = 0.0f;
+    float sourceRelAngle = 0.0f;
+    int sourceStock = -1;  // -1 = unlimited
+    std::string unlockQuestTitle;
+    std::string remoteMapName;
+    std::string remoteZoneName;
+    bool hasGateway = false;
+    std::string gatewayZoneName;
+    float gatewayX = 0.0f;
+    float gatewayZ = 0.0f;
+    float gatewayDist = 0.0f;
+    float gatewayRelAngle = 0.0f;
+    int otherJobsCount = 0;
+    int otherJobsTotalNeeded = 0;
+    int futureStageNeeded = 0;   // additional units needed in later stages / locked jobs on this map
+    int regionFutureNeeded = 0;  // additional units needed on sibling maps in this region
+    int onTruckPacked = 0;       // units snapped into truck/trailer bed slots
+    int onTruckLoose = 0;        // unpacked / overpacked / crane-held units near truck
+};
+
+struct TrackedJobSummary {
+    bool hasTracked = false;
+    bool onCurrentMap = false;
+    std::string questId;
+    std::string title;
+    std::string kind;
+    std::string infraTag;
+    std::string mapId;
+    std::string mapName;
+    int stageIndex = 0;
+    int stageCount = 0;
+    int blockersDone = 0;
+    int blockersTotal = 0;
+    int totalRemainingSlots = 0;
+    int totalOnTruckUnits = 0;
+    int totalOnTruckLoose = 0;
+    bool hasLogs = false;
+    int capacitySlots = 0;   // truck + trailer slots known this frame
+    int overpackSlots = 0;   // remaining demand beyond capacity
+    int runCount = 1;        // trips needed when overpack is not allowed
+    bool capacityKnown = false;
+    bool trailerAttached = false;
+    bool cargoUnknown = false;
+    bool readyNow = false;          // every remaining unit of this stage is on the truck
+    std::string readyZoneName;      // where to deliver it
+    float readyDist = 0.0f;
+    bool hasTargetZone = false;
+    std::string targetZoneId;
+    std::string targetZoneName;
+    float targetX = 0.0f;
+    float targetZ = 0.0f;
+    float targetDist = 0.0f;
+    float targetRelAngle = 0.0f;
+    std::vector<TrackedCargoRow> cargoRows;
+    std::string fallbackSummary;
+    std::vector<std::string> stageZoneIds;
+};
+
+struct WarehouseMatchJob {
+    std::string questId;
+    std::string questTitle;
+    QuestStatus status = QuestStatus::Unaccepted;
+    std::string cargoId;
+    std::string cargoName;
+    int countNeeded = 0;
+    int slots = 1;
+    std::string dropoffZoneName;
+    float dropoffX = 0.0f;
+    float dropoffZ = 0.0f;
+    float dropoffDist = 0.0f;
+    float dropoffRelAngle = 0.0f;
+    bool onRoute = false;
+};
+
+struct FutureSupplyHint {
+    std::string cargoId;
+    std::string cargoName;
+    int futureCount = 0;
+    int jobCount = 0;
+    int slots = 1;
+};
+
+struct WarehouseAlert {
+    bool active = false;
+    std::string zoneId;
+    std::string zoneName;
+    float dist = 0.0f;
+    float relAngle = 0.0f;
+    float x = 0.0f;
+    float z = 0.0f;
+    std::vector<std::string> suppliedCargoNames;
+    std::vector<WarehouseMatchJob> matches;
+    std::vector<FutureSupplyHint> futureNeeds;
+};
+
+struct GatewayNeed {
+    std::string cargoId;
+    std::string cargoName;
+    int totalNeeded = 0;
+    int jobCount = 0;
+    int slots = 1;
+    bool availableHere = false;
+};
+
+struct GatewayAlert {
+    bool active = false;
+    std::string zoneId;
+    std::string gatewayZoneName;
+    std::string destMapId;
+    std::string destMapName;
+    float x = 0.0f;
+    float z = 0.0f;
+    float dist = 0.0f;
+    float relAngle = 0.0f;
+    std::vector<GatewayNeed> needs;
+};
+
+struct CargoDemandRow {
+    std::string cargoId;
+    std::string cargoName;
+    int totalNeeded = 0;
+    int jobCount = 0;
+    int trackedNeeded = 0;
+    int futureStageNeeded = 0;   // later stages + locked quests on this map
+    std::string futureStageZoneName;  // where that later demand is delivered
+    int futureStageNumber = 0;        // 1-based stage of the earliest later delivery
+    int regionFutureNeeded = 0;  // sibling maps in the same region
+    int slots = 1;
+    bool hasLocalSource = false;
+    bool sourceIsCraft = false;
+    std::string craftRecipeHint;
+    std::string sourceZoneId;
+    std::string sourceZoneName;
+    float sourceDist = 0.0f;
+    int sourceStock = -1;
+    std::string unlockQuestTitle;
+    std::string remoteMapName;
+    std::string remoteZoneName;
+    int onTruck = 0;     // units already carried (packed + loose)
+    int shortfall = 0;   // now + later demand still missing after onTruck
+    bool covered = false;
+};
+
+// One stop's worth of loading: everything the player should take at a single zone to cover
+// current and future demand, so the HUD answers "what do I pick up now" in one line.
+struct LoadPlanItem {
+    std::string cargoId;
+    std::string cargoName;
+    int take = 0;
+    int stock = -1;      // -1 = unlimited
+    int slotsPerUnit = 1;
+    bool forLater = false;
+};
+
+struct LoadPlan {
+    bool valid = false;
+    std::string zoneId;
+    std::string zoneName;
+    float dist = 0.0f;
+    int units = 0;
+    int slots = 0;             // slots actually planned after the cap
+    int requiredSlots = 0;     // slots the full demand needs, before the cap
+    int slotBudget = 0;        // 0 = unlimited; mirrors RoutePlannerState::slotBudget (Alt+S)
+    bool overCapacity = false; // requiredSlots > slotBudget: the truck alone cannot take it
+    bool overpack = false;     // Alt+O: carry the excess loose on top instead of leaving it
+    bool hasLogs = false;      // includes dedicated log-carrier loads (not counted in flatbed slots)
+    std::string trailerName;   // nearest trailer / attach point when overCapacity
+    float trailerDist = 0.0f;
+    std::vector<LoadPlanItem> items;
+};
+
+struct OpenQuestSummary {
+    std::string questId;
+    std::string title;
+    std::string kind;
+    std::string infraTag;
+    QuestStatus status = QuestStatus::Unaccepted;
+    std::string needsSummary;
+    int totalSlots = 0;
+    bool hasLogs = false;
+    float minDist = 0.0f;
+    float relAngle = 0.0f;
+    int rewardMoney = 0;
+    int rewardExp = 0;
+    bool sharesTrackedCargo = false;
+    bool onRoute = false;
+};
+
+enum class TripBadgeKind { GrabHere, SameCargo, Onboard, QuickWin, OnRoute, Infra, Accept, Nearby };
+
+struct TripSuggestion {
+    int rank = 0;  // 1..4
+    std::string key;
+    bool selected = false;
+    std::string questId;
+    std::string questTitle;
+    std::string infraTag;
+    QuestStatus status = QuestStatus::Unaccepted;
+    TripBadgeKind badge = TripBadgeKind::Nearby;
+
+    bool hasPickup = false;
+    bool isVehicleRecovery = false;
+    int stopCount = 1;  // total legs/stops including giver detour, pickups, and multi-visit chain
+    std::string giverZoneId;
+    std::string cargoId;
+    std::string cargoName;
+    int countNeeded = 0;
+    int slots = 0;
+    bool hasLogs = false;
+    bool completesQuest = false;
+    std::string pickupZoneId;
+    std::string pickupZoneName;
+    float pickupX = 0.0f;
+    float pickupZ = 0.0f;
+    float pickupDist = 0.0f;
+    float pickupRelAngle = 0.0f;
+
+    std::string dropoffZoneId;
+    std::string dropoffZoneName;
+    float dropoffX = 0.0f;
+    float dropoffZ = 0.0f;
+    float dropoffDist = 0.0f;
+    float dropoffRelAngle = 0.0f;
+    float haulDist = 0.0f;
+    float totalTripMeters = 0.0f;
+    std::vector<std::string> extraPickupZoneIds;
+    std::vector<std::string> extraVisitZoneIds;
+
+    bool onRoute = false;
+    float detourMeters = 0.0f;
+    bool sharesTrackedCargo = false;
+    bool samePickupWarehouse = false;
+    bool sameDropoff = false;
+    bool isBackhaul = false;
+    bool clearsTrackedDetour = false;
+    bool unlocksTrackedCargo = false;
+    bool detouredBridge = false;
+    std::string avoidedBlockerTitle;
+    std::vector<Vec2> pickupRoadPoints;
+    std::vector<Vec2> haulRoadPoints;
+    std::string actionHint;
+    int score = 0;
+};
+
+enum class RouteStopKind { Pickup, Dropoff, Accept, Visit };
+
+struct RouteStopItem {
+    std::string cargoId;
+    std::string cargoName;
+    int count = 0;
+    int slots = 0;
+    bool hasLogs = false;
+    std::string questId;
+    std::string questTitle;
+    bool isTracked = false;
+    std::string note;  // e.g. "Accept task" or "Deliver truck"
+};
+
+struct RouteStop {
+    int stepNumber = 0;  // 1..N
+    RouteStopKind kind = RouteStopKind::Dropoff;
+    bool completed = false;  // e.g. pickup zone already visited on this trip
+    bool roadRouted = false;
+    bool detouredAroundBlocker = false;
+    std::string avoidedBlockerTitle;
+    std::string visitKey;    // stable (zoneId|cargos) key so new jobs at same zone aren't skipped
+    std::string zoneId;
+    std::string zoneName;
+    float x = 0.0f;
+    float z = 0.0f;
+    float distFromPrev = 0.0f;
+    float distFromPlayer = 0.0f;
+    float relAngleFromPlayer = 0.0f;
+    int deltaSlots = 0;  // +slots on pickup, -slots on dropoff
+    int overpackUnits = 0;  // units beyond the slot budget carried loose on this leg
+    int onTruckUnits = 0;
+    int onTruckLooseUnits = 0;
+    std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
+    std::vector<RouteStopItem> items;
+    std::string headline;  // e.g. "PICK UP @ Lumber Mill"
+    std::string reason;    // why this stop exists: "load for <contract>" / "deliver for <contract>"
+    std::string detail;    // e.g. "Planks x2 [2s] (Tracked) + x1 [1s] (Bridge)"
+};
+
+// A dropoff that the current load cannot satisfy: after earlier stops consume the carried
+// units, the remaining demand needs a reload before it can be delivered.
+struct ReloadHint {
+    std::string zoneName;
+    std::string cargoName;
+    int count = 0;
+};
+
+struct RoutePlan {
+    bool active = false;       // true whenever at least 1 stop exists
+    bool hasBundled = false;   // true when user selected >=1 suggestion or autoBundle added >=1
+    bool autoBundled = false;
+    bool hasRoadDetour = false;
+    std::string detourBlockerTitle;
+    int slotBudget = 4;        // 0 = unlimited
+    int peakSlots = 0;
+    int bundledJobCount = 0;
+    float totalMeters = 0.0f;
+    float savedMeters = 0.0f;   // estimated distance saved vs doing bundled legs separately
+    bool lowFuelForRoute = false;
+    int activeStopIndex = -1;   // first uncompleted stop (0..stops.size()-1)
+    std::vector<RouteStop> stops;
+    std::vector<ReloadHint> reloadNeeded;  // drops the carried load cannot cover
+    int overpackCandidates = 0;       // jobs that fit only if the excess rides loose
+    float overpackTripMeters = 0.0f;  // separate trips those jobs would otherwise cost
+    bool locked = false;              // Alt+L: plan frozen, world scanning suppressed
+};
+
+// Clamps a dropoff's item counts to the units actually carried (consuming them from
+// `carried` in route order). Returns false when nothing at this stop can be delivered;
+// `shortfall` then receives the missing units per cargo id.
+bool ClampDropoffToCarried(std::vector<RouteStopItem>& items,
+                           std::unordered_map<std::string, int>& carried,
+                           std::unordered_map<std::string, int>* shortfall);
+
+struct RoutePlannerState {
+    std::string levelId;
+    std::set<std::string> selectedKeys;        // TripSuggestion::key values toggled by Alt+1..4
+    std::set<std::string> visitedPickupKeys;   // RouteStop::visitKey auto-checked on dwell or Alt+N
+    std::string dwellKey;                      // pickup visitKey currently dwelling at
+    float dwellSeconds = 0.0f;                 // accumulated low-speed dwell time at pickup
+    bool autoBundle = false;                   // toggled by Alt+A
+    int slotBudget = 4;                        // 2 / 4 / 6 / 8 / 0 (unlimited), cycled by Alt+S
+    bool allowOverpack = false;                // Alt+O: bundle past the budget, excess rides loose
+    bool locked = false;                       // Alt+L: freeze the plan snapshot
+    uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations
+};
+
+struct MapLogistics {
+    TrackedJobSummary tracked;
+    WarehouseAlert warehouseAlert;
+    GatewayAlert gatewayAlert;
+    RoutePlan route;
+    MapProgressionSummary progression;
+    // True while cargo is physically on/near the truck: unrelated pickup suggestions are
+    // suppressed so the HUD only pushes delivery of what is already loaded.
+    bool onboardHold = false;
+    int onboardUnits = 0;
+    std::string onboardSummary;
+    std::vector<OpenPin> pins;
+    std::vector<OpenPin> nearbyItems;
+    std::vector<TripSuggestion> quickWins;
+    std::vector<CargoDemandRow> cargoDemand;
+    LoadPlan loadPlan;
+    int otherReadyJobs = 0;  // other active jobs whose current stage is fully loaded
+    std::vector<OpenQuestSummary> allOpenQuests;
+    float nearestFuelDist = 1e30f;
+    float nearestGarageDist = 1e30f;
+    bool hasSameCargoSource = false;
+    float sameCargoSourceX = 0.0f;
+    float sameCargoSourceZ = 0.0f;
+    float sameCargoSourceDist = 1e30f;
+    std::string sameCargoSourceLabel;
+    int watchpointsDone = 0;
+    int watchpointsTotal = 0;
+    int upgradesDone = 0;
+    int upgradesTotal = 0;
+    int tasksDone = 0;
+    int tasksTotal = 0;
+    bool hasNearbyUpgrade = false;
+    std::string nearbyUpgradeLabel;
+    float nearbyUpgradeX = 0.0f;
+    float nearbyUpgradeZ = 0.0f;
+    float nearbyUpgradeDist = 0.0f;
+    float nearbyUpgradeAngle = 0.0f;
+};
+
+// Alt+L plan lock: a snapshot of the route/load plan/quick wins taken when the player has
+// configured the trip. While locked the HUD serves this snapshot (distances/bearings still
+// refresh) and suppresses warehouse/gateway/quest scanning; upgrades stay visible.
+struct LockedPlan {
+    bool valid = false;
+    std::string levelId;
+    RoutePlan route;
+    LoadPlan loadPlan;
+    std::vector<TripSuggestion> quickWins;
+    std::vector<CargoDemandRow> cargoDemand;
+};
+
+LockedPlan CaptureLockedPlan(const MapLogistics& logi, const std::string& levelId);
+// Serves the frozen plan but keeps step progress live: a pickup already carried (or marked
+// visited) completes, and activeStopIndex advances to the next unfinished stop.
+void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveState& save,
+                     const RoutePlannerState* planner);
+
+// Relative bearing from player heading: 0 = straight ahead, +pi/2 = right, -pi/2 = left.
+float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float dz);
+
+// Match active save stage against dataset stages using ground-truth stageIndex when present,
+// falling back to cargo/truck/visit/repair/zone overlap scoring.
+int MatchStage(const Quest& q, const std::vector<std::string>& zones,
+               const ObjectiveState* active = nullptr);
+
+// Build spatial quest, cargo, route-corridor, gateway, future-demand, and multi-stop
+// route-optimization intelligence.
+MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, const SaveState& save,
+                               const Config& cfg, const StringTable& strings,
+                               const std::vector<LevelInfo>& siblings = {},
+                               const RoutePlannerState* planner = nullptr,
+                               const std::vector<WorldVehicleEntry>* worldVehicles = nullptr,
+                               const std::vector<WorldVehicleEntry>* regionVehicles = nullptr);
+
+// Ultra-lightweight O(N) per-frame refresh of relative compass bearings and close-range
+// distances on a previously computed MapLogistics snapshot so the HUD remains smooth at
+// high frame rates while heavy cargo routing / pathfinding executes asynchronously.
+void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Config& cfg);
+
+// Build a minimal O(1) placeholder snapshot for frame 1 on a newly loaded level while the
+// background logistics worker finishes its initial pass.
+MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save,
+                                   const StringTable& strings);
+
+// Infers how many units of each cargo sit on the truck. SnowRunner destroys the
+// SpawnedCargoData when a unit is packed, so packed cargo leaves the level-wide world dict
+// and never appears near the truck. Transitions of readable data are the only signal:
+//   world count drops by N  -> N units packed onto the truck
+//   world count rises by N  -> N units unpacked, but only back down to the level's opening
+//                              stock: loading places spawn their pile when the truck arrives,
+//                              which is indistinguishable from unpacking and must not clear
+//                              cargo the player still carries (measured live).
+//   delivered count rises M -> M units consumed from the truck
+// State resets on level change, so a bad inference never outlives the map.
+struct PackedCargoTracker {
+    struct PendingDrop {
+        int baseline = 0;  // count before the drop
+        std::chrono::steady_clock::time_point since{};
+    };
+    std::string level;
+    std::unordered_map<std::string, int> world;     // last observed level-wide counts
+    std::unordered_map<std::string, int> baseline;  // level-wide counts when the level was first seen
+    std::unordered_map<std::string, int> delivered;
+    std::unordered_map<std::string, int> onTruck;
+    // A drop only becomes "packed" after it persists; the live level dict oscillates by the
+    // number of crates on the truck every ~0.6 s, which accumulated to on-truck=30.
+    std::unordered_map<std::string, PendingDrop> pendingDrop;
+    bool primed = false;
+};
+
+struct PackedCargoUpdate {
+    bool changed = false;
+    std::string detail;  // "CargoLogsLong:3, CargoBricks:1" or empty
+};
+
+// Cargo attached to the truck outside the bed (crane hook, winch) leaves
+// levelSpawnedCargoById without entering a HUD bed slot, so it disappears from both
+// sources. Infer it from the transition: a world-count drop while the truck is moving,
+// minus units that were packed or delivered in the same tick. Held units expire and are
+// cancelled when the object reappears in the world, gets packed, or is delivered.
+struct HeldCargoTracker {
+    std::unordered_map<std::string, int> prevWorld;
+    std::unordered_map<std::string, int> prevPacked;
+    std::unordered_map<std::string, int> prevDelivered;
+    std::unordered_map<std::string, int> held;
+    std::unordered_map<std::string, double> heldUntil;
+    bool primed = false;
+
+    // detail (optional) receives "+1 CargoX, -1 CargoY" transitions for logging.
+    void Update(const std::unordered_map<std::string, int>& worldNow,
+                const std::unordered_map<std::string, int>& packedNow,
+                const std::unordered_map<std::string, int>& deliveredNow, float speedKmh,
+                double nowSeconds, std::string* detail = nullptr);
+    const std::unordered_map<std::string, int>& Held() const { return held; }
+    void Reset();
+};
+
+// kPackedDropConfirmSeconds: how long a world-count drop must persist before it is counted
+// as cargo packed onto the truck.
+constexpr float kPackedDropConfirmSeconds = 2.5f;
+
+// Extra slots the planner will bundle when overpacking is allowed: roughly two 2-slot units
+// or four 1-slot units riding loose on the bed.
+constexpr int kOverpackSlotAllowance = 4;
+
+void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
+                        const std::unordered_map<std::string, int>& world,
+                        const std::unordered_map<std::string, int>& delivered,
+                        PackedCargoUpdate* updateOut = nullptr,
+                        std::chrono::steady_clock::time_point now =
+                            std::chrono::steady_clock::now());
+
+// Immutable snapshot submitted to AsyncLogisticsQueue from the render/main thread.
+struct AsyncLogisticsRequest {
+    std::shared_ptr<const LevelInfo> level;
+    GameState gs;
+    std::shared_ptr<const SaveState> save;
+    Config cfg;
+    const StringTable* strings = nullptr;  // owned by DataManager; must outlive queue
+    std::shared_ptr<const std::vector<LevelInfo>> siblings;
+    RoutePlannerState planner;
+    bool hasPlanner = false;
+    const std::vector<WorldVehicleEntry>* worldVehicles = nullptr;
+    std::shared_ptr<const std::vector<WorldVehicleEntry>> regionVehicles;
+};
+
+struct AsyncLogisticsResult {
+    std::string levelId;
+    uint64_t requestHash = 0;
+    uint64_t generation = 0;
+    uint64_t computeUs = 0;
+    MapLogistics logistics;
+};
+
+struct AsyncLogisticsStats {
+    uint64_t submitted = 0;
+    uint64_t completed = 0;
+    uint64_t coalesced = 0;
+    uint64_t skippedClean = 0;
+    uint64_t lastComputeUs = 0;
+};
+
+// Coalescing, single-worker asynchronous processing queue for cargo pickup & route logistics.
+// Prevents DXGI PresentHook / main-thread blocking on heavy pathfinding or large regional datasets.
+class AsyncLogisticsQueue {
+public:
+    AsyncLogisticsQueue() = default;
+    ~AsyncLogisticsQueue();
+
+    AsyncLogisticsQueue(const AsyncLogisticsQueue&) = delete;
+    AsyncLogisticsQueue& operator=(const AsyncLogisticsQueue&) = delete;
+
+    void Start();
+    void Stop();
+
+    // Non-blocking submit from the render/main thread.
+    // Returns true if a background recompute was queued, false if deduplicated (clean cache).
+    bool Submit(AsyncLogisticsRequest req, bool force = false);
+
+    // Non-blocking fetch of the latest completed logistics snapshot for levelId (or nullptr).
+    std::shared_ptr<const AsyncLogisticsResult> GetLatest(const std::string& levelId) const;
+
+    // Block until all pending work has completed (for deterministic tests / shutdown).
+    void WaitIdle();
+
+    // Invalidate deduplication state (e.g. after level unload or config reload).
+    void Reset();
+
+    AsyncLogisticsStats GetStats() const;
+
+private:
+    void WorkerLoop();
+    static uint64_t ComputeRequestHash(const AsyncLogisticsRequest& req);
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable idleCv_;
+    std::thread worker_;
+    bool running_ = false;
+    bool stopping_ = false;
+    bool busy_ = false;
+    bool hasPending_ = false;
+    AsyncLogisticsRequest pending_{};
+    uint64_t pendingHash_ = 0;
+    bool hasSubmitted_ = false;
+    uint64_t lastSubmittedHash_ = 0;
+    std::string lastSubmittedLevel_;
+    uint64_t generation_ = 0;
+    std::shared_ptr<const AsyncLogisticsResult> latest_;
+    AsyncLogisticsStats stats_{};
+};

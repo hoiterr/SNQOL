@@ -1,0 +1,5041 @@
+// SPDX-License-Identifier: MIT
+#include "logistics.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace {
+
+constexpr float kDegToRad = 0.01745329252f;
+
+std::string LowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool HasType(const Zone& z, const char* type) {
+    return std::find(z.types.begin(), z.types.end(), type) != z.types.end();
+}
+
+bool HasZoneBit(const Zone& z, uint32_t bit, const char* fallbackName) {
+    if (z.typeMask != 0) return (z.typeMask & bit) != 0;
+    return HasType(z, fallbackName);
+}
+
+float Dist2D(float dx, float dz) { return std::sqrt(dx * dx + dz * dz); }
+
+bool QuestBlocked(const Quest& q, const SaveState& save) {
+    for (const std::string& b : q.blockers) {
+        if (!save.finished.count(b)) return true;
+    }
+    return false;
+}
+
+struct LocalSource {
+    const Zone* zone = nullptr;
+    std::string zoneDisplayName;
+    bool isCraft = false;
+    int stock = -1;
+    float dist = 1e30f;
+    float relAngle = 0.0f;
+    std::string craftHint;
+};
+
+struct EffectiveLevelSources {
+    std::unordered_map<std::string, LocalSource> best;
+    std::unordered_map<std::string, std::vector<LocalSource>> all;
+    std::set<std::string> availableCargos;
+    std::unordered_map<std::string, std::string> unlockableBy;             // cargoId -> questTitle
+    std::unordered_map<std::string, std::string> unlockableQuestIdByCargo; // cargoId -> questId
+    std::unordered_map<std::string, std::vector<ZoneCargo>> dynamicZoneLoads;
+    std::unordered_map<std::string, std::vector<CraftRecipe>> dynamicZoneCrafts;
+};
+
+struct FutureAccum {
+    int total = 0;
+    std::set<std::string> jobs;
+    std::string nextZone;   // destination of the earliest later stage needing this cargo
+    int nextStage = 0;      // 1-based stage number of that delivery
+};
+
+int LookupZoneStock(const SaveState& save, const std::string& levelId, const std::string& zoneName,
+                    const std::string& cargoId, int defaultCount) {
+    const std::string key = levelId + " || " + zoneName;
+    const auto& stockMap = save.CargoStock();
+    if (const auto it = stockMap.find(key); it != stockMap.end()) {
+        if (const auto cit = it->second.find(cargoId); cit != it->second.end()) {
+            return cit->second;
+        }
+    }
+    return defaultCount;
+}
+
+std::string FormatCraftHint(const CraftRecipe& cr, const StringTable& strings) {
+    std::string out;
+    for (size_t i = 0; i < cr.inputs.size(); ++i) {
+        if (i > 0) out += " + ";
+        out += std::to_string(cr.inputs[i].count) + "x " + strings.CargoName(cr.inputs[i].cargo);
+    }
+    return out.empty() ? std::string{} : ("needs " + out);
+}
+
+EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState& gs,
+                                        const SaveState& save, const Config& cfg,
+                                        const StringTable& strings, bool usePlayerOrigin,
+                                        RoadRouteCache* routeCache = nullptr) {
+    EffectiveLevelSources res;
+
+    // Collect unlocked zone loads/crafts from finished quests + unlockable hints from unfinished quests
+    for (const Quest& q : level.quests) {
+        if (q.unlocks.empty()) continue;
+        const bool finished = save.finished.count(q.id) != 0;
+        if (finished) {
+            for (const QuestUnlock& u : q.unlocks) {
+                if (!u.map.empty() && u.map != level.id) continue;
+                if (u.zone.empty()) continue;
+                auto& dloads = res.dynamicZoneLoads[u.zone];
+                dloads.insert(dloads.end(), u.loads.begin(), u.loads.end());
+                auto& dcrafts = res.dynamicZoneCrafts[u.zone];
+                dcrafts.insert(dcrafts.end(), u.crafts.begin(), u.crafts.end());
+            }
+        } else if (!QuestBlocked(q, save)) {
+            const std::string qTitle = strings.QuestName(q.id, q.name);
+            for (const QuestUnlock& u : q.unlocks) {
+                if (!u.map.empty() && u.map != level.id) continue;
+                for (const ZoneCargo& ld : u.loads) {
+                    res.unlockableBy.try_emplace(ld.cargo, qTitle);
+                    res.unlockableQuestIdByCargo.try_emplace(ld.cargo, q.id);
+                }
+                for (const CraftRecipe& cr : u.crafts) {
+                    res.unlockableBy.try_emplace(cr.output, qTitle);
+                    res.unlockableQuestIdByCargo.try_emplace(cr.output, q.id);
+                }
+            }
+        }
+    }
+
+    const bool useRoadDist =
+        usePlayerOrigin && gs.valid && routeCache && level.roadGrid && level.roadGrid->loaded();
+
+    for (const Zone& z : level.zones) {
+        const auto dynLoadIt = res.dynamicZoneLoads.find(z.name);
+        const auto dynCraftIt = res.dynamicZoneCrafts.find(z.name);
+        const bool hasDynLoads = dynLoadIt != res.dynamicZoneLoads.end();
+        const bool hasDynCrafts = dynCraftIt != res.dynamicZoneCrafts.end();
+        if (z.loads.empty() && z.crafts.empty() && !hasDynLoads && !hasDynCrafts) continue;
+
+        // Avoid running road A* to warehouses whose stock is completely depleted and have no crafts.
+        bool anyAvailable = !z.crafts.empty() || hasDynCrafts;
+        if (!anyAvailable) {
+            for (const ZoneCargo& ld : z.loads) {
+                if (LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count) != 0) {
+                    anyAvailable = true;
+                    break;
+                }
+            }
+        }
+        if (!anyAvailable && hasDynLoads) {
+            for (const ZoneCargo& ld : dynLoadIt->second) {
+                if (LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count) != 0) {
+                    anyAvailable = true;
+                    break;
+                }
+            }
+        }
+        if (!anyAvailable) continue;
+
+        const float dx = usePlayerOrigin ? (z.x - gs.position.x) : 0.0f;
+        const float dz = usePlayerOrigin ? (z.z - gs.position.z) : 0.0f;
+        float d = usePlayerOrigin ? Dist2D(dx, dz) : 0.0f;
+        if (useRoadDist && d > 20.0f) {
+            const RoadPathResult& rp = routeCache->GetOrCompute(
+                *level.roadGrid, gs.position.x, gs.position.z, z.x, z.z, &save.finished, true,
+                false);
+            if (rp.valid && rp.roadMeters > 0.0f) d = rp.roadMeters;
+        }
+        const float ang = usePlayerOrigin ? RelativeBearingRad(gs, cfg, dx, dz) : 0.0f;
+        const std::string zDisplay = strings.ZoneName(z);
+
+        auto addLoad = [&](const ZoneCargo& ld) {
+            const int stock = LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count);
+            if (stock == 0) return;  // depleted warehouse
+            res.availableCargos.insert(ld.cargo);
+            const LocalSource src{&z, zDisplay, false, stock, d, ang, {}};
+            auto& vec = res.all[ld.cargo];
+            bool dupZone = false;
+            for (LocalSource& ex : vec) {
+                if (ex.zone == &z && !ex.isCraft) {
+                    if (stock < 0 || (ex.stock >= 0 && stock > ex.stock)) ex.stock = stock;
+                    dupZone = true;
+                    break;
+                }
+            }
+            if (!dupZone) vec.push_back(src);
+            auto it = res.best.find(ld.cargo);
+            if (it == res.best.end() || it->second.isCraft || d < it->second.dist) {
+                res.best[ld.cargo] = src;
+            }
+        };
+        auto addCraft = [&](const CraftRecipe& cr) {
+            res.availableCargos.insert(cr.output);
+            const LocalSource src{&z, zDisplay, true, -1, d, ang, FormatCraftHint(cr, strings)};
+            auto& vec = res.all[cr.output];
+            bool dupZone = false;
+            for (const LocalSource& ex : vec) {
+                if (ex.zone == &z && ex.isCraft) {
+                    dupZone = true;
+                    break;
+                }
+            }
+            if (!dupZone) vec.push_back(src);
+            auto it = res.best.find(cr.output);
+            if (it == res.best.end() || (it->second.isCraft && d < it->second.dist)) {
+                res.best[cr.output] = src;
+            }
+        };
+
+        for (const ZoneCargo& ld : z.loads) addLoad(ld);
+        if (hasDynLoads) {
+            for (const ZoneCargo& ld : dynLoadIt->second) addLoad(ld);
+        }
+        for (const CraftRecipe& cr : z.crafts) addCraft(cr);
+        if (hasDynCrafts) {
+            for (const CraftRecipe& cr : dynCraftIt->second) addCraft(cr);
+        }
+    }
+    return res;
+}
+
+std::string FormatShortCargos(const std::vector<PinCargoItem>& cargos,
+                              const std::string& nonCargoSummary) {
+    std::string out;
+    for (size_t i = 0; i < cargos.size(); ++i) {
+        if (!out.empty()) out += ", ";
+        out += cargos[i].cargoName;
+        if (cargos[i].remaining > 0) {
+            out += " x" + std::to_string(cargos[i].remaining);
+        }
+    }
+    if (out.empty()) return nonCargoSummary;
+    if (!nonCargoSummary.empty()) {
+        out += " | " + nonCargoSummary;
+    }
+    return out;
+}
+
+std::string FormatTruckDelivery(const std::string& truckId) {
+    std::string pretty = PrettifyName(truckId);
+    if (pretty.empty() || pretty == "Dropped" || pretty == "Fragile" || pretty == "Sideboard" ||
+        pretty == "Rig" || pretty == "Ecogroup" || pretty == "Service") {
+        return "Deliver Vehicle (" + (pretty.empty() ? truckId : pretty) + ")";
+    }
+    return "Deliver " + pretty;
+}
+
+void AccumulateSlotTotals(int count, int slotSize, int& totalSlots, bool& hasLogs) {
+    if (count <= 0) return;
+    if (slotSize < 0) {
+        hasLogs = true;
+    } else {
+        totalSlots += count * slotSize;
+    }
+}
+
+struct RemoteCandidate {
+    std::string mapId;
+    std::string mapName;
+    std::string zoneName;
+    bool directGateway = false;
+    std::string gatewayZoneName;
+    float gatewayX = 0.0f;
+    float gatewayZ = 0.0f;
+    float gatewayDist = 0.0f;
+    float gatewayAngle = 0.0f;
+};
+
+}  // namespace
+
+float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float dz) {
+    if (!gs.valid) return 0.0f;
+    const float mirrorX = cfg.mirrorMapX ? -1.0f : 1.0f;
+    const float ang = std::atan2(gs.forward.x, -gs.forward.z) + cfg.headingOffsetDeg * kDegToRad;
+    const float c = std::cos(ang);
+    const float s = std::sin(ang);
+    const float sx = mirrorX * (c * dx + s * dz);
+    const float sy = -s * dx + c * dz;
+    if (std::fabs(sx) < 1e-4f && std::fabs(sy) < 1e-4f) return 0.0f;
+    return std::atan2(sx, -sy);
+}
+
+int MatchStage(const Quest& q, const std::vector<std::string>& zones, const ObjectiveState* active) {
+    if (q.stages.empty()) return -1;
+    // Ground-truth stage index read straight from SnowRunner's stagesState array when available.
+    if (active && active->stageIndex >= 0 &&
+        static_cast<size_t>(active->stageIndex) < q.stages.size()) {
+        return active->stageIndex;
+    }
+
+    int best = -1;
+    int bestScore = 0;
+    for (size_t i = 0; i < q.stages.size(); ++i) {
+        const QuestStage& st = q.stages[i];
+        int score = 0;
+        for (const std::string& z : st.zones) {
+            if (std::find(zones.begin(), zones.end(), z) != zones.end()) score += 2;
+        }
+        if (active) {
+            for (const CargoNeed& cn : active->cargos) {
+                int bestMatch = 0;
+                for (const StageDelivery& sd : st.deliveries) {
+                    if (sd.cargo != cn.cargo) continue;
+                    if (!cn.zone.empty() && sd.zone == cn.zone) bestMatch = std::max(bestMatch, 6);
+                    else bestMatch = std::max(bestMatch, 3);
+                }
+                score += bestMatch;
+            }
+            for (const TruckNeed& tn : active->trucks) {
+                int bestMatch = 0;
+                for (const StageTruck& tr : st.trucks) {
+                    if (!tn.truckId.empty() && tr.truckId == tn.truckId) {
+                        bestMatch = std::max(bestMatch, 6);
+                    } else if (!tn.zone.empty() && tr.zone == tn.zone) {
+                        bestMatch = std::max(bestMatch, 3);
+                    }
+                }
+                score += bestMatch;
+            }
+            for (const VisitNeed& vn : active->visits) {
+                bool hit = false;
+                for (const StageZoneRef& vr : st.visits) {
+                    if (vr.zone == vn.zone) { hit = true; break; }
+                }
+                if (!hit) {
+                    for (const StageZoneRef& ar : st.actions) {
+                        if (ar.zone == vn.zone) { hit = true; break; }
+                    }
+                }
+                if (hit) score += 4;
+            }
+            if (active->hasRepair && st.deliveries.empty() && st.trucks.empty() &&
+                st.visits.empty() && st.actions.empty()) {
+                score += 5;
+                if (i + 1 < q.stages.size() && !active->repairs.empty()) {
+                    for (const RepairNeed& rn : active->repairs) {
+                        for (const StageTruck& tr : q.stages[i + 1].trucks) {
+                            if (tr.truckId == rn.truckId) score += 4;
+                        }
+                    }
+                }
+            }
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+bool ClampDropoffToCarried(std::vector<RouteStopItem>& items,
+                           std::unordered_map<std::string, int>& carried,
+                           std::unordered_map<std::string, int>* shortfall) {
+    bool any = false;
+    for (RouteStopItem& it : items) {
+        if (it.count <= 0) continue;
+        const int perUnit = it.slots > 0 ? it.slots / it.count : 0;
+        int avail = 0;
+        if (const auto c = carried.find(it.cargoId); c != carried.end()) avail = c->second;
+        const int use = std::min(it.count, std::max(0, avail));
+        if (use < it.count) {
+            it.note = std::to_string(it.count - use) + " more to load";
+            if (shortfall != nullptr) (*shortfall)[it.cargoId] += it.count - use;
+        }
+        it.count = use;
+        it.slots = it.hasLogs ? 0 : perUnit * use;
+        if (use > 0) {
+            any = true;
+            carried[it.cargoId] = std::max(0, avail - use);
+        }
+    }
+    return any;
+}
+
+MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, const SaveState& save,
+                               const Config& cfg, const StringTable& strings,
+                               const std::vector<LevelInfo>& siblings,
+                               const RoutePlannerState* planner,
+                               const std::vector<WorldVehicleEntry>* worldVehicles,
+                               const std::vector<WorldVehicleEntry>* regionVehicles) {
+    MapLogistics out;
+
+    thread_local RoadRouteCache s_routeCache;
+    const bool haveRoadGrid = (level.roadGrid && level.roadGrid->loaded());
+    if (haveRoadGrid) {
+        s_routeCache.SetLevel(level.id);
+    }
+
+    auto blockerTitleOf = [&](const std::string& qid) -> std::string {
+        if (qid.empty()) return {};
+        const Quest* bq = level.FindQuest(qid);
+        return strings.QuestName(qid, bq ? bq->name : std::string{});
+    };
+
+    // Index world mission vehicles/trailers on this map by task ID (case-insensitive)
+    // so vehicle recovery tasks route from the stuck vehicle -> dropoff zone instead of
+    // treating the dropoff zone as a 1-stop visit.
+    // Prefer the region list (current map first, then siblings) so a mission trailer that
+    // sits on another map still resolves by its task id; the current-map list remains the
+    // source for the Vehicles tab/progression.
+    const std::vector<WorldVehicleEntry>* vehicleIndexSource =
+        regionVehicles != nullptr ? regionVehicles : worldVehicles;
+    std::unordered_map<std::string, const WorldVehicleEntry*> worldVehicleByTask;
+    if (vehicleIndexSource) {
+        for (const WorldVehicleEntry& v : *vehicleIndexSource) {
+            if (v.task.empty()) continue;
+            worldVehicleByTask.emplace(LowerAscii(v.task), &v);
+        }
+    }
+    auto findWorldVehicle = [&](const std::string& truckId) -> const WorldVehicleEntry* {
+        if (truckId.empty() || worldVehicleByTask.empty()) return nullptr;
+        auto it = worldVehicleByTask.find(LowerAscii(truckId));
+        return it != worldVehicleByTask.end() ? it->second : nullptr;
+    };
+    auto formatVehicleLabel = [&](const std::string& truckId, const WorldVehicleEntry* veh) {
+        if (veh && !veh->displayName.empty()) return veh->displayName;
+        if (veh && !veh->id.empty()) return PrettifyName(veh->id);
+        return PrettifyName(truckId);
+    };
+    struct GiverTripEval {
+        bool needsGiverStop = false;
+        float totalMeters = 0.0f;
+        float giverExtraMeters = 0.0f;
+    };
+    auto evalPickupDropoffWithGiver = [&](const Zone* gz, float pkX, float pkZ, float dpX,
+                                          float dpZ, float pkDist, float haul) -> GiverTripEval {
+        const float baseTrip = pkDist + haul;
+        if (!gz) return GiverTripEval{false, baseTrip, 0.0f};
+        if (Dist2D(gz->x - pkX, gz->z - pkZ) <= 60.0f ||
+            Dist2D(gz->x - dpX, gz->z - dpZ) <= 60.0f) {
+            return GiverTripEval{false, baseTrip, 0.0f};
+        }
+        const float dPtoG = Dist2D(gz->x - gs.position.x, gz->z - gs.position.z);
+        const float dGtoPk = Dist2D(pkX - gz->x, pkZ - gz->z);
+        const float dGtoDp = Dist2D(dpX - gz->x, dpZ - gz->z);
+        const float viaGiverFirst = dPtoG + dGtoPk + haul;
+        const float viaGiverMid = pkDist + dGtoPk + dGtoDp;
+        const float bestTotal = std::min(viaGiverFirst, viaGiverMid);
+        return GiverTripEval{true, bestTotal, std::max(0.0f, bestTotal - baseTrip)};
+    };
+
+    // Track locked facilities (gateways, fuel stations, garages) unlocked by unfinished quests
+    // across this map AND sibling maps (e.g. blocked tunnels unlocked from the opposite map),
+    // plus downstream quest-unlock counts so high-leverage quests are prioritized.
+    struct LockedZoneInfo {
+        std::string questId;
+        std::string questTitle;
+    };
+    std::unordered_map<std::string, std::unordered_map<std::string, LockedZoneInfo>> lockedZoneKinds;
+    std::unordered_map<std::string, std::set<std::string>> unlockedZoneKinds;
+    std::unordered_map<std::string, std::string> unlockedGatewayDest;
+    std::unordered_map<std::string, LockedZoneInfo> lockedGatewayByDest;
+    std::unordered_map<std::string, int> directUnlocksCount;
+    {
+        std::set<std::string> seenUnlQuests;
+        auto scanQuestUnlocks = [&](const std::vector<Quest>& qs) {
+            for (const Quest& q : qs) {
+                if (!seenUnlQuests.insert(q.id).second) continue;
+                const bool done = save.finished.count(q.id) != 0;
+                if (!done) {
+                    for (const std::string& b : q.blockers) {
+                        if (!save.finished.count(b)) {
+                            directUnlocksCount[b]++;
+                        }
+                    }
+                }
+                if (q.unlocks.empty()) continue;
+                const std::string qTitle = strings.QuestName(q.id, q.name);
+
+                // Paired cross-map gateway unlocks (e.g. blocked tunnels) list both ends'
+                // maps/zones inside the same quest's unlocks array even when the static zone's
+                // gwTo field is empty in the level JSON.
+                std::string localGwZone;
+                std::string remoteGwMap;
+                for (const QuestUnlock& u : q.unlocks) {
+                    if (u.kind != "gateway") continue;
+                    const bool isLocal = u.map.empty() || u.map == level.id;
+                    if (isLocal && !u.zone.empty() && localGwZone.empty()) {
+                        localGwZone = u.zone;
+                    } else if (!isLocal && !u.map.empty() && remoteGwMap.empty()) {
+                        remoteGwMap = u.map;
+                    }
+                }
+                if (!localGwZone.empty() && !remoteGwMap.empty()) {
+                    if (done) {
+                        unlockedGatewayDest.try_emplace(localGwZone, remoteGwMap);
+                    } else {
+                        lockedGatewayByDest.try_emplace(remoteGwMap, LockedZoneInfo{q.id, qTitle});
+                    }
+                }
+
+                for (const QuestUnlock& u : q.unlocks) {
+                    if (!u.map.empty() && u.map != level.id) continue;
+                    if (u.zone.empty() || u.kind.empty()) continue;
+                    if (done) {
+                        unlockedZoneKinds[u.zone].insert(u.kind);
+                    } else {
+                        lockedZoneKinds[u.zone].try_emplace(u.kind, LockedZoneInfo{q.id, qTitle});
+                    }
+                }
+            }
+        };
+        scanQuestUnlocks(level.quests);
+        for (const LevelInfo& sib : siblings) {
+            if (sib.id != level.id) scanQuestUnlocks(sib.quests);
+        }
+    }
+    auto findZoneLock = [&](const std::string& zoneName,
+                            const char* kind) -> const LockedZoneInfo* {
+        const auto zit = lockedZoneKinds.find(zoneName);
+        if (zit == lockedZoneKinds.end()) return nullptr;
+        const auto kit = zit->second.find(kind);
+        return kit != zit->second.end() ? &kit->second : nullptr;
+    };
+    auto isZoneLocked = [&](const std::string& zoneName, const char* kind) -> bool {
+        return findZoneLock(zoneName, kind) != nullptr;
+    };
+    auto isZoneUnlocked = [&](const std::string& zoneName, const char* kind) -> bool {
+        const auto zit = unlockedZoneKinds.find(zoneName);
+        return zit != unlockedZoneKinds.end() && zit->second.count(kind) != 0;
+    };
+    auto effectiveGatewayDest = [&](const Zone& z) -> const std::string& {
+        if (!z.gatewayToMap.empty()) return z.gatewayToMap;
+        const auto it = unlockedGatewayDest.find(z.name);
+        static const std::string kEmptyStr;
+        return it != unlockedGatewayDest.end() ? it->second : kEmptyStr;
+    };
+
+    // Nearest UNLOCKED fuel, garage, gateways, and completion stats
+    struct GatewayRef {
+        const Zone* zone = nullptr;
+        float dist = 1e30f;
+        float angle = 0.0f;
+    };
+    std::unordered_map<std::string, GatewayRef> gatewaysByDest;
+    const Zone* nearestAnyGateway = nullptr;
+    float nearestAnyGwDist = 1e30f;
+    float nearestAnyGwAngle = 0.0f;
+
+    const auto& discoveredWp = save.DiscoveredWatchpoints();
+    const auto& collectedUpg = save.CollectedUpgrades();
+    const auto wpIt = discoveredWp.find(level.id);
+    const auto upgIt = collectedUpg.find(level.id);
+    float bestNearbyUpgDist = 350.0f;
+
+    for (const Zone& z : level.zones) {
+        const float dx = z.x - gs.position.x;
+        const float dz = z.z - gs.position.z;
+        const float d = Dist2D(dx, dz);
+        const bool isFuelZone = HasZoneBit(z, kZoneBitFuel, "fuel") ||
+                                HasZoneBit(z, kZoneBitRefuel, "refuel") ||
+                                isZoneUnlocked(z.name, "fuel");
+        if (isFuelZone && !isZoneLocked(z.name, "fuel") && d < out.nearestFuelDist) {
+            out.nearestFuelDist = d;
+        }
+        const bool isGarageZone =
+            HasZoneBit(z, kZoneBitGarage, "garage") || isZoneUnlocked(z.name, "garage");
+        if (isGarageZone && !isZoneLocked(z.name, "garage") && d < out.nearestGarageDist) {
+            out.nearestGarageDist = d;
+        }
+        const std::string& gwDest = effectiveGatewayDest(z);
+        if (!gwDest.empty()) {
+            if (const LockedZoneInfo* lock = findZoneLock(z.name, "gateway")) {
+                lockedGatewayByDest.try_emplace(gwDest, *lock);
+            } else {
+                const float ang = RelativeBearingRad(gs, cfg, dx, dz);
+                auto it = gatewaysByDest.find(gwDest);
+                if (it == gatewaysByDest.end() || d < it->second.dist) {
+                    gatewaysByDest[gwDest] = GatewayRef{&z, d, ang};
+                }
+                if (d < nearestAnyGwDist) {
+                    nearestAnyGwDist = d;
+                    nearestAnyGwAngle = ang;
+                    nearestAnyGateway = &z;
+                }
+            }
+        }
+        if (HasZoneBit(z, kZoneBitWatchpoint, "watchpoint")) {
+            ++out.watchpointsTotal;
+            if (wpIt != discoveredWp.end() && wpIt->second.count(z.name)) {
+                ++out.watchpointsDone;
+            }
+        }
+        if (HasZoneBit(z, kZoneBitUpgrade, "upgrade")) {
+            ++out.upgradesTotal;
+            const bool collected =
+                upgIt != collectedUpg.end() && upgIt->second.count(z.name);
+            if (collected) {
+                ++out.upgradesDone;
+            } else if (gs.valid && d <= bestNearbyUpgDist) {
+                bestNearbyUpgDist = d;
+                out.hasNearbyUpgrade = true;
+                out.nearbyUpgradeLabel = strings.ZoneName(z);
+                out.nearbyUpgradeX = z.x;
+                out.nearbyUpgradeZ = z.z;
+                out.nearbyUpgradeDist = d;
+                out.nearbyUpgradeAngle = RelativeBearingRad(gs, cfg, dx, dz);
+            }
+        }
+    }
+
+    for (const Quest& q : level.quests) {
+        if (q.kind == "task") {
+            ++out.tasksTotal;
+            if (save.finished.count(q.id)) ++out.tasksDone;
+        }
+    }
+
+    // Index active ObjectiveState by quest id
+    std::unordered_map<std::string, const ObjectiveState*> activeById;
+    for (const ObjectiveState& o : save.active) {
+        if (!o.finished) activeById[o.id] = &o;
+    }
+
+    const EffectiveLevelSources sources =
+        IndexLevelSources(level, gs, save, cfg, strings, true, haveRoadGrid ? &s_routeCache : nullptr);
+
+    // Event-driven memoization for position-independent regional data:
+    // siblingSources, futureMapDemand, and regionFutureDemand only change when the save
+    // revision or active level changes (never on player movement).
+    struct StaticRegionalMemo {
+        std::string levelId;
+        uint64_t saveRevision = 0;
+        size_t siblingCount = 0;
+        const LevelInfo* siblingsPtr = nullptr;
+        uint64_t siblingsFingerprint = 0;
+        std::unordered_map<std::string, EffectiveLevelSources> siblingSources;
+        std::unordered_map<std::string, FutureAccum> futureMapDemand;
+        std::unordered_map<std::string, FutureAccum> regionFutureDemand;
+    };
+    uint64_t sibFp = 14695981039346656037ULL;
+    auto mixSib = [&](uint64_t v) {
+        sibFp ^= v + 0x9e3779b97f4a7c15ULL + (sibFp << 6) + (sibFp >> 2);
+    };
+    for (const LevelInfo& sib : siblings) {
+        uint64_t idh = 14695981039346656037ULL;
+        for (unsigned char c : sib.id) {
+            idh ^= c;
+            idh *= 1099511628211ULL;
+        }
+        mixSib(idh);
+        mixSib(reinterpret_cast<uintptr_t>(sib.zones.data()));
+        mixSib(sib.zones.size());
+        mixSib(sib.quests.size());
+    }
+    thread_local StaticRegionalMemo s_regionalMemo;
+    const bool regionalCacheHit =
+        (save.revision != 0 && s_regionalMemo.saveRevision == save.revision &&
+         s_regionalMemo.levelId == level.id &&
+         s_regionalMemo.siblingCount == siblings.size() &&
+         s_regionalMemo.siblingsPtr == siblings.data() &&
+         s_regionalMemo.siblingsFingerprint == sibFp);
+    if (!regionalCacheHit) {
+        s_regionalMemo.levelId = level.id;
+        s_regionalMemo.saveRevision = save.revision;
+        s_regionalMemo.siblingCount = siblings.size();
+        s_regionalMemo.siblingsPtr = siblings.data();
+        s_regionalMemo.siblingsFingerprint = sibFp;
+        s_regionalMemo.siblingSources.clear();
+        for (const LevelInfo& sib : siblings) {
+            s_regionalMemo.siblingSources.emplace(
+                sib.id, IndexLevelSources(sib, gs, save, cfg, strings, false));
+        }
+
+        s_regionalMemo.futureMapDemand.clear();
+        s_regionalMemo.regionFutureDemand.clear();
+        std::set<std::string> seenFutureQ;
+        for (const Quest& q : level.quests) {
+            if (!seenFutureQ.insert(q.id).second) continue;
+            if (save.finished.count(q.id)) continue;
+            const auto aIt = activeById.find(q.id);
+            const bool isAct = (aIt != activeById.end());
+            if (!isAct && q.kind == "contest") continue;
+            const bool blocked = !isAct && QuestBlocked(q, save);
+            size_t startStage = 0;
+            if (!blocked) {
+                const int curIdx =
+                    isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
+                startStage = static_cast<size_t>(std::max(0, curIdx) + 1);
+            }
+            for (size_t si = startStage; si < q.stages.size(); ++si) {
+                for (const StageDelivery& sd : q.stages[si].deliveries) {
+                    if (!sd.map.empty() && sd.map != level.id) continue;
+                    if (sd.count <= 0) continue;
+                    auto& fa = s_regionalMemo.futureMapDemand[sd.cargo];
+                    fa.total += sd.count;
+                    fa.jobs.insert(q.id);
+                    if (fa.nextZone.empty() && !sd.zone.empty()) {
+                        fa.nextZone = sd.zone;
+                        fa.nextStage = static_cast<int>(si) + 1;
+                    }
+                }
+            }
+        }
+        for (const LevelInfo& sib : siblings) {
+            if (sib.id == level.id) continue;
+            std::set<std::string> seenSibQ;
+            for (const Quest& q : sib.quests) {
+                if (!seenSibQ.insert(q.id).second) continue;
+                if (save.finished.count(q.id)) continue;
+                const auto aIt = activeById.find(q.id);
+                if (aIt != activeById.end()) {
+                    std::set<int> seenAct;
+                    for (const CargoNeed& cn : aIt->second->cargos) {
+                        if (!cn.map.empty() && cn.map != sib.id) continue;
+                        if (cn.actionId > 0 && !seenAct.insert(cn.actionId).second) continue;
+                        const int rem = std::max(0, cn.aim - cn.cur);
+                        if (rem <= 0) continue;
+                        auto& fa = s_regionalMemo.regionFutureDemand[cn.cargo];
+                        fa.total += rem;
+                        fa.jobs.insert(q.id);
+                    }
+                    const int curIdx = MatchStage(q, aIt->second->zones, aIt->second);
+                    for (size_t si = static_cast<size_t>(std::max(0, curIdx) + 1);
+                         si < q.stages.size(); ++si) {
+                        for (const StageDelivery& sd : q.stages[si].deliveries) {
+                            if (!sd.map.empty() && sd.map != sib.id) continue;
+                            if (sd.count <= 0) continue;
+                            auto& fa = s_regionalMemo.regionFutureDemand[sd.cargo];
+                            fa.total += sd.count;
+                            fa.jobs.insert(q.id);
+                        }
+                    }
+                } else if (q.kind != "contest") {
+                    for (const QuestStage& st : q.stages) {
+                        for (const StageDelivery& sd : st.deliveries) {
+                            if (!sd.map.empty() && sd.map != sib.id) continue;
+                            if (sd.count <= 0) continue;
+                            auto& fa = s_regionalMemo.regionFutureDemand[sd.cargo];
+                            fa.total += sd.count;
+                            fa.jobs.insert(q.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const auto& siblingSources = s_regionalMemo.siblingSources;
+    const auto& futureMapDemand = s_regionalMemo.futureMapDemand;
+    const auto& regionFutureDemand = s_regionalMemo.regionFutureDemand;
+
+    auto findRemoteSource = [&](const std::string& cargoId) -> RemoteCandidate {
+        RemoteCandidate best;
+        for (const LevelInfo& sib : siblings) {
+            const auto sit = siblingSources.find(sib.id);
+            if (sit == siblingSources.end()) continue;
+            const auto cit = sit->second.best.find(cargoId);
+            if (cit == sit->second.best.end()) continue;
+            const auto gwIt = gatewaysByDest.find(sib.id);
+            const bool direct = gwIt != gatewaysByDest.end();
+            if (!best.mapId.empty()) {
+                if (best.directGateway && !direct) continue;
+                if (best.directGateway == direct) {
+                    if (direct) {
+                        if (gwIt->second.dist > best.gatewayDist + 1e-3f) continue;
+                        if (std::fabs(gwIt->second.dist - best.gatewayDist) <= 1e-3f &&
+                            sib.id >= best.mapId) {
+                            continue;
+                        }
+                    } else if (sib.id >= best.mapId) {
+                        continue;
+                    }
+                }
+            }
+            best.mapId = sib.id;
+            best.mapName = strings.LevelName(sib.id);
+            best.zoneName = cit->second.zoneDisplayName;
+            best.directGateway = direct;
+            if (direct) {
+                best.gatewayZoneName = strings.ZoneName(*gwIt->second.zone);
+                best.gatewayX = gwIt->second.zone->x;
+                best.gatewayZ = gwIt->second.zone->z;
+                best.gatewayDist = gwIt->second.dist;
+                best.gatewayAngle = gwIt->second.angle;
+            } else if (nearestAnyGateway) {
+                best.gatewayZoneName = strings.ZoneName(*nearestAnyGateway);
+                best.gatewayX = nearestAnyGateway->x;
+                best.gatewayZ = nearestAnyGateway->z;
+                best.gatewayDist = nearestAnyGwDist;
+                best.gatewayAngle = nearestAnyGwAngle;
+            }
+        }
+        return best;
+    };
+
+    // Multi-warehouse optimal source selector: instead of tunnel-visioning on the single
+    // player-nearest warehouse, pick the warehouse minimizing total trip (player -> wh -> drop),
+    // with strong preference for co-loading at a warehouse already visited by the tracked job
+    // and sufficient stock (conserving limited-stock warehouses when unlimited stock is close).
+    auto chooseBestSource = [&](const std::string& cargoId, bool hasDrop, float dropX, float dropZ,
+                                int neededCount,
+                                const std::set<std::string>& preferredZones,
+                                bool useRoadHaul = false) -> const LocalSource* {
+        const auto ait = sources.all.find(cargoId);
+        if (ait == sources.all.end() || ait->second.empty()) return nullptr;
+        const auto& cands = ait->second;
+        if (cands.size() == 1) return &cands[0];
+
+        const LocalSource* bestSrc = nullptr;
+        float bestCost = 1e30f;
+        for (const LocalSource& src : cands) {
+            if (!src.zone) continue;
+            float haulEst = 0.0f;
+            if (hasDrop) {
+                const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);
+                if (useRoadHaul && haveRoadGrid && straight > 25.0f) {
+                    const RoadPathResult& rp = s_routeCache.GetOrCompute(
+                        *level.roadGrid, src.zone->x, src.zone->z, dropX, dropZ, &save.finished,
+                        true, true);
+                    haulEst = (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
+                } else {
+                    haulEst = straight;
+                }
+            }
+            float cost = src.dist + haulEst;
+            if (!preferredZones.empty() && preferredZones.count(src.zone->name)) {
+                cost -= 450.0f;  // co-load at an already-visited warehouse (saves an entire stop)
+            }
+            if (src.isCraft) {
+                cost += 420.0f;  // ready warehouse beats crafting unless crafting is far closer
+            }
+            if (neededCount > 0 && src.stock > 0) {
+                if (src.stock < neededCount) {
+                    cost += 550.0f;  // insufficient stock would force a second warehouse stop
+                } else if (src.stock <= neededCount) {
+                    cost += 45.0f;   // gentle tie-breaker to conserve finite-stock warehouses
+                }
+            }
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestSrc = &src;
+            }
+        }
+        return bestSrc;
+    };
+
+    // Cargo physically on/near the truck right now (packed bed slots + loose/overpacked
+    // crates within OverpackRadiusMeters). Guard against warehouse yard stock: when the
+    // truck is parked stationary next to a loading zone that supplies this cargo and all
+    // detected crates are unpacked and sitting off-bed (>6.5m away), ignore them so an
+    // empty truck parked at a warehouse does not trigger false onboard-hold mode.
+    auto isStationaryYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
+        if (!gs.valid || gs.speedKmh >= 3.0f) return false;
+        if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
+        if (cc.minDistMeters <= 6.5f) return false;
+        const auto sit = sources.all.find(cid);
+        if (sit == sources.all.end()) return false;
+        for (const LocalSource& src : sit->second) {
+            if (src.zone && src.dist <= 35.0f) return true;
+        }
+        return false;
+    };
+
+    std::map<std::string, CarriedCargo> effectiveCarried;
+    bool filteredYardStock = false;
+    for (const auto& [cid, cc] : save.carriedCargos) {
+        if (cc.total() <= 0) continue;
+        if (isStationaryYardStock(cid, cc)) {
+            filteredYardStock = true;
+            continue;
+        }
+        effectiveCarried.emplace(cid, cc);
+    }
+
+    auto formatOnboardSummary = [&](const std::map<std::string, CarriedCargo>& carried) -> std::string {
+        std::string summary;
+        int listed = 0;
+        int totalTypes = 0;
+        for (const auto& [cid, cc] : carried) {
+            if (cc.total() > 0) ++totalTypes;
+        }
+        for (const auto& [cid, cc] : carried) {
+            const int tot = cc.total();
+            if (tot <= 0) continue;
+            if (listed > 0) summary += " + ";
+            summary += std::to_string(tot) + " " + strings.CargoName(cid);
+            if (cc.packedCount == 0 && cc.looseCount > 0) {
+                summary += " (nearby)";
+            } else if (cc.looseCount > 0) {
+                summary += " (" + std::to_string(cc.looseCount) + " loose)";
+            }
+            if (++listed == 3) {
+                if (totalTypes > 3) {
+                    summary += " +" + std::to_string(totalTypes - 3) + " more";
+                }
+                break;
+            }
+        }
+        return summary;
+    };
+
+    std::set<std::string> carriedCargoIds;
+    int carriedTotalUnits = 0;
+    for (const auto& [cid, cc] : effectiveCarried) {
+        if (cc.total() > 0) {
+            carriedCargoIds.insert(cid);
+            carriedTotalUnits += cc.total();
+        }
+    }
+    out.onboardHold = save.cargoTelemetryValid && !carriedCargoIds.empty();
+    out.onboardUnits = (!filteredYardStock && carriedTotalUnits == 0 && save.totalCarriedUnits > 0)
+                           ? save.totalCarriedUnits
+                           : carriedTotalUnits;
+    if (out.onboardHold) {
+        out.onboardSummary = formatOnboardSummary(effectiveCarried);
+    }
+
+    std::set<std::string> trackedCargos;
+    std::set<std::string> trackedPickupZones;
+    std::unordered_map<std::string, std::string> trackedUnlockableQuests;  // questId -> cargoName
+    float trackedTargetX = 0.0f;
+    float trackedTargetZ = 0.0f;
+    bool haveTrackedTarget = false;
+
+    if (save.valid && !save.tracked.empty()) {
+        out.tracked.hasTracked = true;
+        out.tracked.questId = save.tracked;
+        const Quest* tq = level.FindQuest(save.tracked);
+        out.tracked.title = strings.QuestName(save.tracked, tq ? tq->name : std::string{});
+        out.tracked.kind = tq ? tq->kind : std::string{};
+        out.tracked.infraTag = tq ? tq->infraTag : std::string{};
+        const ObjectiveState* activeTracked = nullptr;
+        if (auto it = activeById.find(save.tracked); it != activeById.end()) {
+            activeTracked = it->second;
+        }
+        std::string resolvedMap = save.trackedMap;
+        if (!save.tracked.empty() && save.trackedMaps.count(level.id)) resolvedMap = level.id;
+        if (resolvedMap.empty() && activeTracked) resolvedMap = activeTracked->map;
+        if (resolvedMap.empty() && tq) resolvedMap = level.id;
+        out.tracked.mapId = resolvedMap;
+        out.tracked.mapName = resolvedMap.empty() ? std::string{} : strings.LevelName(resolvedMap);
+        out.tracked.onCurrentMap = !resolvedMap.empty() && resolvedMap == level.id;
+
+        if (tq) {
+            out.tracked.stageCount = static_cast<int>(tq->stages.size());
+            const int match = MatchStage(*tq, save.trackedZones, activeTracked);
+            if (match >= 0) out.tracked.stageIndex = match;
+            else if (!tq->stages.empty()) out.tracked.stageIndex = 0;
+
+            out.tracked.blockersTotal = static_cast<int>(tq->blockers.size());
+            for (const std::string& b : tq->blockers) {
+                if (save.finished.count(b)) ++out.tracked.blockersDone;
+            }
+            if (!tq->stages.empty()) {
+                out.tracked.stageZoneIds = tq->stages[out.tracked.stageIndex].zones;
+            }
+        } else {
+            out.tracked.stageZoneIds = save.trackedZones;
+        }
+
+        // Resolve tracked target zone early so multi-warehouse source selection can optimize
+        // player -> warehouse -> dropoff instead of only player -> warehouse.
+        const Zone* preTargetZone = nullptr;
+        if (out.tracked.onCurrentMap) {
+            float preBestDist = 1e30f;
+            const auto considerPre = [&](const std::string& zn) {
+                const Zone* z = level.FindZone(zn);
+                if (!z) return;
+                const float d = Dist2D(z->x - gs.position.x, z->z - gs.position.z);
+                if (d < preBestDist) {
+                    preBestDist = d;
+                    preTargetZone = z;
+                }
+            };
+            for (const std::string& zn : save.trackedZones) considerPre(zn);
+            if (!preTargetZone) {
+                for (const std::string& zn : out.tracked.stageZoneIds) considerPre(zn);
+            }
+        }
+
+        std::set<std::string> seenCarriedCargos;
+        std::unordered_map<std::string, int> remainingPackedForTracked;
+        std::unordered_map<std::string, int> remainingLooseForTracked;
+        for (const auto& [cid, cc] : effectiveCarried) {
+            if (cc.packedCount > 0) remainingPackedForTracked[cid] = cc.packedCount;
+            if (cc.looseCount > 0) remainingLooseForTracked[cid] = cc.looseCount;
+        }
+        auto populateTrackedSource = [&](TrackedCargoRow& row) {
+            row.slots = strings.CargoSlots(row.cargoId);
+            int totalPacked = 0, totalLoose = 0;
+            if (const auto ecIt = effectiveCarried.find(row.cargoId);
+                ecIt != effectiveCarried.end()) {
+                totalPacked = ecIt->second.packedCount;
+                totalLoose = ecIt->second.looseCount;
+            }
+            if (seenCarriedCargos.insert(row.cargoId).second) {
+                out.tracked.totalOnTruckUnits += (totalPacked + totalLoose);
+                out.tracked.totalOnTruckLoose += totalLoose;
+            }
+            const int rem = std::max(0, row.aim - row.cur);
+            int& availPacked = remainingPackedForTracked[row.cargoId];
+            int& availLoose = remainingLooseForTracked[row.cargoId];
+            const int usePacked = std::min(rem, availPacked);
+            availPacked -= usePacked;
+            const int useLoose = std::min(rem - usePacked, availLoose);
+            availLoose -= useLoose;
+            row.onTruckPacked = usePacked;
+            row.onTruckLoose = useLoose;
+            const int toLoad = rem - (usePacked + useLoose);
+            AccumulateSlotTotals(toLoad, row.slots, out.tracked.totalRemainingSlots,
+                                 out.tracked.hasLogs);
+
+            const Zone* dropZ =
+                !row.dropoffZoneId.empty() ? level.FindZone(row.dropoffZoneId) : preTargetZone;
+            row.dropoffZoneName =
+                dropZ != nullptr
+                    ? strings.ZoneName(*dropZ)
+                    : (row.dropoffZoneId.empty() ? std::string()
+                                                 : PrettifyName(row.dropoffZoneId));
+            const LocalSource* chosen = chooseBestSource(
+                row.cargoId, dropZ != nullptr, dropZ ? dropZ->x : 0.0f,
+                dropZ ? dropZ->z : 0.0f, std::max(1, toLoad), trackedPickupZones, true);
+            if (chosen && chosen->zone) {
+                row.hasLocalSource = true;
+                row.sourceIsCraft = chosen->isCraft;
+                row.craftRecipeHint = chosen->craftHint;
+                row.sourceZoneId = chosen->zone->name;
+                row.sourceZoneName = chosen->zoneDisplayName;
+                row.sourceX = chosen->zone->x;
+                row.sourceZ = chosen->zone->z;
+                row.sourceDist = chosen->dist;
+                row.sourceRelAngle = chosen->relAngle;
+                row.sourceStock = chosen->stock;
+                if (toLoad > 0) trackedPickupZones.insert(chosen->zone->name);
+            } else {
+                if (auto uit = sources.unlockableBy.find(row.cargoId);
+                    uit != sources.unlockableBy.end()) {
+                    row.unlockQuestTitle = uit->second;
+                    if (toLoad > 0) {
+                        if (auto qit = sources.unlockableQuestIdByCargo.find(row.cargoId);
+                            qit != sources.unlockableQuestIdByCargo.end()) {
+                            trackedUnlockableQuests.try_emplace(qit->second, row.cargoName);
+                        }
+                    }
+                }
+                const RemoteCandidate rc = findRemoteSource(row.cargoId);
+                if (!rc.mapId.empty()) {
+                    row.remoteMapName = rc.mapName;
+                    row.remoteZoneName = rc.zoneName;
+                    if (!rc.gatewayZoneName.empty()) {
+                        row.hasGateway = true;
+                        row.gatewayZoneName = rc.gatewayZoneName;
+                        row.gatewayX = rc.gatewayX;
+                        row.gatewayZ = rc.gatewayZ;
+                        row.gatewayDist = rc.gatewayDist;
+                        row.gatewayRelAngle = rc.gatewayAngle;
+                    } else if (row.unlockQuestTitle.empty()) {
+                        if (auto lgit = lockedGatewayByDest.find(rc.mapId);
+                            lgit != lockedGatewayByDest.end()) {
+                            row.unlockQuestTitle = lgit->second.questTitle;
+                        }
+                    }
+                }
+            }
+        };
+
+        if (activeTracked && !activeTracked->cargos.empty()) {
+            // For multi-map contracts active on this map, filter out foreign-map cargo rows
+            // so they don't inflate local slot counts or get routed to a local fallback zone.
+            bool filterToCurrentMap = false;
+            if (out.tracked.onCurrentMap) {
+                for (const CargoNeed& cn : activeTracked->cargos) {
+                    if (cn.map.empty() || cn.map == level.id) {
+                        filterToCurrentMap = true;
+                        break;
+                    }
+                }
+            }
+            // Resolve nearest valid dropoff zone on this map per actionId so multi-zone
+            // actions preserve their exact dropoff target instead of collapsing by cargoId.
+            std::unordered_map<int, const Zone*> bestZoneByAction;
+            for (const CargoNeed& cn : activeTracked->cargos) {
+                if (filterToCurrentMap && !cn.map.empty() && cn.map != level.id) continue;
+                if (cn.actionId <= 0) continue;
+                if (const Zone* z = level.FindZone(cn.zone)) {
+                    auto it = bestZoneByAction.find(cn.actionId);
+                    if (it == bestZoneByAction.end() ||
+                        Dist2D(z->x - gs.position.x, z->z - gs.position.z) <
+                            Dist2D(it->second->x - gs.position.x, it->second->z - gs.position.z)) {
+                        bestZoneByAction[cn.actionId] = z;
+                    }
+                }
+            }
+            std::set<int> seenAction;
+            for (const CargoNeed& cn : activeTracked->cargos) {
+                if (filterToCurrentMap && !cn.map.empty() && cn.map != level.id) continue;
+                if (cn.actionId > 0 && !seenAction.insert(cn.actionId).second) continue;
+                trackedCargos.insert(cn.cargo);
+                TrackedCargoRow row;
+                row.cargoId = cn.cargo;
+                row.cargoName = strings.CargoName(cn.cargo);
+                if (cn.actionId > 0) {
+                    if (auto zit = bestZoneByAction.find(cn.actionId);
+                        zit != bestZoneByAction.end() && zit->second) {
+                        row.dropoffZoneId = zit->second->name;
+                    }
+                } else if (const Zone* z = level.FindZone(cn.zone)) {
+                    row.dropoffZoneId = z->name;
+                }
+                row.cur = cn.cur;
+                row.aim = cn.aim;
+                populateTrackedSource(row);
+                out.tracked.cargoRows.push_back(std::move(row));
+            }
+        } else if (tq && !tq->stages.empty()) {
+            const QuestStage& st = tq->stages[out.tracked.stageIndex];
+            bool filterToCurrentMap = false;
+            if (out.tracked.onCurrentMap) {
+                for (const StageDelivery& sd : st.deliveries) {
+                    if (sd.map.empty() || sd.map == level.id) {
+                        filterToCurrentMap = true;
+                        break;
+                    }
+                }
+            }
+            for (const StageDelivery& sd : st.deliveries) {
+                if (filterToCurrentMap && !sd.map.empty() && sd.map != level.id) continue;
+                trackedCargos.insert(sd.cargo);
+                TrackedCargoRow row;
+                row.cargoId = sd.cargo;
+                row.cargoName = strings.CargoName(sd.cargo);
+                if (const Zone* z = level.FindZone(sd.zone)) {
+                    row.dropoffZoneId = z->name;
+                }
+                row.cur = 0;
+                row.aim = sd.count;
+                populateTrackedSource(row);
+                out.tracked.cargoRows.push_back(std::move(row));
+            }
+        }
+        if (out.tracked.cargoRows.empty() && !save.trackedProgress.empty()) {
+            out.tracked.fallbackSummary = save.trackedProgress;
+        }
+
+        // Multi-stage jobs often drop the same cargo in several places ("Medium Logs 3/3"
+        // three times). Label those rows with their destination so they stay distinguishable.
+        if (out.tracked.cargoRows.size() > 1) {
+            std::unordered_map<std::string, int> rowsPerCargo;
+            for (const TrackedCargoRow& r : out.tracked.cargoRows) ++rowsPerCargo[r.cargoId];
+            for (TrackedCargoRow& r : out.tracked.cargoRows) {
+                if (rowsPerCargo[r.cargoId] < 2 || r.dropoffZoneId.empty()) continue;
+                const Zone* dz = level.FindZone(r.dropoffZoneId);
+                const std::string dest = dz ? strings.ZoneName(*dz) : PrettifyName(r.dropoffZoneId);
+                r.cargoName = strings.CargoName(r.cargoId) + " -> " + dest;
+            }
+        }
+
+        // Ledger capacity: what the active contract still needs vs what the truck (and the
+        // attached trailer, when measured) can hold. Capacity never reorders the plan; it
+        // only warns about overpack or counts the runs needed when overpack is disallowed.
+        out.tracked.capacitySlots =
+            save.cargoCapacityValid ? save.truckCargoCapacity + save.trailerCargoCapacity : 0;
+        out.tracked.capacityKnown = out.tracked.capacitySlots > 0 && !save.trailerAttached;
+        out.tracked.trailerAttached = save.trailerAttached;
+        out.tracked.cargoUnknown = save.cargoTelemetryRead && !save.cargoTelemetryValid &&
+                                   save.packedSlotWidth > 0;
+        const bool allowOver = planner != nullptr && planner->allowOverpack;
+        if (out.tracked.capacityKnown && out.tracked.totalRemainingSlots > 0) {
+            out.tracked.overpackSlots =
+                std::max(0, out.tracked.totalRemainingSlots - out.tracked.capacitySlots);
+            out.tracked.runCount =
+                allowOver ? 1
+                          : (out.tracked.totalRemainingSlots + out.tracked.capacitySlots - 1) /
+                                out.tracked.capacitySlots;
+        } else {
+            out.tracked.overpackSlots = 0;
+            out.tracked.runCount = 1;
+        }
+
+        if (out.tracked.onCurrentMap) {
+            if (preTargetZone) {
+                const float bestDist =
+                    Dist2D(preTargetZone->x - gs.position.x, preTargetZone->z - gs.position.z);
+                out.tracked.hasTargetZone = true;
+                out.tracked.targetZoneId = preTargetZone->name;
+                out.tracked.targetZoneName = strings.ZoneName(*preTargetZone);
+                out.tracked.targetX = preTargetZone->x;
+                out.tracked.targetZ = preTargetZone->z;
+                out.tracked.targetDist = bestDist;
+                out.tracked.targetRelAngle = RelativeBearingRad(
+                    gs, cfg, preTargetZone->x - gs.position.x, preTargetZone->z - gs.position.z);
+                trackedTargetX = preTargetZone->x;
+                trackedTargetZ = preTargetZone->z;
+                haveTrackedTarget = true;
+            } else if (activeTracked && !activeTracked->repairs.empty()) {
+                // Tracked repair/refuel stage has no zone in SnowRunner; anchor directly at the
+                // broken vehicle's world coordinates from trucks.json.
+                for (const RepairNeed& rn : activeTracked->repairs) {
+                    if (rn.repaired && rn.refueled) continue;
+                    const WorldVehicleEntry* veh = findWorldVehicle(rn.truckId);
+                    if (!veh) continue;
+                    const float dx = veh->x - gs.position.x;
+                    const float dz = veh->z - gs.position.z;
+                    const std::string vLabel = formatVehicleLabel(rn.truckId, veh);
+                    const char* verb = (!rn.repaired && !rn.refueled)
+                                           ? "Repair & Refuel "
+                                           : (!rn.repaired ? "Repair " : "Refuel ");
+                    out.tracked.hasTargetZone = true;
+                    out.tracked.targetZoneId = "__repair_" + rn.truckId;
+                    out.tracked.targetZoneName = std::string(verb) + vLabel;
+                    out.tracked.targetX = veh->x;
+                    out.tracked.targetZ = veh->z;
+                    out.tracked.targetDist = Dist2D(dx, dz);
+                    out.tracked.targetRelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+                    trackedTargetX = veh->x;
+                    trackedTargetZ = veh->z;
+                    haveTrackedTarget = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // "Ready to deliver": every remaining unit of a job's current stage is already on the
+    // truck, so the next action is a drop-off instead of another pickup.
+    {
+        auto stageNeeds = [&](const ObjectiveState& o,
+                              std::unordered_map<std::string, int>& need) {
+            need.clear();
+            for (const CargoNeed& c : o.cargos) {
+                if (!c.map.empty() && c.map != level.id) continue;
+                const int rem = std::max(0, c.aim - c.cur);
+                if (rem > 0) need[c.cargo] += rem;
+            }
+            return !need.empty();
+        };
+        auto isReady = [&](const ObjectiveState& o,
+                           std::unordered_map<std::string, int>& need) {
+            if (!stageNeeds(o, need)) return false;
+            for (const auto& [cid, n] : need) {
+                if (save.GetCarriedCount(cid) < n) return false;
+            }
+            return true;
+        };
+        std::unordered_map<std::string, int> need;
+        if (!save.tracked.empty()) {
+            if (auto it = activeById.find(save.tracked); it != activeById.end()) {
+                if (isReady(*it->second, need)) {
+                    out.tracked.readyNow = true;
+                    const Zone* rz = nullptr;
+                    for (const CargoNeed& c : it->second->cargos) {
+                        if (!c.map.empty() && c.map != level.id) continue;
+                        if (c.aim <= c.cur) continue;
+                        rz = level.FindZone(c.zone);
+                        if (rz != nullptr) break;
+                    }
+                    if (rz != nullptr) {
+                        out.tracked.readyZoneName = strings.ZoneName(*rz);
+                        out.tracked.readyDist =
+                            Dist2D(rz->x - gs.position.x, rz->z - gs.position.z);
+                    } else if (out.tracked.hasTargetZone) {
+                        out.tracked.readyZoneName = out.tracked.targetZoneName;
+                        out.tracked.readyDist = out.tracked.targetDist;
+                    }
+                }
+            }
+        }
+        for (const ObjectiveState& o : save.active) {
+            if (o.finished || o.id == save.tracked) continue;
+            if (isReady(o, need)) ++out.otherReadyJobs;
+        }
+    }
+
+    // Build multi-leg active route polyline (waypoints -> 2-leg tracked -> gateway/pickups -> forward heading)
+    // and record any broken bridges/roadblocks that force our tracked route to detour.
+    struct RouteSeg {
+        float x0 = 0.0f;
+        float z0 = 0.0f;
+        float x1 = 0.0f;
+        float z1 = 0.0f;
+        float len = 0.0f;
+    };
+    std::vector<RouteSeg> routeSegs;
+    std::vector<Vec2> activeRoadPolyline;
+    std::set<std::string> trackedRouteBlockerIds;
+    const auto addSeg = [&](float x0, float z0, float x1, float z1) {
+        const float len = Dist2D(x1 - x0, z1 - z0);
+        if (len <= 25.0f) return;
+        routeSegs.push_back(RouteSeg{x0, z0, x1, z1, len});
+        if (haveRoadGrid) {
+            const bool isStaticLeg = !(std::fabs(x0 - gs.position.x) < 1e-3f &&
+                                       std::fabs(z0 - gs.position.z) < 1e-3f);
+            const RoadPathResult& rp = s_routeCache.GetOrCompute(
+                *level.roadGrid, x0, z0, x1, z1, &save.finished, true, isStaticLeg);
+            if (rp.detouredAroundBlocker && !rp.avoidedBlockerQuestId.empty()) {
+                trackedRouteBlockerIds.insert(rp.avoidedBlockerQuestId);
+            }
+            if (rp.valid && rp.points.size() >= 2) {
+                for (size_t pi = 0; pi < rp.points.size(); ++pi) {
+                    if (!activeRoadPolyline.empty() && pi == 0 &&
+                        Dist2D(activeRoadPolyline.back().x - rp.points[0].x,
+                               activeRoadPolyline.back().z - rp.points[0].z) < 2.0f) {
+                        continue;
+                    }
+                    activeRoadPolyline.push_back(rp.points[pi]);
+                }
+            }
+        }
+    };
+
+    if (gs.valid) {
+        std::vector<Vec3> wps;
+        for (const Waypoint& wp : save.waypoints) {
+            if (wp.map == level.id) {
+                wps.push_back(Vec3{wp.x * cfg.waypointScale, 0.0f, wp.z * cfg.waypointScale});
+            }
+        }
+        if (!wps.empty()) {
+            float px = gs.position.x;
+            float pz = gs.position.z;
+            for (const Vec3& wp : wps) {
+                addSeg(px, pz, wp.x, wp.z);
+                px = wp.x;
+                pz = wp.z;
+            }
+            if (haveTrackedTarget && Dist2D(trackedTargetX - px, trackedTargetZ - pz) > 80.0f) {
+                addSeg(px, pz, trackedTargetX, trackedTargetZ);
+            }
+        } else if (out.tracked.hasTracked && out.tracked.onCurrentMap && haveTrackedTarget) {
+            const Zone* bestPk = nullptr;
+            float bestPkDist = 1e30f;
+            int addedSources = 0;
+            for (const TrackedCargoRow& row : out.tracked.cargoRows) {
+                if (row.cur >= row.aim) continue;
+                const Zone* rowDrop = !row.dropoffZoneId.empty()
+                                          ? level.FindZone(row.dropoffZoneId)
+                                          : nullptr;
+                const float dxTarget = rowDrop ? rowDrop->x : trackedTargetX;
+                const float dzTarget = rowDrop ? rowDrop->z : trackedTargetZ;
+                if (row.hasLocalSource) {
+                    const Zone* sz = level.FindZone(row.sourceZoneId);
+                    if (!sz) continue;
+                    if (Dist2D(sz->x - dxTarget, sz->z - dzTarget) <= 60.0f) continue;
+                    if (row.sourceDist < bestPkDist) {
+                        bestPkDist = row.sourceDist;
+                        bestPk = sz;
+                    }
+                    if (addedSources < 2) {
+                        addSeg(gs.position.x, gs.position.z, sz->x, sz->z);
+                        addSeg(sz->x, sz->z, dxTarget, dzTarget);
+                        ++addedSources;
+                    }
+                } else {
+                    // Dropped/world-spawn tracked cargo (e.g. Lost Cargo): trace player -> pallet -> dropoff
+                    const Quest* tq = level.FindQuest(out.tracked.questId);
+                    const std::string giverId = tq ? tq->giver : std::string{};
+                    for (const std::string& zn : out.tracked.stageZoneIds) {
+                        if (zn == giverId || zn == row.dropoffZoneId || zn == out.tracked.targetZoneId)
+                            continue;
+                        if (const Zone* pz = level.FindZone(zn)) {
+                            addSeg(gs.position.x, gs.position.z, pz->x, pz->z);
+                            addSeg(pz->x, pz->z, dxTarget, dzTarget);
+                            ++addedSources;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (out.tracked.cargoRows.empty()) {
+                // Tracked vehicle/trailer recovery: trace player -> stuck vehicle -> dropoff
+                const auto trActIt = activeById.find(save.tracked);
+                if (trActIt != activeById.end() && !trActIt->second->trucks.empty()) {
+                    for (const TruckNeed& tn : trActIt->second->trucks) {
+                        if (tn.delivered) continue;
+                        if (!tn.map.empty() && tn.map != level.id) continue;
+                        const WorldVehicleEntry* veh = findWorldVehicle(tn.truckId);
+                        const Zone* dz = level.FindZone(tn.zone);
+                        if (veh && dz) {
+                            addSeg(gs.position.x, gs.position.z, veh->x, veh->z);
+                            addSeg(veh->x, veh->z, dz->x, dz->z);
+                            ++addedSources;
+                            break;
+                        }
+                    }
+                } else if (const Quest* tq = level.FindQuest(save.tracked);
+                           tq && !tq->stages.empty()) {
+                    const size_t stIdx = std::min<size_t>(
+                        static_cast<size_t>(std::max(0, out.tracked.stageIndex)),
+                        tq->stages.size() - 1);
+                    const QuestStage& tst = tq->stages[stIdx];
+                    for (const StageTruck& tr : tst.trucks) {
+                        if (!tr.map.empty() && tr.map != level.id) continue;
+                        const WorldVehicleEntry* veh = findWorldVehicle(tr.truckId);
+                        const Zone* dz = level.FindZone(tr.zone);
+                        if (veh && dz) {
+                            addSeg(gs.position.x, gs.position.z, veh->x, veh->z);
+                            addSeg(veh->x, veh->z, dz->x, dz->z);
+                            ++addedSources;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ((!bestPk && addedSources == 0) || routeSegs.empty()) {
+                addSeg(gs.position.x, gs.position.z, trackedTargetX, trackedTargetZ);
+            }
+        } else if (out.tracked.hasTracked && !out.tracked.onCurrentMap) {
+            for (const TrackedCargoRow& row : out.tracked.cargoRows) {
+                if (row.cur >= row.aim || !row.hasLocalSource) continue;
+                if (const Zone* sz = level.FindZone(row.sourceZoneId)) {
+                    addSeg(gs.position.x, gs.position.z, sz->x, sz->z);
+                }
+            }
+            const auto gwIt = gatewaysByDest.find(out.tracked.mapId);
+            if (gwIt != gatewaysByDest.end() && gwIt->second.zone) {
+                addSeg(gs.position.x, gs.position.z, gwIt->second.zone->x, gwIt->second.zone->z);
+            }
+        }
+        if (routeSegs.empty()) {
+            const float flen = std::hypot(gs.forward.x, gs.forward.z);
+            if (flen > 1e-3f) {
+                const float fx = gs.forward.x / flen;
+                const float fz = gs.forward.z / flen;
+                addSeg(gs.position.x, gs.position.z, gs.position.x + fx * 650.0f,
+                       gs.position.z + fz * 650.0f);
+            }
+        }
+    }
+
+    const auto evalRouteProximity = [&](float zx, float zz) -> std::pair<bool, float> {
+        if (activeRoadPolyline.size() >= 2) {
+            const PolylineProximity prox =
+                EvalPolylineProximity(activeRoadPolyline, zx, zz, cfg.routeCorridorMeters);
+            return {prox.withinCorridor,
+                    prox.withinCorridor ? (prox.minDistanceMeters * 2.0f) : 0.0f};
+        }
+        bool onRoute = false;
+        float bestDetour = 1e30f;
+        for (const RouteSeg& seg : routeSegs) {
+            const float rdx = seg.x1 - seg.x0;
+            const float rdz = seg.z1 - seg.z0;
+            const float rLenSq = seg.len * seg.len;
+            if (rLenSq <= 1.0f) continue;
+            const float t = ((zx - seg.x0) * rdx + (zz - seg.z0) * rdz) / rLenSq;
+            if (t < -0.05f || t > 1.08f) continue;
+            const float px = seg.x0 + t * rdx;
+            const float pz = seg.z0 + t * rdz;
+            const float perp = Dist2D(zx - px, zz - pz);
+            if (perp <= cfg.routeCorridorMeters) {
+                const float d0 = Dist2D(zx - seg.x0, zz - seg.z0);
+                const float d1 = Dist2D(seg.x1 - zx, seg.z1 - zz);
+                const float det = std::max(0.0f, d0 + d1 - seg.len);
+                if (!onRoute || det < bestDetour) {
+                    onRoute = true;
+                    bestDetour = det;
+                }
+            }
+        }
+        return {onRoute, onRoute ? bestDetour : 0.0f};
+    };
+
+    struct DemandAccum {
+        std::string cargoName;
+        int totalNeeded = 0;
+        int trackedNeeded = 0;
+        std::set<std::string> jobs;
+    };
+    std::unordered_map<std::string, DemandAccum> demandMap;
+    if (out.tracked.hasTracked && out.tracked.onCurrentMap) {
+        for (const TrackedCargoRow& r : out.tracked.cargoRows) {
+            const int rem = std::max(0, r.aim - r.cur);
+            if (rem <= 0) continue;
+            auto& d = demandMap[r.cargoId];
+            d.cargoName = r.cargoName;
+            d.totalNeeded += rem;
+            d.trackedNeeded += rem;
+            d.jobs.insert(out.tracked.questId);
+        }
+    }
+
+    std::vector<TripSuggestion> tripCandidates;
+
+    std::set<std::string> processedQuests;
+    for (const Quest& q : level.quests) {
+        if (!processedQuests.insert(q.id).second) continue;
+        if (save.finished.count(q.id)) continue;
+
+        const bool isTracked = (q.id == save.tracked);
+        const auto activeIt = activeById.find(q.id);
+        const bool isActive = (activeIt != activeById.end());
+
+        QuestStatus status = QuestStatus::Unaccepted;
+        if (isTracked) {
+            status = QuestStatus::Tracked;
+        } else if (isActive) {
+            status = QuestStatus::Active;
+        } else {
+            // Timed contests are optional separate challenges (not in the Tasks list and
+            // cannot be bundled along the way until explicitly started at their trigger).
+            if (q.kind == "contest") continue;
+            if (QuestBlocked(q, save)) continue;
+            if (!cfg.showUnacceptedQuests) continue;
+            if (q.kind == "contract") status = QuestStatus::Contract;
+            else if (save.discovered.count(q.id)) status = QuestStatus::Discovered;
+            else status = QuestStatus::Unaccepted;
+        }
+
+        struct ZoneAccum {
+            const Zone* zone = nullptr;
+            std::vector<PinCargoItem> cargos;
+            int totalSlots = 0;
+            bool hasLogs = false;
+            std::string nonCargo;
+        };
+        std::unordered_map<std::string, ZoneAccum> zoneNeeds;
+        std::vector<std::string> zoneOrder;
+        auto getAccum = [&](const std::string& zn) -> ZoneAccum* {
+            const Zone* z = level.FindZone(zn);
+            if (!z) return nullptr;
+            auto it = zoneNeeds.find(zn);
+            if (it == zoneNeeds.end()) {
+                zoneOrder.push_back(zn);
+                it = zoneNeeds.emplace(zn, ZoneAccum{z, {}, 0, false, {}}).first;
+            }
+            return &it->second;
+        };
+
+        struct QuestTruckLeg {
+            std::string truckId;
+            std::string vehName;
+            const WorldVehicleEntry* veh = nullptr;
+            const Zone* dropZone = nullptr;
+        };
+        struct QuestRepairLeg {
+            std::string truckId;
+            std::string vehName;
+            const WorldVehicleEntry* veh = nullptr;
+            bool needsRepair = true;
+            bool needsRefuel = true;
+        };
+        std::vector<QuestTruckLeg> questTruckLegs;
+        std::vector<QuestRepairLeg> questRepairLegs;
+        std::vector<const Zone*> questVisitZones;
+        std::set<std::string> seenVisitZoneNames;
+        bool hasUnresolvedCrossMapTruck = false;
+
+        const size_t currentStageIdx = [&]() -> size_t {
+            if (q.stages.empty()) return 0;
+            if (isActive) {
+                const int m = MatchStage(q, activeIt->second->zones, activeIt->second);
+                if (m >= 0 && static_cast<size_t>(m) < q.stages.size()) {
+                    return static_cast<size_t>(m);
+                }
+            }
+            return 0;
+        }();
+        const bool hasMoreStages =
+            !q.stages.empty() && (currentStageIdx + 1 < q.stages.size());
+
+        if (isActive) {
+            const ObjectiveState& st = *activeIt->second;
+            std::set<int> seenAction;
+            for (const CargoNeed& cn : st.cargos) {
+                if (!cn.map.empty() && cn.map != level.id) continue;
+                const int rem = std::max(0, cn.aim - cn.cur);
+                if (rem <= 0) continue;
+                if (!isTracked && (cn.actionId == 0 || seenAction.insert(cn.actionId).second)) {
+                    auto& dm = demandMap[cn.cargo];
+                    dm.cargoName = strings.CargoName(cn.cargo);
+                    dm.totalNeeded += rem;
+                    dm.jobs.insert(q.id);
+                }
+                if (ZoneAccum* za = getAccum(cn.zone)) {
+                    const int s = strings.CargoSlots(cn.cargo);
+                    za->cargos.push_back(PinCargoItem{cn.cargo, strings.CargoName(cn.cargo), rem,
+                                                      cn.aim, s, cn.actionId});
+                    AccumulateSlotTotals(rem, s, za->totalSlots, za->hasLogs);
+                }
+            }
+            for (const TruckNeed& tn : st.trucks) {
+                if (tn.delivered) continue;
+                if (!tn.map.empty() && tn.map != level.id) continue;
+                if (ZoneAccum* za = getAccum(tn.zone)) {
+                    const WorldVehicleEntry* veh = findWorldVehicle(tn.truckId);
+                    const std::string vLabel = formatVehicleLabel(tn.truckId, veh);
+                    if (!za->nonCargo.empty()) za->nonCargo += ", ";
+                    za->nonCargo += veh ? ("Tow " + vLabel) : FormatTruckDelivery(tn.truckId);
+                    questTruckLegs.push_back(QuestTruckLeg{tn.truckId, vLabel, veh, za->zone});
+                    if (!veh) hasUnresolvedCrossMapTruck = true;
+                }
+            }
+            for (const VisitNeed& vn : st.visits) {
+                if (vn.visited) continue;
+                if (!vn.map.empty() && vn.map != level.id) continue;
+                if (ZoneAccum* za = getAccum(vn.zone)) {
+                    if (za->nonCargo.empty()) za->nonCargo = "Visit " + strings.ZoneName(*za->zone);
+                    if (seenVisitZoneNames.insert(za->zone->name).second) {
+                        questVisitZones.push_back(za->zone);
+                    }
+                }
+            }
+            for (const RepairNeed& rn : st.repairs) {
+                if (rn.repaired && rn.refueled) continue;
+                const WorldVehicleEntry* veh = findWorldVehicle(rn.truckId);
+                if (!veh) continue;
+                questRepairLegs.push_back(QuestRepairLeg{
+                    rn.truckId, formatVehicleLabel(rn.truckId, veh), veh, !rn.repaired, !rn.refueled});
+            }
+        } else if (!q.stages.empty()) {
+            const QuestStage& st = q.stages.front();
+            int nextSyntheticActionId = 1;
+            for (const StageDelivery& sd : st.deliveries) {
+                if (!sd.map.empty() && sd.map != level.id) continue;
+                if (sd.count <= 0) continue;
+                if (ZoneAccum* za = getAccum(sd.zone)) {
+                    const int s = strings.CargoSlots(sd.cargo);
+                    za->cargos.push_back(PinCargoItem{sd.cargo, strings.CargoName(sd.cargo),
+                                                      sd.count, sd.count, s,
+                                                      nextSyntheticActionId++});
+                    AccumulateSlotTotals(sd.count, s, za->totalSlots, za->hasLogs);
+                    if (!isTracked) {
+                        auto& dm = demandMap[sd.cargo];
+                        dm.cargoName = strings.CargoName(sd.cargo);
+                        dm.totalNeeded += sd.count;
+                        dm.jobs.insert(q.id);
+                    }
+                }
+            }
+            for (const StageTruck& tr : st.trucks) {
+                if (!tr.map.empty() && tr.map != level.id) continue;
+                if (ZoneAccum* za = getAccum(tr.zone)) {
+                    const WorldVehicleEntry* veh = findWorldVehicle(tr.truckId);
+                    const std::string vLabel = formatVehicleLabel(tr.truckId, veh);
+                    if (!za->nonCargo.empty()) za->nonCargo += ", ";
+                    za->nonCargo += veh ? ("Tow " + vLabel) : FormatTruckDelivery(tr.truckId);
+                    questTruckLegs.push_back(QuestTruckLeg{tr.truckId, vLabel, veh, za->zone});
+                    if (!veh) hasUnresolvedCrossMapTruck = true;
+                }
+            }
+            for (const StageZoneRef& vr : st.visits) {
+                if (!vr.map.empty() && vr.map != level.id) continue;
+                if (ZoneAccum* za = getAccum(vr.zone)) {
+                    if (za->nonCargo.empty()) za->nonCargo = "Visit " + strings.ZoneName(*za->zone);
+                    if (seenVisitZoneNames.insert(za->zone->name).second) {
+                        questVisitZones.push_back(za->zone);
+                    }
+                }
+            }
+            for (const StageZoneRef& ar : st.actions) {
+                if (!ar.map.empty() && ar.map != level.id) continue;
+                if (ZoneAccum* za = getAccum(ar.zone)) {
+                    if (za->nonCargo.empty()) za->nonCargo = "Action at " + strings.ZoneName(*za->zone);
+                    if (seenVisitZoneNames.insert(za->zone->name).second) {
+                        questVisitZones.push_back(za->zone);
+                    }
+                }
+            }
+            // Unaccepted repair-first tasks (Stage 0 empty, Stage 1 tows the repaired truck):
+            // surface the Stage 0 broken vehicle using Stage 1's truckId so repair tasks appear!
+            if (zoneOrder.empty() && st.deliveries.empty() && st.trucks.empty() &&
+                st.visits.empty() && st.actions.empty() && q.stages.size() >= 2) {
+                for (const StageTruck& tr : q.stages[1].trucks) {
+                    if (!tr.map.empty() && tr.map != level.id) continue;
+                    const WorldVehicleEntry* veh = findWorldVehicle(tr.truckId);
+                    if (!veh) continue;
+                    questRepairLegs.push_back(QuestRepairLeg{
+                        tr.truckId, formatVehicleLabel(tr.truckId, veh), veh, true, true});
+                }
+            }
+        }
+
+        if (zoneOrder.empty() && questRepairLegs.empty()) continue;
+
+        const std::string qTitle = strings.QuestName(q.id, q.name);
+
+        float questMinDist = 1e30f;
+        float questMinAngle = 0.0f;
+        bool questShares = false;
+        bool questOnRoute = false;
+        int questTotalSlots = 0;
+        bool questHasLogs = false;
+        std::string questSummaryText;
+
+        struct CargoDropBest {
+            std::string cargoId;
+            std::string cargoName;
+            int totalRemaining = 0;
+            int perUnitSlots = 1;
+            bool hasLogs = false;
+            const Zone* nearestDrop = nullptr;
+            float dropDist = 1e30f;
+            float dropRelAngle = 0.0f;
+            std::set<int> seenActions;
+        };
+        std::unordered_map<std::string, CargoDropBest> questCargoMap;
+
+        for (const std::string& zn : zoneOrder) {
+            const ZoneAccum& za = zoneNeeds[zn];
+            const float dx = za.zone->x - gs.position.x;
+            const float dz = za.zone->z - gs.position.z;
+            const float dist = Dist2D(dx, dz);
+            const float relAng = RelativeBearingRad(gs, cfg, dx, dz);
+
+            bool shares = false;
+            for (const PinCargoItem& ci : za.cargos) {
+                if (trackedCargos.count(ci.cargoId)) {
+                    shares = true;
+                    break;
+                }
+            }
+
+            const auto [onRoute, detour] =
+                isTracked ? std::pair<bool, float>{false, 0.0f}
+                          : evalRouteProximity(za.zone->x, za.zone->z);
+
+            if (dist < questMinDist) {
+                questMinDist = dist;
+                questMinAngle = relAng;
+            }
+            questShares = questShares || shares;
+            questOnRoute = questOnRoute || onRoute;
+            questTotalSlots += za.totalSlots;
+            questHasLogs = questHasLogs || za.hasLogs;
+            if (questSummaryText.empty()) {
+                questSummaryText = FormatShortCargos(za.cargos, za.nonCargo);
+            }
+
+            if (!isTracked) {
+                for (const PinCargoItem& ci : za.cargos) {
+                    auto& cdb = questCargoMap[ci.cargoId];
+                    if (!cdb.nearestDrop) {
+                        cdb.cargoId = ci.cargoId;
+                        cdb.cargoName = ci.cargoName;
+                        cdb.perUnitSlots = ci.slots;
+                        cdb.hasLogs = (ci.slots < 0);
+                        cdb.totalRemaining = ci.remaining;
+                        if (ci.actionId > 0) cdb.seenActions.insert(ci.actionId);
+                        cdb.nearestDrop = za.zone;
+                        cdb.dropDist = dist;
+                        cdb.dropRelAngle = relAng;
+                    } else {
+                        if (ci.actionId > 0 && cdb.seenActions.insert(ci.actionId).second) {
+                            cdb.totalRemaining += ci.remaining;
+                        }
+                        if (dist < cdb.dropDist) {
+                            cdb.nearestDrop = za.zone;
+                            cdb.dropDist = dist;
+                            cdb.dropRelAngle = relAng;
+                        }
+                    }
+                }
+                OpenPin pin;
+                pin.questId = q.id;
+                pin.questTitle = qTitle;
+                pin.questKind = q.kind;
+                pin.infraTag = q.infraTag;
+                pin.status = status;
+                pin.zoneId = za.zone->name;
+                pin.zoneName = strings.ZoneName(*za.zone);
+                pin.giverZoneId = q.giver;
+                pin.x = za.zone->x;
+                pin.z = za.zone->z;
+                pin.dist = dist;
+                pin.relAngleRad = relAng;
+                pin.cargos = za.cargos;
+                pin.totalSlots = za.totalSlots;
+                pin.hasLogs = za.hasLogs;
+                pin.nonCargoSummary = za.nonCargo;
+                pin.sharesTrackedCargo = shares;
+                pin.onRoute = onRoute;
+                pin.detourMeters = detour;
+                pin.rewardMoney = q.money;
+                pin.rewardExp = q.exp;
+                out.pins.push_back(std::move(pin));
+            }
+        }
+
+        // Repair/refuel pins for broken vehicles on this map (when no delivery/visit zone exists)
+        for (const QuestRepairLeg& rleg : questRepairLegs) {
+            if (!rleg.veh) continue;
+            const float dx = rleg.veh->x - gs.position.x;
+            const float dz = rleg.veh->z - gs.position.z;
+            const float dist = Dist2D(dx, dz);
+            const float relAng = RelativeBearingRad(gs, cfg, dx, dz);
+            const auto [onRoute, detour] =
+                isTracked ? std::pair<bool, float>{false, 0.0f}
+                          : evalRouteProximity(rleg.veh->x, rleg.veh->z);
+            const char* verb = (rleg.needsRepair && rleg.needsRefuel)
+                                   ? "Repair & Refuel "
+                                   : (rleg.needsRepair ? "Repair " : "Refuel ");
+            const std::string repSummary = std::string(verb) + rleg.vehName;
+            if (dist < questMinDist) {
+                questMinDist = dist;
+                questMinAngle = relAng;
+            }
+            questOnRoute = questOnRoute || onRoute;
+            if (questSummaryText.empty()) questSummaryText = repSummary;
+            if (!isTracked) {
+                OpenPin pin;
+                pin.questId = q.id;
+                pin.questTitle = qTitle;
+                pin.questKind = q.kind;
+                pin.infraTag = q.infraTag;
+                pin.status = status;
+                pin.zoneId = "__repair_" + rleg.truckId;
+                pin.zoneName = rleg.vehName;
+                pin.giverZoneId = q.giver;
+                pin.x = rleg.veh->x;
+                pin.z = rleg.veh->z;
+                pin.dist = dist;
+                pin.relAngleRad = relAng;
+                pin.nonCargoSummary = repSummary;
+                pin.onRoute = onRoute;
+                pin.detourMeters = detour;
+                pin.rewardMoney = q.money;
+                pin.rewardExp = q.exp;
+                out.pins.push_back(std::move(pin));
+            }
+        }
+
+        // Build Quick Wins & On-Route TripSuggestions for non-tracked open quests
+        if (!isTracked) {
+            const Zone* taskGiverZone =
+                (status != QuestStatus::Active && q.kind == "task" && !q.giver.empty())
+                    ? level.FindZone(q.giver)
+                    : nullptr;
+            const bool oneCargoLeft =
+                (questCargoMap.size() == 1) && questTruckLegs.empty() && questVisitZones.empty() &&
+                questRepairLegs.empty() && !hasMoreStages;
+            bool emittedAnyForQuest = false;
+
+            // SnowRunner progression force-multipliers:
+            // 1. Clearing a bridge/roadblock that is CURRENTLY forcing our tracked route to detour!
+            // 2. Unlocking a local warehouse/craft that supplies cargo our tracked mission lacks!
+            // 3. Tiered infrastructure value (Garage > Gateway/Fuel > Bridge/Roadblock > Supply)
+            //    plus downstream unlock count (quests waiting on this quest as a blocker).
+            const bool clearsDetour = trackedRouteBlockerIds.count(q.id) != 0;
+            const auto unlocksTrackedIt = trackedUnlockableQuests.find(q.id);
+            const bool unlocksTrackedCargo = (unlocksTrackedIt != trackedUnlockableQuests.end());
+            const int unlocksDownstream = [&]() {
+                const auto dit = directUnlocksCount.find(q.id);
+                return dit != directUnlocksCount.end() ? dit->second : 0;
+            }();
+            const int infraTierScore = [&]() {
+                int s = std::min(6, unlocksDownstream) * 350;
+                if (clearsDetour) s += 8500;
+                if (unlocksTrackedCargo) s += 8200;
+                if (q.infraTag == "UNLOCKS GARAGE") s += 4200;
+                else if (q.infraTag == "UNLOCKS GATEWAY" || q.infraTag == "UNLOCKS FUEL") s += 3400;
+                else if (q.infraTag == "BRIDGE" || q.infraTag == "ROADBLOCK") s += 2600;
+                else if (!q.infraTag.empty()) s += 2400;
+                return s;
+            }();
+            const int statusBonus = (status == QuestStatus::Active)
+                                        ? 1400
+                                        : (status == QuestStatus::Contract
+                                               ? 950
+                                               : (status == QuestStatus::Discovered ? 500 : 200));
+
+            // A. Cargo delivery legs (multi-warehouse optimal source OR world-dropped cargo zones)
+            for (const auto& [cid, cdb] : questCargoMap) {
+                if (!cdb.nearestDrop || cdb.totalRemaining <= 0) continue;
+
+                // Cargo already on the truck: offer the delivery leg directly instead of a
+                // pickup trip (works even when this map has no local source for it).
+                const int carriedNow = save.GetCarriedCount(cid);
+                if (carriedNow > 0) {
+                    const Zone* dp = cdb.nearestDrop;
+                    const int deliverable = std::min(carriedNow, cdb.totalRemaining);
+                    const auto [dpOnRoute, dpDet] = evalRouteProximity(dp->x, dp->z);
+                    const bool sameDrop =
+                        haveTrackedTarget &&
+                        (dp->name == out.tracked.targetZoneId ||
+                         Dist2D(dp->x - trackedTargetX, dp->z - trackedTargetZ) <= 150.0f);
+                    float totalDist = cdb.dropDist;
+                    int stops = 1;
+                    if (taskGiverZone &&
+                        Dist2D(taskGiverZone->x - dp->x, taskGiverZone->z - dp->z) > 60.0f) {
+                        totalDist =
+                            Dist2D(taskGiverZone->x - gs.position.x,
+                                   taskGiverZone->z - gs.position.z) +
+                            Dist2D(dp->x - taskGiverZone->x, dp->z - taskGiverZone->z);
+                        stops = 2;
+                    }
+                    TripSuggestion ts;
+                    ts.questId = q.id;
+                    ts.questTitle = qTitle;
+                    ts.infraTag = q.infraTag;
+                    ts.status = status;
+                    ts.badge = TripBadgeKind::Onboard;
+                    ts.hasPickup = false;
+                    ts.stopCount = stops;
+                    if (taskGiverZone) ts.giverZoneId = q.giver;
+                    ts.cargoId = cid;
+                    ts.cargoName = cdb.cargoName;
+                    ts.countNeeded = deliverable;
+                    ts.slots = 0;
+                    ts.hasLogs = cdb.hasLogs;
+                    ts.completesQuest = oneCargoLeft && deliverable >= cdb.totalRemaining;
+                    ts.dropoffZoneId = dp->name;
+                    ts.dropoffZoneName = strings.ZoneName(*dp);
+                    ts.dropoffX = dp->x;
+                    ts.dropoffZ = dp->z;
+                    ts.dropoffDist = cdb.dropDist;
+                    ts.dropoffRelAngle = cdb.dropRelAngle;
+                    ts.totalTripMeters = totalDist;
+                    ts.onRoute = dpOnRoute || sameDrop;
+                    ts.detourMeters = sameDrop ? 0.0f : dpDet;
+                    ts.sameDropoff = sameDrop;
+                    ts.clearsTrackedDetour = clearsDetour;
+                    ts.unlocksTrackedCargo = unlocksTrackedCargo;
+                    ts.actionHint = "Deliver onboard " + cdb.cargoName + " x" +
+                                    std::to_string(deliverable);
+                    if (sameDrop) ts.actionHint += " (same dropoff)";
+                    else if (clearsDetour) ts.actionHint += " (clears route)";
+                    ts.score = 20000 + (sameDrop ? 2500 : 0) + (dpOnRoute ? 1200 : 0) +
+                               std::min(2500, infraTierScore / 3) + statusBonus / 2 -
+                               static_cast<int>(totalDist * 0.5f);
+                    tripCandidates.push_back(std::move(ts));
+                    emittedAnyForQuest = true;
+                    continue;
+                }
+
+                const Zone* dp = cdb.nearestDrop;
+                const Zone* pk = nullptr;
+                std::string pkDisplayName;
+                float pkDist = 0.0f;
+                float pkRelAngle = 0.0f;
+                int pkStock = -1;
+                float extraPalletHaul = 0.0f;
+                int extraPalletStops = 0;
+                std::vector<std::string> extraPalletZoneIds;
+
+                // Choose optimal warehouse for (player -> warehouse -> dropoff), preferring
+                // co-loading at a warehouse the tracked mission is ALREADY visiting!
+                const LocalSource* chosenSrc = chooseBestSource(
+                    cid, true, dp->x, dp->z, cdb.totalRemaining, trackedPickupZones);
+                if (chosenSrc && chosenSrc->zone) {
+                    pk = chosenSrc->zone;
+                    pkDisplayName = chosenSrc->zoneDisplayName;
+                    pkDist = chosenSrc->dist;
+                    pkRelAngle = chosenSrc->relAngle;
+                    pkStock = chosenSrc->stock;
+                } else {
+                    // Fallback for dropped/world-spawn special cargo (e.g. Lost Cargo pallets):
+                    // look for non-dropoff, non-giver stage zones on this map where the cargo sits.
+                    const std::vector<std::string>* stZones = nullptr;
+                    if (isActive && !activeIt->second->zones.empty()) {
+                        stZones = &activeIt->second->zones;
+                    } else if (currentStageIdx < q.stages.size()) {
+                        stZones = &q.stages[currentStageIdx].zones;
+                    }
+                    std::vector<const Zone*> droppedZones;
+                    if (stZones) {
+                        for (const std::string& zn : *stZones) {
+                            if (zn == q.giver || zoneNeeds.count(zn)) continue;
+                            if (const Zone* dz = level.FindZone(zn)) {
+                                if (std::find(droppedZones.begin(), droppedZones.end(), dz) ==
+                                    droppedZones.end()) {
+                                    droppedZones.push_back(dz);
+                                }
+                            }
+                        }
+                    }
+                    if (!droppedZones.empty()) {
+                        // Nearest-neighbor chain over dropped cargo spots -> dropoff
+                        std::vector<bool> used(droppedZones.size(), false);
+                        float cx = gs.position.x, cz = gs.position.z;
+                        const Zone* firstSpot = nullptr;
+                        const Zone* prevSpot = nullptr;
+                        for (size_t step = 0; step < droppedZones.size(); ++step) {
+                            size_t bestI = droppedZones.size();
+                            float bestD = 1e30f;
+                            for (size_t k = 0; k < droppedZones.size(); ++k) {
+                                if (used[k]) continue;
+                                const float d =
+                                    Dist2D(droppedZones[k]->x - cx, droppedZones[k]->z - cz);
+                                if (d < bestD) {
+                                    bestD = d;
+                                    bestI = k;
+                                }
+                            }
+                            if (bestI >= droppedZones.size()) break;
+                            used[bestI] = true;
+                            const Zone* curSpot = droppedZones[bestI];
+                            if (!firstSpot) {
+                                firstSpot = curSpot;
+                                pkDist = bestD;
+                                pkRelAngle = RelativeBearingRad(gs, cfg, curSpot->x - gs.position.x,
+                                                                curSpot->z - gs.position.z);
+                            } else if (prevSpot) {
+                                extraPalletHaul += bestD;
+                                ++extraPalletStops;
+                                extraPalletZoneIds.push_back(curSpot->name);
+                            }
+                            prevSpot = curSpot;
+                            cx = curSpot->x;
+                            cz = curSpot->z;
+                        }
+                        if (firstSpot && prevSpot) {
+                            pk = firstSpot;
+                            pkDisplayName = strings.ZoneName(*firstSpot);
+                            if (droppedZones.size() > 1) {
+                                pkDisplayName +=
+                                    " (+" + std::to_string(droppedZones.size() - 1) + ")";
+                            }
+                            const float directHaul =
+                                Dist2D(dp->x - firstSpot->x, dp->z - firstSpot->z);
+                            const float tailToDrop =
+                                Dist2D(dp->x - prevSpot->x, dp->z - prevSpot->z);
+                            extraPalletHaul =
+                                std::max(0.0f, extraPalletHaul + tailToDrop - directHaul);
+                        }
+                    }
+                }
+                if (!pk) continue;
+
+                if (pk->name == dp->name) continue;
+                const float haul =
+                    Dist2D(dp->x - pk->x, dp->z - pk->z) + extraPalletHaul;
+                const GiverTripEval gEval = evalPickupDropoffWithGiver(
+                    taskGiverZone, pk->x, pk->z, dp->x, dp->z, pkDist, haul);
+                const float trip = gEval.totalMeters;
+                const int legSlots =
+                    cdb.hasLogs ? 0 : (cdb.perUnitSlots * std::max(1, cdb.totalRemaining));
+                const bool shares = trackedCargos.count(cid) != 0;
+
+                // Single-trip synergy multipliers:
+                // - samePickupWarehouse: zero extra pickup stop (co-load at tracked warehouse!)
+                // - sameDropoff: zero extra dropoff stop (deliver to same site as tracked!)
+                // - isBackhaul: pickup sits right by tracked dropoff (chain after unloading!)
+                const bool sameWh =
+                    extraPalletStops == 0 && !trackedPickupZones.empty() &&
+                    trackedPickupZones.count(pk->name) != 0 &&
+                    (pkStock < 0 || pkStock >= cdb.totalRemaining);
+                const bool sameDrop =
+                    haveTrackedTarget &&
+                    (dp->name == out.tracked.targetZoneId ||
+                     Dist2D(dp->x - trackedTargetX, dp->z - trackedTargetZ) <= 150.0f);
+                const bool backhaul =
+                    haveTrackedTarget && !sameWh &&
+                    Dist2D(pk->x - trackedTargetX, pk->z - trackedTargetZ) <= 320.0f;
+
+                const auto [pkOnRoute, pkDet] = evalRouteProximity(pk->x, pk->z);
+                const auto [dpOnRoute, dpDet] = evalRouteProximity(dp->x, dp->z);
+                // Passing only the dropoff does NOT make a task "on route" if you must drive
+                // far out of your way to pick up the cargo first.
+                const bool legOnRoute = pkOnRoute || sameWh || backhaul ||
+                                        (dpOnRoute && pkDist <= 650.0f && haul <= 650.0f);
+                const float bestDet =
+                    sameWh ? 0.0f
+                           : ((pkOnRoute && dpOnRoute) ? std::min(pkDet, dpDet)
+                                                       : (pkOnRoute ? pkDet : dpDet));
+
+                const bool grabHere = (pkDist <= 260.0f && haul <= 950.0f &&
+                                       gEval.giverExtraMeters <= 220.0f && extraPalletStops == 0);
+                const bool isQuickSmall = (!cdb.hasLogs && legSlots <= 2 && trip <= 850.0f &&
+                                           !hasMoreStages && extraPalletStops == 0);
+
+                int score = 0;
+                if (shares) score += 9000;
+                if (grabHere) score += 9500;
+                if (sameWh) score += 3800;
+                if (sameDrop) score += 3200;
+                if (backhaul) score += 3000;
+                if (isQuickSmall) score += 5500;
+                if (legOnRoute) score += 4500 - std::min(1500, static_cast<int>(bestDet));
+                if (oneCargoLeft) score += 1800;
+                score += infraTierScore + (legOnRoute && !q.infraTag.empty() ? 800 : 0);
+                score += statusBonus;
+                if (cdb.hasLogs || legSlots > 4) score -= 2500;
+                if (extraPalletStops > 0) score -= 450 * extraPalletStops;
+                if (trip > 1500.0f && !clearsDetour && !unlocksTrackedCargo) score -= 1800;
+                score -= std::min(4000, static_cast<int>(trip * 1.4f));
+
+                TripBadgeKind badge = TripBadgeKind::Nearby;
+                if (clearsDetour || unlocksTrackedCargo) badge = TripBadgeKind::Infra;
+                else if (grabHere) badge = TripBadgeKind::GrabHere;
+                else if (shares) badge = TripBadgeKind::SameCargo;
+                else if (legOnRoute) badge = TripBadgeKind::OnRoute;
+                else if (isQuickSmall) badge = TripBadgeKind::QuickWin;
+                else if (!q.infraTag.empty()) badge = TripBadgeKind::Infra;
+
+                TripSuggestion ts;
+                ts.questId = q.id;
+                ts.questTitle = qTitle;
+                ts.infraTag = q.infraTag;
+                ts.status = status;
+                ts.badge = badge;
+                ts.hasPickup = true;
+                ts.stopCount = 2 + extraPalletStops + (gEval.needsGiverStop ? 1 : 0);
+                if (taskGiverZone) ts.giverZoneId = q.giver;
+                ts.cargoId = cid;
+                ts.cargoName = cdb.cargoName;
+                ts.countNeeded = cdb.totalRemaining;
+                ts.slots = legSlots;
+                ts.hasLogs = cdb.hasLogs;
+                ts.completesQuest = oneCargoLeft;
+                ts.pickupZoneId = pk->name;
+                ts.pickupZoneName = pkDisplayName;
+                ts.pickupX = pk->x;
+                ts.pickupZ = pk->z;
+                ts.pickupDist = pkDist;
+                ts.pickupRelAngle = pkRelAngle;
+                ts.dropoffZoneId = dp->name;
+                ts.dropoffZoneName = strings.ZoneName(*dp);
+                ts.dropoffX = dp->x;
+                ts.dropoffZ = dp->z;
+                ts.dropoffDist = cdb.dropDist;
+                ts.dropoffRelAngle = cdb.dropRelAngle;
+                ts.haulDist = haul;
+                ts.totalTripMeters = trip;
+                ts.extraPickupZoneIds = std::move(extraPalletZoneIds);
+                ts.onRoute = legOnRoute;
+                ts.detourMeters = bestDet;
+                ts.sharesTrackedCargo = shares;
+                ts.samePickupWarehouse = sameWh;
+                ts.sameDropoff = sameDrop;
+                ts.isBackhaul = backhaul;
+                ts.clearsTrackedDetour = clearsDetour;
+                ts.unlocksTrackedCargo = unlocksTrackedCargo;
+                if (clearsDetour) ts.actionHint = "Clears detour blocking tracked route";
+                else if (unlocksTrackedCargo) {
+                    ts.actionHint = "Unlocks " + unlocksTrackedIt->second + " locally";
+                } else if (sameWh) ts.actionHint = "Co-load @ " + pkDisplayName;
+                else if (sameDrop) ts.actionHint = "Same dropoff as tracked";
+                else if (backhaul) ts.actionHint = "Backhaul from tracked dropoff";
+                ts.score = score;
+                tripCandidates.push_back(std::move(ts));
+                emittedAnyForQuest = true;
+            }
+
+            // B. Vehicle / Trailer recovery tasks (2-leg: drive to stuck vehicle -> tow to dropoff)
+            for (const QuestTruckLeg& tleg : questTruckLegs) {
+                if (!tleg.dropZone || !tleg.veh) continue;
+                const Zone* dp = tleg.dropZone;
+                const float pkX = tleg.veh->x;
+                const float pkZ = tleg.veh->z;
+                const float pkDist = Dist2D(pkX - gs.position.x, pkZ - gs.position.z);
+                const float dpDist = Dist2D(dp->x - gs.position.x, dp->z - gs.position.z);
+                const float haul = Dist2D(dp->x - pkX, dp->z - pkZ);
+                const GiverTripEval gEval = evalPickupDropoffWithGiver(
+                    taskGiverZone, pkX, pkZ, dp->x, dp->z, pkDist, haul);
+                const float trip = gEval.totalMeters;
+
+                const bool backhaul =
+                    haveTrackedTarget &&
+                    Dist2D(pkX - trackedTargetX, pkZ - trackedTargetZ) <= 320.0f;
+                const auto [pkOnRoute, pkDet] = evalRouteProximity(pkX, pkZ);
+                const auto [dpOnRoute, dpDet] = evalRouteProximity(dp->x, dp->z);
+                // Being near the dropoff farm does NOT make a swamp tow "on route" unless
+                // the player passes the stuck vehicle itself or the whole round-trip is short.
+                const bool legOnRoute = pkOnRoute || backhaul ||
+                                        (dpOnRoute && pkDist <= 450.0f && haul <= 450.0f);
+                const float bestDet =
+                    (pkOnRoute && dpOnRoute) ? std::min(pkDet, dpDet)
+                                             : (pkOnRoute ? pkDet : dpDet);
+
+                const bool singleFinish = (questTruckLegs.size() == 1 && questCargoMap.empty() &&
+                                           questVisitZones.empty() && questRepairLegs.empty() &&
+                                           !hasMoreStages);
+                const bool grabHere =
+                    (pkDist <= 220.0f && haul <= 850.0f && gEval.giverExtraMeters <= 200.0f);
+                const bool isQuickSmall = (singleFinish && trip <= 850.0f);
+
+                int score = 0;
+                if (grabHere) score += 8200;
+                if (backhaul) score += 2800;
+                if (isQuickSmall) score += 5200;
+                if (legOnRoute) score += 4200 - std::min(1500, static_cast<int>(bestDet));
+                if (singleFinish) score += 1400;
+                score += infraTierScore + (legOnRoute && !q.infraTag.empty() ? 800 : 0);
+                score += statusBonus;
+                if (trip > 1500.0f && !clearsDetour && !unlocksTrackedCargo) score -= 1800;
+                score -= std::min(4000, static_cast<int>(trip * 1.4f));
+
+                TripBadgeKind badge = TripBadgeKind::Nearby;
+                if (clearsDetour || unlocksTrackedCargo) badge = TripBadgeKind::Infra;
+                else if (grabHere) badge = TripBadgeKind::GrabHere;
+                else if (legOnRoute) badge = TripBadgeKind::OnRoute;
+                else if (isQuickSmall) badge = TripBadgeKind::QuickWin;
+                else if (!q.infraTag.empty()) badge = TripBadgeKind::Infra;
+
+                TripSuggestion ts;
+                ts.questId = q.id;
+                ts.questTitle = qTitle;
+                ts.infraTag = q.infraTag;
+                ts.status = status;
+                ts.badge = badge;
+                ts.hasPickup = true;
+                ts.isVehicleRecovery = true;
+                ts.isBackhaul = backhaul;
+                ts.clearsTrackedDetour = clearsDetour;
+                ts.unlocksTrackedCargo = unlocksTrackedCargo;
+                ts.stopCount = 2 + (gEval.needsGiverStop ? 1 : 0);
+                if (taskGiverZone) ts.giverZoneId = q.giver;
+                ts.slots = 0;
+                ts.completesQuest = singleFinish;
+                ts.pickupZoneId = "__veh_" + tleg.truckId;
+                ts.pickupZoneName = tleg.vehName;
+                ts.pickupX = pkX;
+                ts.pickupZ = pkZ;
+                ts.pickupDist = pkDist;
+                ts.pickupRelAngle =
+                    RelativeBearingRad(gs, cfg, pkX - gs.position.x, pkZ - gs.position.z);
+                ts.dropoffZoneId = dp->name;
+                ts.dropoffZoneName = strings.ZoneName(*dp);
+                ts.dropoffX = dp->x;
+                ts.dropoffZ = dp->z;
+                ts.dropoffDist = dpDist;
+                ts.dropoffRelAngle =
+                    RelativeBearingRad(gs, cfg, dp->x - gs.position.x, dp->z - gs.position.z);
+                ts.haulDist = haul;
+                ts.totalTripMeters = trip;
+                ts.onRoute = legOnRoute;
+                ts.detourMeters = bestDet;
+                ts.actionHint = "Tow " + tleg.vehName;
+                ts.score = score;
+                tripCandidates.push_back(std::move(ts));
+                emittedAnyForQuest = true;
+            }
+
+            // C. Pure Visit / Action tasks (chain ALL remaining visit zones + giver detour!)
+            if (questCargoMap.empty() && questTruckLegs.empty() && !questVisitZones.empty()) {
+                bool needsGiverStop = false;
+                float startX = gs.position.x;
+                float startZ = gs.position.z;
+                float prefixMeters = 0.0f;
+                if (taskGiverZone) {
+                    bool colocatedWithVisit = false;
+                    for (const Zone* vz : questVisitZones) {
+                        if (Dist2D(taskGiverZone->x - vz->x, taskGiverZone->z - vz->z) <= 60.0f) {
+                            colocatedWithVisit = true;
+                            break;
+                        }
+                    }
+                    if (!colocatedWithVisit) {
+                        needsGiverStop = true;
+                        prefixMeters = Dist2D(taskGiverZone->x - gs.position.x,
+                                              taskGiverZone->z - gs.position.z);
+                        startX = taskGiverZone->x;
+                        startZ = taskGiverZone->z;
+                    }
+                }
+
+                // Nearest-neighbor tour across all remaining visit/action zones
+                std::vector<const Zone*> tour;
+                tour.reserve(questVisitZones.size());
+                std::vector<bool> used(questVisitZones.size(), false);
+                float cx = startX, cz = startZ;
+                float tourMeters = prefixMeters;
+                for (size_t step = 0; step < questVisitZones.size(); ++step) {
+                    size_t bestI = questVisitZones.size();
+                    float bestD = 1e30f;
+                    for (size_t k = 0; k < questVisitZones.size(); ++k) {
+                        if (used[k]) continue;
+                        const float d =
+                            Dist2D(questVisitZones[k]->x - cx, questVisitZones[k]->z - cz);
+                        if (d < bestD) {
+                            bestD = d;
+                            bestI = k;
+                        }
+                    }
+                    if (bestI >= questVisitZones.size()) break;
+                    used[bestI] = true;
+                    tour.push_back(questVisitZones[bestI]);
+                    tourMeters += bestD;
+                    cx = questVisitZones[bestI]->x;
+                    cz = questVisitZones[bestI]->z;
+                }
+
+                if (!tour.empty()) {
+                    const Zone* firstVz = tour.front();
+                    const float firstDist =
+                        Dist2D(firstVz->x - gs.position.x, firstVz->z - gs.position.z);
+                    const bool backhaul =
+                        haveTrackedTarget &&
+                        Dist2D(firstVz->x - trackedTargetX, firstVz->z - trackedTargetZ) <= 320.0f;
+                    const auto [ncOnRouteRaw, ncDet] = evalRouteProximity(firstVz->x, firstVz->z);
+                    const bool ncOnRoute =
+                        (ncOnRouteRaw || backhaul) && (tourMeters <= 950.0f) &&
+                        (tour.size() <= 2 || tourMeters <= 750.0f);
+                    const bool isQuickSmall =
+                        (tourMeters <= 550.0f && tour.size() <= 2 && !hasMoreStages);
+
+                    if (tourMeters <= 1250.0f || (ncOnRoute && tourMeters <= 1600.0f) ||
+                        clearsDetour || unlocksTrackedCargo) {
+                        int score = 0;
+                        if (isQuickSmall) score += 5800;
+                        if (backhaul) score += 2600;
+                        if (ncOnRoute) score += 4200 - std::min(1500, static_cast<int>(ncDet));
+                        score += infraTierScore;
+                        score += statusBonus;
+                        if (tour.size() > 1) {
+                            score -= 400 * static_cast<int>(tour.size() - 1);
+                        }
+                        if (tourMeters > 1500.0f && !clearsDetour && !unlocksTrackedCargo) {
+                            score -= 1800;
+                        }
+                        score -= std::min(4000, static_cast<int>(tourMeters * 1.5f));
+
+                        TripBadgeKind badge = TripBadgeKind::Nearby;
+                        if (clearsDetour || unlocksTrackedCargo) badge = TripBadgeKind::Infra;
+                        else if (ncOnRoute) badge = TripBadgeKind::OnRoute;
+                        else if (isQuickSmall) badge = TripBadgeKind::QuickWin;
+                        else if (!q.infraTag.empty()) badge = TripBadgeKind::Infra;
+
+                        TripSuggestion ts;
+                        ts.questId = q.id;
+                        ts.questTitle = qTitle;
+                        ts.infraTag = q.infraTag;
+                        ts.status = status;
+                        ts.badge = badge;
+                        ts.hasPickup = false;
+                        ts.isBackhaul = backhaul;
+                        ts.clearsTrackedDetour = clearsDetour;
+                        ts.unlocksTrackedCargo = unlocksTrackedCargo;
+                        ts.stopCount =
+                            static_cast<int>(tour.size()) + (needsGiverStop ? 1 : 0);
+                        if (taskGiverZone) ts.giverZoneId = q.giver;
+                        ts.slots = 0;
+                        ts.completesQuest = !hasMoreStages;
+                        ts.dropoffZoneId = firstVz->name;
+                        ts.dropoffZoneName = strings.ZoneName(*firstVz);
+                        ts.dropoffX = firstVz->x;
+                        ts.dropoffZ = firstVz->z;
+                        ts.dropoffDist = firstDist;
+                        ts.dropoffRelAngle = RelativeBearingRad(
+                            gs, cfg, firstVz->x - gs.position.x, firstVz->z - gs.position.z);
+                        ts.totalTripMeters = tourMeters;
+                        for (size_t k = 1; k < tour.size(); ++k) {
+                            ts.extraVisitZoneIds.push_back(tour[k]->name);
+                        }
+                        ts.onRoute = ncOnRoute;
+                        ts.detourMeters = ncDet;
+                        if (tour.size() > 1) {
+                            ts.actionHint = "Visit " + std::to_string(tour.size()) +
+                                            " zones (1st: " + ts.dropoffZoneName + ")";
+                        } else {
+                            const auto zit = zoneNeeds.find(firstVz->name);
+                            ts.actionHint = (zit != zoneNeeds.end() && !zit->second.nonCargo.empty())
+                                                ? zit->second.nonCargo
+                                                : ("Visit " + ts.dropoffZoneName);
+                            if (needsGiverStop) ts.actionHint += " (accept first)";
+                        }
+                        ts.score = score;
+                        tripCandidates.push_back(std::move(ts));
+                        emittedAnyForQuest = true;
+                    }
+                }
+            }
+
+            // C2. Repair / Refuel missions anchored at broken vehicle world coordinates
+            if (questCargoMap.empty() && questTruckLegs.empty() && questVisitZones.empty() &&
+                !questRepairLegs.empty()) {
+                for (const QuestRepairLeg& rleg : questRepairLegs) {
+                    if (!rleg.veh) continue;
+                    const float rx = rleg.veh->x;
+                    const float rz = rleg.veh->z;
+                    const float rDist = Dist2D(rx - gs.position.x, rz - gs.position.z);
+                    bool needsGiverStop = false;
+                    float totalDist = rDist;
+                    if (taskGiverZone && Dist2D(taskGiverZone->x - rx, taskGiverZone->z - rz) > 60.0f) {
+                        needsGiverStop = true;
+                        totalDist = Dist2D(taskGiverZone->x - gs.position.x,
+                                           taskGiverZone->z - gs.position.z) +
+                                    Dist2D(rx - taskGiverZone->x, rz - taskGiverZone->z);
+                    }
+                    const bool backhaul =
+                        haveTrackedTarget &&
+                        Dist2D(rx - trackedTargetX, rz - trackedTargetZ) <= 320.0f;
+                    const auto [repOnRouteRaw, repDet] = evalRouteProximity(rx, rz);
+                    const bool repOnRoute = (repOnRouteRaw || backhaul) && totalDist <= 1100.0f;
+                    const bool isQuickSmall = (totalDist <= 650.0f && !hasMoreStages);
+                    if (totalDist <= 1350.0f || repOnRoute || clearsDetour || unlocksTrackedCargo) {
+                        int score = 0;
+                        if (isQuickSmall) score += 5200;
+                        if (backhaul) score += 2500;
+                        if (repOnRoute) score += 4000 - std::min(1500, static_cast<int>(repDet));
+                        score += infraTierScore + statusBonus;
+                        score -= std::min(4000, static_cast<int>(totalDist * 1.4f));
+
+                        TripBadgeKind badge = TripBadgeKind::Nearby;
+                        if (clearsDetour || unlocksTrackedCargo) badge = TripBadgeKind::Infra;
+                        else if (repOnRoute) badge = TripBadgeKind::OnRoute;
+                        else if (isQuickSmall) badge = TripBadgeKind::QuickWin;
+                        else if (!q.infraTag.empty()) badge = TripBadgeKind::Infra;
+
+                        const char* verb = (rleg.needsRepair && rleg.needsRefuel)
+                                               ? "Repair & Refuel "
+                                               : (rleg.needsRepair ? "Repair " : "Refuel ");
+                        TripSuggestion ts;
+                        ts.questId = q.id;
+                        ts.questTitle = qTitle;
+                        ts.infraTag = q.infraTag;
+                        ts.status = status;
+                        ts.badge = badge;
+                        ts.hasPickup = false;
+                        ts.isBackhaul = backhaul;
+                        ts.clearsTrackedDetour = clearsDetour;
+                        ts.unlocksTrackedCargo = unlocksTrackedCargo;
+                        ts.stopCount = 1 + (needsGiverStop ? 1 : 0);
+                        if (taskGiverZone) ts.giverZoneId = q.giver;
+                        ts.slots = 0;
+                        ts.completesQuest = !hasMoreStages && questRepairLegs.size() == 1;
+                        ts.dropoffZoneId = "__repair_" + rleg.truckId;
+                        ts.dropoffZoneName = rleg.vehName;
+                        ts.dropoffX = rx;
+                        ts.dropoffZ = rz;
+                        ts.dropoffDist = rDist;
+                        ts.dropoffRelAngle =
+                            RelativeBearingRad(gs, cfg, rx - gs.position.x, rz - gs.position.z);
+                        ts.totalTripMeters = totalDist;
+                        ts.onRoute = repOnRoute;
+                        ts.detourMeters = repDet;
+                        ts.actionHint = std::string(verb) + rleg.vehName +
+                                        (needsGiverStop ? " (accept first)" : "");
+                        ts.score = score;
+                        tripCandidates.push_back(std::move(ts));
+                        emittedAnyForQuest = true;
+                        break;
+                    }
+                }
+            }
+
+            // D. Standalone Accept-while-passing hint ONLY when no completable leg could be built
+            // (e.g. cargo/vehicle comes from another map) and the player is right next to the giver.
+            if (!emittedAnyForQuest && taskGiverZone && !hasUnresolvedCrossMapTruck) {
+                const float gdist = Dist2D(taskGiverZone->x - gs.position.x,
+                                           taskGiverZone->z - gs.position.z);
+                const auto [gOnRoute, gDet] =
+                    evalRouteProximity(taskGiverZone->x, taskGiverZone->z);
+                if (gdist <= 180.0f || (gOnRoute && gdist <= 260.0f)) {
+                    TripSuggestion ts;
+                    ts.questId = q.id;
+                    ts.questTitle = qTitle;
+                    ts.infraTag = q.infraTag;
+                    ts.status = status;
+                    ts.badge = TripBadgeKind::Accept;
+                    ts.hasPickup = false;
+                    ts.stopCount = 1;
+                    ts.dropoffZoneId = taskGiverZone->name;
+                    ts.dropoffZoneName = strings.ZoneName(*taskGiverZone);
+                    ts.dropoffX = taskGiverZone->x;
+                    ts.dropoffZ = taskGiverZone->z;
+                    ts.dropoffDist = gdist;
+                    ts.dropoffRelAngle = RelativeBearingRad(
+                        gs, cfg, taskGiverZone->x - gs.position.x,
+                        taskGiverZone->z - gs.position.z);
+                    ts.totalTripMeters = gdist;
+                    ts.onRoute = gOnRoute;
+                    ts.detourMeters = gDet;
+                    ts.actionHint = "Accept while passing (" + questSummaryText + ")";
+                    ts.score = 1800 + (gdist <= 120.0f ? 800 : 0) + (gOnRoute ? 900 : 0) -
+                               static_cast<int>(gdist * 2.0f);
+                    tripCandidates.push_back(std::move(ts));
+                }
+            }
+        }
+
+        OpenQuestSummary oqs;
+        oqs.questId = q.id;
+        oqs.title = qTitle;
+        oqs.kind = q.kind;
+        oqs.infraTag = q.infraTag;
+        oqs.status = status;
+        oqs.needsSummary = questSummaryText;
+        oqs.totalSlots = questTotalSlots;
+        oqs.hasLogs = questHasLogs;
+        oqs.minDist = questMinDist;
+        oqs.relAngle = questMinAngle;
+        oqs.rewardMoney = q.money;
+        oqs.rewardExp = q.exp;
+        oqs.sharesTrackedCargo = questShares;
+        oqs.onRoute = questOnRoute;
+        out.allOpenQuests.push_back(std::move(oqs));
+    }
+
+    // futureMapDemand and regionFutureDemand are already memoized above in s_regionalMemo.
+
+    // Backfill "other jobs needing same cargo" + future demand counts on TrackedCargoRow
+    for (TrackedCargoRow& row : out.tracked.cargoRows) {
+        if (auto dit = demandMap.find(row.cargoId); dit != demandMap.end()) {
+            const int totalOther =
+                std::max(0, dit->second.totalNeeded - dit->second.trackedNeeded);
+            int otherJobs = static_cast<int>(dit->second.jobs.size());
+            if (dit->second.jobs.count(out.tracked.questId)) --otherJobs;
+            row.otherJobsCount = std::max(0, otherJobs);
+            row.otherJobsTotalNeeded = totalOther;
+        }
+        if (auto fit = futureMapDemand.find(row.cargoId); fit != futureMapDemand.end()) {
+            row.futureStageNeeded = fit->second.total;
+        }
+        if (auto rit = regionFutureDemand.find(row.cargoId); rit != regionFutureDemand.end()) {
+            row.regionFutureNeeded = rit->second.total;
+        }
+    }
+
+    // Nearest same-cargo source on map (for minimap green chevron); skip rows already covered
+    // by onboard cargo so the chevron guides to remaining pickups or hides once fully loaded.
+    {
+        std::unordered_map<std::string, int> carriedPool;
+        for (const auto& [cid, cc] : effectiveCarried) {
+            if (cc.total() > 0) carriedPool[cid] = cc.total();
+        }
+        for (const TrackedCargoRow& row : out.tracked.cargoRows) {
+            const int rem = std::max(0, row.aim - row.cur);
+            int& avail = carriedPool[row.cargoId];
+            const int used = std::min(rem, avail);
+            avail -= used;
+            const int toLoad = rem - used;
+            if (toLoad <= 0 || !row.hasLocalSource) continue;
+            if (row.sourceDist < out.sameCargoSourceDist) {
+                out.sameCargoSourceDist = row.sourceDist;
+                if (const Zone* sz = level.FindZone(row.sourceZoneId)) {
+                    out.hasSameCargoSource = true;
+                    out.sameCargoSourceX = sz->x;
+                    out.sameCargoSourceZ = sz->z;
+                    out.sameCargoSourceLabel = row.cargoName;
+                }
+            }
+        }
+    }
+
+    // Rank nearbyItems: sharesTrackedCargo > onRoute (+ infra boost) > Active > Contract > Discovered
+    std::vector<OpenPin> ranked = out.pins;
+    auto pinScore = [](const OpenPin& p) -> int {
+        int s = 0;
+        if (p.sharesTrackedCargo) s += 10000;
+        if (p.onRoute) s += 4000;
+        if (p.infraTag == "BRIDGE" || p.infraTag == "ROADBLOCK") {
+            s += p.onRoute ? 2500 : 900;
+        } else if (!p.infraTag.empty()) {
+            s += 1200;
+        }
+        if (p.status == QuestStatus::Active) s += 1500;
+        else if (p.status == QuestStatus::Contract) s += 900;
+        else if (p.status == QuestStatus::Discovered) s += 700;
+        s -= static_cast<int>(std::min(p.dist, 5000.0f));
+        return s;
+    };
+    std::sort(ranked.begin(), ranked.end(), [&](const OpenPin& a, const OpenPin& b) {
+        const int sa = pinScore(a);
+        const int sb = pinScore(b);
+        if (sa != sb) return sa > sb;
+        return a.dist < b.dist;
+    });
+    for (const OpenPin& p : ranked) {
+        const bool relevant = p.sharesTrackedCargo || p.onRoute ||
+                              p.dist <= cfg.nearbyRadiusMeters ||
+                              (out.nearbyItems.size() < 2 && p.status == QuestStatus::Active);
+        if (!relevant) continue;
+        const bool dup = std::any_of(out.nearbyItems.begin(), out.nearbyItems.end(),
+                                     [&](const OpenPin& x) { return x.questId == p.questId; });
+        if (dup) continue;
+        out.nearbyItems.push_back(p);
+        if (out.nearbyItems.size() >= 4) break;
+    }
+    if (out.nearbyItems.empty() && !ranked.empty()) {
+        for (size_t i = 0; i < ranked.size() && out.nearbyItems.size() < 3; ++i) {
+            const bool dup = std::any_of(
+                out.nearbyItems.begin(), out.nearbyItems.end(),
+                [&](const OpenPin& x) { return x.questId == ranked[i].questId; });
+            if (!dup) out.nearbyItems.push_back(ranked[i]);
+        }
+    }
+
+    // Warehouse / Supply proximity alert (including dynamically unlocked loads/crafts)
+    const Zone* nearSupply = nullptr;
+    float nearSupplyDist = cfg.warehouseAlertMeters;
+    for (const Zone& z : level.zones) {
+        const bool hasDyn = sources.dynamicZoneLoads.count(z.name) ||
+                            sources.dynamicZoneCrafts.count(z.name);
+        if (z.loads.empty() && z.crafts.empty() && !hasDyn) continue;
+        const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
+        if (d <= nearSupplyDist) {
+            nearSupplyDist = d;
+            nearSupply = &z;
+        }
+    }
+    if (nearSupply) {
+        std::set<std::string> supplied;
+        auto collectLoad = [&](const ZoneCargo& ld) {
+            if (LookupZoneStock(save, level.id, nearSupply->name, ld.cargo, ld.count) != 0) {
+                supplied.insert(ld.cargo);
+            }
+        };
+        for (const ZoneCargo& ld : nearSupply->loads) collectLoad(ld);
+        if (auto it = sources.dynamicZoneLoads.find(nearSupply->name);
+            it != sources.dynamicZoneLoads.end()) {
+            for (const ZoneCargo& ld : it->second) collectLoad(ld);
+        }
+        for (const CraftRecipe& cr : nearSupply->crafts) supplied.insert(cr.output);
+        if (auto it = sources.dynamicZoneCrafts.find(nearSupply->name);
+            it != sources.dynamicZoneCrafts.end()) {
+            for (const CraftRecipe& cr : it->second) supplied.insert(cr.output);
+        }
+
+        if (!supplied.empty()) {
+            std::unordered_map<std::string, WarehouseMatchJob> bestMatchByKey;
+            std::unordered_map<std::string, std::set<int>> seenWhActions;
+            std::vector<std::string> matchOrder;
+            for (const OpenPin& p : out.pins) {
+                for (const PinCargoItem& ci : p.cargos) {
+                    if (!supplied.count(ci.cargoId) || ci.remaining <= 0) continue;
+                    const std::string key = p.questId + "\n" + ci.cargoId;
+                    auto it = bestMatchByKey.find(key);
+                    if (it == bestMatchByKey.end()) {
+                        WarehouseMatchJob m;
+                        m.questId = p.questId;
+                        m.questTitle = p.questTitle;
+                        m.status = p.status;
+                        m.cargoId = ci.cargoId;
+                        m.cargoName = ci.cargoName;
+                        m.countNeeded = ci.remaining;
+                        m.slots = ci.slots;
+                        m.dropoffZoneName = p.zoneName;
+                        m.dropoffX = p.x;
+                        m.dropoffZ = p.z;
+                        m.dropoffDist = p.dist;
+                        m.dropoffRelAngle = p.relAngleRad;
+                        m.onRoute = p.onRoute;
+                        if (ci.actionId > 0) seenWhActions[key].insert(ci.actionId);
+                        bestMatchByKey.emplace(key, std::move(m));
+                        matchOrder.push_back(key);
+                    } else {
+                        if (ci.actionId > 0 && seenWhActions[key].insert(ci.actionId).second) {
+                            it->second.countNeeded += ci.remaining;
+                        }
+                        if (p.dist < it->second.dropoffDist) {
+                            it->second.dropoffZoneName = p.zoneName;
+                            it->second.dropoffX = p.x;
+                            it->second.dropoffZ = p.z;
+                            it->second.dropoffDist = p.dist;
+                            it->second.dropoffRelAngle = p.relAngleRad;
+                            it->second.onRoute = it->second.onRoute || p.onRoute;
+                        }
+                    }
+                }
+            }
+            if (out.tracked.hasTracked && out.tracked.onCurrentMap) {
+                for (const TrackedCargoRow& r : out.tracked.cargoRows) {
+                    const int rem = std::max(0, r.aim - r.cur);
+                    if (rem > 0 && supplied.count(r.cargoId)) {
+                        const Zone* rdz = !r.dropoffZoneId.empty() ? level.FindZone(r.dropoffZoneId)
+                                                                   : nullptr;
+                        const float dx = rdz ? (rdz->x - gs.position.x)
+                                             : (trackedTargetX - gs.position.x);
+                        const float dz = rdz ? (rdz->z - gs.position.z)
+                                             : (trackedTargetZ - gs.position.z);
+                        const float dDist = rdz ? Dist2D(dx, dz) : out.tracked.targetDist;
+                        const float dAng = rdz ? RelativeBearingRad(gs, cfg, dx, dz)
+                                               : out.tracked.targetRelAngle;
+                        const std::string dName =
+                            rdz ? strings.ZoneName(*rdz) : out.tracked.targetZoneName;
+                        const float dX = rdz ? rdz->x : trackedTargetX;
+                        const float dZ = rdz ? rdz->z : trackedTargetZ;
+
+                        const std::string key = out.tracked.questId + "\n" + r.cargoId;
+                        auto it = bestMatchByKey.find(key);
+                        if (it == bestMatchByKey.end()) {
+                            WarehouseMatchJob m;
+                            m.questId = out.tracked.questId;
+                            m.questTitle = out.tracked.title;
+                            m.status = QuestStatus::Tracked;
+                            m.cargoId = r.cargoId;
+                            m.cargoName = r.cargoName;
+                            m.countNeeded = rem;
+                            m.slots = r.slots;
+                            m.dropoffZoneName = dName;
+                            m.dropoffX = dX;
+                            m.dropoffZ = dZ;
+                            m.dropoffDist = dDist;
+                            m.dropoffRelAngle = dAng;
+                            m.onRoute = true;
+                            bestMatchByKey.emplace(key, std::move(m));
+                            matchOrder.push_back(key);
+                        } else {
+                            it->second.countNeeded += rem;
+                            if (dDist < it->second.dropoffDist) {
+                                it->second.dropoffZoneName = dName;
+                                it->second.dropoffX = dX;
+                                it->second.dropoffZ = dZ;
+                                it->second.dropoffDist = dDist;
+                                it->second.dropoffRelAngle = dAng;
+                            }
+                        }
+                    }
+                }
+            }
+            std::vector<WarehouseMatchJob> matches;
+            matches.reserve(matchOrder.size());
+            for (const std::string& key : matchOrder) {
+                matches.push_back(std::move(bestMatchByKey[key]));
+            }
+            if (!matches.empty() || !supplied.empty()) {
+                std::vector<FutureSupplyHint> futHints;
+                for (const std::string& cid : supplied) {
+                    auto fit = futureMapDemand.find(cid);
+                    if (fit == futureMapDemand.end() || fit->second.total <= 0) continue;
+                    FutureSupplyHint fh;
+                    fh.cargoId = cid;
+                    fh.cargoName = strings.CargoName(cid);
+                    fh.futureCount = fit->second.total;
+                    fh.jobCount = static_cast<int>(fit->second.jobs.size());
+                    fh.slots = strings.CargoSlots(cid);
+                    futHints.push_back(std::move(fh));
+                }
+                std::sort(futHints.begin(), futHints.end(),
+                          [](const FutureSupplyHint& a, const FutureSupplyHint& b) {
+                              if (a.futureCount != b.futureCount) return a.futureCount > b.futureCount;
+                              return a.cargoName < b.cargoName;
+                          });
+
+                if (!matches.empty() || !futHints.empty()) {
+                    out.warehouseAlert.active = true;
+                    out.warehouseAlert.zoneId = nearSupply->name;
+                    out.warehouseAlert.zoneName = strings.ZoneName(*nearSupply);
+                    out.warehouseAlert.dist = nearSupplyDist;
+                    out.warehouseAlert.relAngle = RelativeBearingRad(
+                        gs, cfg, nearSupply->x - gs.position.x, nearSupply->z - gs.position.z);
+                    out.warehouseAlert.x = nearSupply->x;
+                    out.warehouseAlert.z = nearSupply->z;
+                    for (const std::string& cid : supplied) {
+                        out.warehouseAlert.suppliedCargoNames.push_back(strings.CargoName(cid));
+                    }
+                    // Sort warehouse matches: Tracked first -> On-Route -> Active -> nearest dropoff,
+                    // then subtract already-carried onboard units so we don't nag to re-load cargo
+                    // that is already on the truck.
+                    std::sort(matches.begin(), matches.end(),
+                              [](const WarehouseMatchJob& a, const WarehouseMatchJob& b) {
+                                  if (a.status == QuestStatus::Tracked ||
+                                      b.status == QuestStatus::Tracked) {
+                                      if (a.status != b.status) {
+                                          return a.status == QuestStatus::Tracked;
+                                      }
+                                  }
+                                  if (a.onRoute != b.onRoute) return a.onRoute;
+                                  if (a.status != b.status) {
+                                      if (a.status == QuestStatus::Active) return true;
+                                      if (b.status == QuestStatus::Active) return false;
+                                  }
+                                  return a.dropoffDist < b.dropoffDist;
+                              });
+                    if (save.cargoTelemetryValid && !carriedCargoIds.empty()) {
+                        std::unordered_map<std::string, int> whCarried;
+                        for (const auto& [cid, cc] : effectiveCarried) {
+                            if (cc.total() > 0) whCarried[cid] = cc.total();
+                        }
+                        std::vector<WarehouseMatchJob> trimmed;
+                        trimmed.reserve(matches.size());
+                        for (WarehouseMatchJob& m : matches) {
+                            int& avail = whCarried[m.cargoId];
+                            const int used = std::min(m.countNeeded, avail);
+                            avail -= used;
+                            m.countNeeded -= used;
+                            if (m.countNeeded > 0) trimmed.push_back(std::move(m));
+                        }
+                        matches = std::move(trimmed);
+                    }
+                    if (!matches.empty() || !futHints.empty()) {
+                        out.warehouseAlert.matches = std::move(matches);
+                        out.warehouseAlert.futureNeeds = std::move(futHints);
+                    } else {
+                        out.warehouseAlert.active = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Gateway "Don't Go Empty-Handed" proximity alert (unlocked gateways ONLY)
+    const Zone* nearGw = nullptr;
+    std::string nearGwDest;
+    float nearGwDist = cfg.gatewayAlertMeters;
+    for (const Zone& z : level.zones) {
+        const std::string& gwDest = effectiveGatewayDest(z);
+        if (gwDest.empty()) continue;
+        if (isZoneLocked(z.name, "gateway")) continue;
+        const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
+        if (d <= nearGwDist) {
+            nearGwDist = d;
+            nearGw = &z;
+            nearGwDest = gwDest;
+        }
+    }
+    if (nearGw && !nearGwDest.empty()) {
+        const LevelInfo* destLevel = nullptr;
+        for (const LevelInfo& sib : siblings) {
+            if (sib.id == nearGwDest) {
+                destLevel = &sib;
+                break;
+            }
+        }
+        if (destLevel) {
+            const auto destSrcIt = siblingSources.find(destLevel->id);
+            const EffectiveLevelSources emptySrc;
+            const EffectiveLevelSources& destSrc =
+                destSrcIt != siblingSources.end() ? destSrcIt->second : emptySrc;
+
+            struct GwAcc {
+                int total = 0;
+                std::set<std::string> jobs;
+            };
+            std::unordered_map<std::string, GwAcc> gwNeedMap;
+            std::set<std::string> seenDestQuests;
+
+            for (const Quest& q : destLevel->quests) {
+                if (!seenDestQuests.insert(q.id).second) continue;
+                if (save.finished.count(q.id)) continue;
+                const auto aIt = activeById.find(q.id);
+                if (aIt != activeById.end()) {
+                    std::set<int> seenAction;
+                    for (const CargoNeed& cn : aIt->second->cargos) {
+                        if (!cn.map.empty() && cn.map != destLevel->id) continue;
+                        if (cn.actionId > 0 && !seenAction.insert(cn.actionId).second) continue;
+                        const int rem = std::max(0, cn.aim - cn.cur);
+                        if (rem <= 0) continue;
+                        if (destSrc.availableCargos.count(cn.cargo)) continue;
+                        auto& g = gwNeedMap[cn.cargo];
+                        g.total += rem;
+                        g.jobs.insert(q.id);
+                    }
+                } else if (q.kind != "contest" && !QuestBlocked(q, save) && !q.stages.empty()) {
+                    for (const StageDelivery& sd : q.stages.front().deliveries) {
+                        if (!sd.map.empty() && sd.map != destLevel->id) continue;
+                        if (sd.count <= 0) continue;
+                        if (destSrc.availableCargos.count(sd.cargo)) continue;
+                        auto& g = gwNeedMap[sd.cargo];
+                        g.total += sd.count;
+                        g.jobs.insert(q.id);
+                    }
+                }
+            }
+
+            if (!gwNeedMap.empty()) {
+                out.gatewayAlert.active = true;
+                out.gatewayAlert.zoneId = nearGw->name;
+                out.gatewayAlert.gatewayZoneName = strings.ZoneName(*nearGw);
+                out.gatewayAlert.destMapId = destLevel->id;
+                out.gatewayAlert.destMapName = strings.LevelName(destLevel->id);
+                out.gatewayAlert.x = nearGw->x;
+                out.gatewayAlert.z = nearGw->z;
+                out.gatewayAlert.dist = nearGwDist;
+                out.gatewayAlert.relAngle = RelativeBearingRad(
+                    gs, cfg, nearGw->x - gs.position.x, nearGw->z - gs.position.z);
+                for (const auto& [cid, acc] : gwNeedMap) {
+                    GatewayNeed gn;
+                    gn.cargoId = cid;
+                    gn.cargoName = strings.CargoName(cid);
+                    gn.totalNeeded = acc.total;
+                    gn.jobCount = static_cast<int>(acc.jobs.size());
+                    gn.slots = strings.CargoSlots(cid);
+                    gn.availableHere = sources.availableCargos.count(cid) != 0;
+                    out.gatewayAlert.needs.push_back(std::move(gn));
+                }
+                std::sort(out.gatewayAlert.needs.begin(), out.gatewayAlert.needs.end(),
+                          [](const GatewayNeed& a, const GatewayNeed& b) {
+                              if (a.availableHere != b.availableHere) return a.availableHere;
+                              if (a.totalNeeded != b.totalNeeded) return a.totalNeeded > b.totalNeeded;
+                              return a.cargoName < b.cargoName;
+                          });
+            }
+        }
+    }
+
+    // Build cargoDemand table (current open demand + future stages/locked/region demand)
+    std::set<std::string> allDemandCargos;
+    for (const auto& [cid, _] : demandMap) allDemandCargos.insert(cid);
+    for (const auto& [cid, fa] : futureMapDemand) {
+        if (fa.total > 0) allDemandCargos.insert(cid);
+    }
+    for (const std::string& cid : allDemandCargos) {
+        CargoDemandRow row;
+        row.cargoId = cid;
+        row.cargoName = strings.CargoName(cid);
+        if (auto dit = demandMap.find(cid); dit != demandMap.end()) {
+            row.totalNeeded = dit->second.totalNeeded;
+            row.jobCount = static_cast<int>(dit->second.jobs.size());
+            row.trackedNeeded = dit->second.trackedNeeded;
+        }
+        if (auto fit = futureMapDemand.find(cid); fit != futureMapDemand.end()) {
+            row.futureStageNeeded = fit->second.total;
+            if (row.jobCount == 0) row.jobCount = static_cast<int>(fit->second.jobs.size());
+            row.futureStageNumber = fit->second.nextStage;
+            if (!fit->second.nextZone.empty()) {
+                if (const Zone* fz = level.FindZone(fit->second.nextZone)) {
+                    row.futureStageZoneName = strings.ZoneName(*fz);
+                } else {
+                    row.futureStageZoneName = PrettifyName(fit->second.nextZone);
+                }
+            }
+        }
+        if (auto rit = regionFutureDemand.find(cid); rit != regionFutureDemand.end()) {
+            row.regionFutureNeeded = rit->second.total;
+        }
+        row.slots = strings.CargoSlots(cid);
+        row.onTruck = save.GetCarriedCount(cid);
+        row.shortfall =
+            std::max(0, row.totalNeeded + row.futureStageNeeded - row.onTruck);
+        row.covered = row.shortfall == 0;
+        if (auto sit = sources.best.find(cid); sit != sources.best.end()) {
+            row.hasLocalSource = true;
+            row.sourceIsCraft = sit->second.isCraft;
+            row.craftRecipeHint = sit->second.craftHint;
+            row.sourceZoneId = sit->second.zone->name;
+            row.sourceZoneName = strings.ZoneName(*sit->second.zone);
+            row.sourceDist = sit->second.dist;
+            row.sourceStock = sit->second.stock;
+        } else {
+            if (auto uit = sources.unlockableBy.find(cid); uit != sources.unlockableBy.end()) {
+                row.unlockQuestTitle = uit->second;
+            }
+            const RemoteCandidate rc = findRemoteSource(cid);
+            if (!rc.mapId.empty()) {
+                row.remoteMapName = rc.mapName;
+                row.remoteZoneName = rc.zoneName;
+            }
+        }
+        out.cargoDemand.push_back(std::move(row));
+    }
+    std::sort(out.cargoDemand.begin(), out.cargoDemand.end(),
+              [](const CargoDemandRow& a, const CargoDemandRow& b) {
+                  if (a.trackedNeeded != b.trackedNeeded) return a.trackedNeeded > b.trackedNeeded;
+                  if (a.totalNeeded != b.totalNeeded) return a.totalNeeded > b.totalNeeded;
+                  if (a.futureStageNeeded != b.futureStageNeeded)
+                      return a.futureStageNeeded > b.futureStageNeeded;
+                  return a.cargoName < b.cargoName;
+              });
+
+    // Collapse every shortfall into the single best loading stop: the zone that covers the
+    // most units for the least detour. This is what turns "you need 6 things across 3 jobs"
+    // into one action.
+    {
+        std::unordered_map<std::string, std::vector<const CargoDemandRow*>> byZone;
+        for (const CargoDemandRow& row : out.cargoDemand) {
+            if (row.shortfall <= 0 || !row.hasLocalSource || row.sourceIsCraft) continue;
+            if (row.sourceZoneId.empty()) continue;
+            byZone[row.sourceZoneId].push_back(&row);
+        }
+        const std::vector<const CargoDemandRow*>* best = nullptr;
+        int bestUnits = -1;
+        float bestDist = 1e30f;
+        for (const auto& [zoneId, rows] : byZone) {
+            int units = 0;
+            float dist = 1e30f;
+            for (const CargoDemandRow* r : rows) {
+                units += (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
+                                              : r->shortfall;
+                dist = std::min(dist, r->sourceDist);
+            }
+            if (units > bestUnits || (units == bestUnits && dist < bestDist)) {
+                best = &rows;
+                bestUnits = units;
+                bestDist = dist;
+            }
+        }
+        if (best != nullptr && !best->empty()) {
+            out.loadPlan.valid = true;
+            out.loadPlan.zoneId = (*best)[0]->sourceZoneId;
+            out.loadPlan.zoneName = (*best)[0]->sourceZoneName;
+            out.loadPlan.dist = bestDist;
+            // Respect the same slot budget the route planner uses (Alt+S), so the load stop
+            // never suggests more than the truck/trailer can carry. Rows arrive sorted
+            // now-demand first, so the budget is spent on the current stage before later ones.
+            const int budget = (planner != nullptr) ? planner->slotBudget : 0;
+            const bool overpack = (planner != nullptr) && planner->allowOverpack;
+            const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
+            out.loadPlan.slotBudget = budget;
+            out.loadPlan.overpack = overpack;
+            for (const CargoDemandRow* r : *best) {
+                const int take = (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
+                                                      : r->shortfall;
+                if (take <= 0) continue;
+                if (r->slots < 0) {
+                    out.loadPlan.hasLogs = true;
+                    continue;
+                }
+                const int per = std::max(1, r->slots);
+                out.loadPlan.requiredSlots += take * per;
+            }
+            out.loadPlan.overCapacity =
+                budget > 0 && out.loadPlan.requiredSlots > budget;
+            if (out.loadPlan.overCapacity) {
+                // Point at the nearest trailer or trailer attach point so the player knows how
+                // to carry the remainder instead of silently truncating the load.
+                float bestTrailerDist = 1e30f;
+                std::string bestTrailer;
+                if (worldVehicles != nullptr) {
+                    for (const WorldVehicleEntry& v : *worldVehicles) {
+                        if (v.kind.find("trailer") == std::string::npos) continue;
+                        const float d = Dist2D(v.x - gs.position.x, v.z - gs.position.z);
+                        if (d < bestTrailerDist) {
+                            bestTrailerDist = d;
+                            bestTrailer = v.displayName.empty() ? v.id : v.displayName;
+                        }
+                    }
+                }
+                if (bestTrailer.empty()) {
+                    for (const Zone& z : level.zones) {
+                        if (!HasZoneBit(z, kZoneBitTrailer, "trailer")) continue;
+                        const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
+                        if (d < bestTrailerDist) {
+                            bestTrailerDist = d;
+                            bestTrailer = strings.ZoneName(z);
+                        }
+                    }
+                }
+                if (!bestTrailer.empty()) {
+                    out.loadPlan.trailerName = std::move(bestTrailer);
+                    out.loadPlan.trailerDist = bestTrailerDist;
+                }
+            }
+            int remainingSlots = cap > 0 ? cap : -1;
+            for (const CargoDemandRow* r : *best) {
+                LoadPlanItem it;
+                it.cargoId = r->cargoId;
+                it.cargoName = r->cargoName;
+                it.stock = r->sourceStock;
+                it.slotsPerUnit = r->slots;
+                it.take = (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
+                                               : r->shortfall;
+                const bool isLog = (r->slots < 0);
+                const int perUnit = isLog ? 0 : std::max(1, r->slots);
+                if (!isLog && remainingSlots >= 0) {
+                    it.take = std::min(it.take, remainingSlots / perUnit);
+                    if (it.take <= 0) continue;
+                    remainingSlots -= it.take * perUnit;
+                }
+                it.forLater = (r->trackedNeeded == 0 && r->futureStageNeeded > 0);
+                if (it.take <= 0) continue;
+                out.loadPlan.units += it.take;
+                if (isLog) {
+                    out.loadPlan.hasLogs = true;
+                } else {
+                    out.loadPlan.slots += it.take * perUnit;
+                }
+                out.loadPlan.items.push_back(std::move(it));
+            }
+            std::sort(out.loadPlan.items.begin(), out.loadPlan.items.end(),
+                      [](const LoadPlanItem& a, const LoadPlanItem& b) {
+                          if (a.forLater != b.forLater) return !a.forLater;
+                          if (a.take != b.take) return a.take > b.take;
+                          return a.cargoName < b.cargoName;
+                      });
+            if (out.loadPlan.items.empty()) out.loadPlan = LoadPlan{};
+        }
+    }
+
+    auto statusRank = [](QuestStatus s) {
+        switch (s) {
+            case QuestStatus::Tracked: return 0;
+            case QuestStatus::Active: return 1;
+            case QuestStatus::Contract: return 2;
+            case QuestStatus::Discovered: return 3;
+            case QuestStatus::Unaccepted: return 4;
+        }
+        return 5;
+    };
+    std::sort(out.allOpenQuests.begin(), out.allOpenQuests.end(),
+              [&](const OpenQuestSummary& a, const OpenQuestSummary& b) {
+                  const int ra = statusRank(a.status);
+                  const int rb = statusRank(b.status);
+                  if (ra != rb) return ra < rb;
+                  if (a.sharesTrackedCargo != b.sharesTrackedCargo) return a.sharesTrackedCargo;
+                  return a.minDist < b.minDist;
+              });
+
+    // Smart Onboard Mode: while cargo is on/near the truck, prioritize current-stage delivery
+    // legs for that cargo, AND if you have surplus units (or loaded cargo "in advance" for a
+    // later stage, locked contract, or connected sibling map), surface those pre-stage & open
+    // gateway destinations so you always know where every loaded crate can go!
+    if (out.onboardHold) {
+        std::erase_if(tripCandidates, [&](const TripSuggestion& ts) {
+            return ts.hasPickup || ts.cargoId.empty() || !carriedCargoIds.count(ts.cargoId);
+        });
+
+        // Compute surplus onboard units after tracked mission + current-stage open dropoffs
+        std::unordered_map<std::string, int> surplusCarried;
+        std::unordered_map<std::string, int> currentStageMatchesByCargo;
+        for (const auto& [cid, cc] : effectiveCarried) {
+            if (cc.total() > 0) surplusCarried[cid] = cc.total();
+        }
+        if (out.tracked.hasTracked && out.tracked.onCurrentMap) {
+            for (const TrackedCargoRow& r : out.tracked.cargoRows) {
+                const int rem = std::max(0, r.aim - r.cur);
+                auto it = surplusCarried.find(r.cargoId);
+                if (it != surplusCarried.end()) it->second = std::max(0, it->second - rem);
+            }
+        }
+        for (const TripSuggestion& ts : tripCandidates) {
+            currentStageMatchesByCargo[ts.cargoId]++;
+            auto it = surplusCarried.find(ts.cargoId);
+            if (it != surplusCarried.end()) it->second = std::max(0, it->second - ts.countNeeded);
+        }
+
+        // 1. Pre-stage / advance dropoffs for later stages or locked quests on this map
+        std::set<std::string> seenPreStageKey;
+        for (const Quest& q : level.quests) {
+            if (save.finished.count(q.id)) continue;
+            if (q.kind == "contest") continue;
+            const auto aIt = activeById.find(q.id);
+            const bool isAct = (aIt != activeById.end());
+            const bool blocked = !isAct && QuestBlocked(q, save);
+            size_t startStage = 0;
+            if (!blocked) {
+                const int curIdx =
+                    isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
+                startStage = static_cast<size_t>(std::max(0, curIdx) + 1);
+            }
+            const std::string qTitle = strings.QuestName(q.id, q.name);
+            for (size_t si = startStage; si < q.stages.size(); ++si) {
+                for (const StageDelivery& sd : q.stages[si].deliveries) {
+                    if (!sd.map.empty() && sd.map != level.id) continue;
+                    if (sd.count <= 0) continue;
+                    if (!carriedCargoIds.count(sd.cargo)) continue;
+                    if (surplusCarried[sd.cargo] <= 0 &&
+                        currentStageMatchesByCargo[sd.cargo] > 0) {
+                        continue;
+                    }
+                    const Zone* dp = level.FindZone(sd.zone);
+                    if (!dp) continue;
+                    const std::string pkey = q.id + "\n" + sd.cargo;
+                    if (!seenPreStageKey.insert(pkey).second) continue;
+
+                    const int carried = save.GetCarriedCount(sd.cargo);
+                    const int deliverable = std::min(carried, sd.count);
+                    const float dist = Dist2D(dp->x - gs.position.x, dp->z - gs.position.z);
+                    const auto [dpOnRoute, dpDet] = evalRouteProximity(dp->x, dp->z);
+
+                    TripSuggestion ts;
+                    ts.questId = q.id;
+                    ts.questTitle = qTitle;
+                    ts.infraTag = q.infraTag;
+                    ts.status = isAct ? QuestStatus::Active : QuestStatus::Contract;
+                    ts.badge = TripBadgeKind::Onboard;
+                    ts.hasPickup = false;
+                    ts.stopCount = 1;
+                    ts.cargoId = sd.cargo;
+                    ts.cargoName = strings.CargoName(sd.cargo);
+                    ts.countNeeded = deliverable;
+                    ts.slots = 0;
+                    ts.hasLogs = (strings.CargoSlots(sd.cargo) < 0);
+                    ts.completesQuest = false;
+                    ts.dropoffZoneId = dp->name;
+                    ts.dropoffZoneName = strings.ZoneName(*dp);
+                    ts.dropoffX = dp->x;
+                    ts.dropoffZ = dp->z;
+                    ts.dropoffDist = dist;
+                    ts.dropoffRelAngle =
+                        RelativeBearingRad(gs, cfg, dp->x - gs.position.x, dp->z - gs.position.z);
+                    ts.totalTripMeters = dist;
+                    ts.onRoute = dpOnRoute;
+                    ts.detourMeters = dpDet;
+                    if (blocked) {
+                        std::string bName;
+                        for (const std::string& bid : q.blockers) {
+                            if (!save.finished.count(bid)) {
+                                bName = blockerTitleOf(bid);
+                                break;
+                            }
+                        }
+                        ts.actionHint = "Pre-stage " + ts.cargoName + " x" +
+                                        std::to_string(deliverable) +
+                                        (bName.empty() ? " (locked)" : (" (after " + bName + ")"));
+                    } else {
+                        ts.actionHint = "Pre-stage for Stage " + std::to_string(si + 1) + ": " +
+                                        ts.cargoName + " x" + std::to_string(deliverable);
+                    }
+                    ts.score = (blocked ? 13800 : 15200) + (dpOnRoute ? 900 : 0) -
+                               static_cast<int>(dist * 0.5f);
+                    tripCandidates.push_back(std::move(ts));
+                }
+            }
+        }
+
+        // 2. Sibling-map demand via UNLOCKED direct gateways for surplus onboard cargo
+        for (const auto& [cid, cc] : effectiveCarried) {
+            if (cc.total() <= 0) continue;
+            if (surplusCarried[cid] <= 0 && currentStageMatchesByCargo[cid] > 0) continue;
+            for (const LevelInfo& sib : siblings) {
+                if (sib.id == level.id) continue;
+                const auto gwIt = gatewaysByDest.find(sib.id);
+                if (gwIt == gatewaysByDest.end() || !gwIt->second.zone) continue;
+                int sibNeed = 0;
+                int sibJobs = 0;
+                std::set<std::string> seenSibQ;
+                for (const Quest& sq : sib.quests) {
+                    if (!seenSibQ.insert(sq.id).second || save.finished.count(sq.id)) continue;
+                    if (sq.kind == "contest") continue;
+                    int qNeed = 0;
+                    const auto saIt = activeById.find(sq.id);
+                    if (saIt != activeById.end()) {
+                        std::set<int> seenAct;
+                        for (const CargoNeed& cn : saIt->second->cargos) {
+                            if (!cn.map.empty() && cn.map != sib.id) continue;
+                            if (cn.cargo != cid) continue;
+                            if (cn.actionId > 0 && !seenAct.insert(cn.actionId).second) continue;
+                            qNeed += std::max(0, cn.aim - cn.cur);
+                        }
+                    } else if (!QuestBlocked(sq, save) && !sq.stages.empty()) {
+                        for (const StageDelivery& sd : sq.stages.front().deliveries) {
+                            if (!sd.map.empty() && sd.map != sib.id) continue;
+                            if (sd.cargo == cid && sd.count > 0) qNeed += sd.count;
+                        }
+                    }
+                    if (qNeed > 0) {
+                        sibNeed += qNeed;
+                        ++sibJobs;
+                    }
+                }
+                if (sibNeed <= 0) continue;
+                const Zone* gwz = gwIt->second.zone;
+                const int deliverable = std::min(cc.total(), sibNeed);
+                TripSuggestion ts;
+                ts.questId = "__gw_" + sib.id;
+                ts.questTitle = "Haul -> " + strings.LevelName(sib.id);
+                ts.status = QuestStatus::Contract;
+                ts.badge = TripBadgeKind::Onboard;
+                ts.hasPickup = false;
+                ts.stopCount = 1;
+                ts.cargoId = cid;
+                ts.cargoName = strings.CargoName(cid);
+                ts.countNeeded = deliverable;
+                ts.slots = 0;
+                ts.dropoffZoneId = gwz->name;
+                ts.dropoffZoneName = strings.ZoneName(*gwz);
+                ts.dropoffX = gwz->x;
+                ts.dropoffZ = gwz->z;
+                ts.dropoffDist = gwIt->second.dist;
+                ts.dropoffRelAngle = gwIt->second.angle;
+                ts.totalTripMeters = gwIt->second.dist;
+                ts.actionHint = "Via " + ts.dropoffZoneName + " (" + std::to_string(sibNeed) +
+                                " needed across " + std::to_string(sibJobs) +
+                                (sibJobs == 1 ? " job)" : " jobs)");
+                ts.score = 13200 - static_cast<int>(gwIt->second.dist * 0.5f);
+                tripCandidates.push_back(std::move(ts));
+            }
+        }
+    }
+
+    // Deduplicate and rank ALL trip candidates, assigning stable keys
+    std::sort(tripCandidates.begin(), tripCandidates.end(),
+              [](const TripSuggestion& a, const TripSuggestion& b) {
+                  if (a.score != b.score) return a.score > b.score;
+                  return a.totalTripMeters < b.totalTripMeters;
+              });
+    std::vector<TripSuggestion> uniqueCandidates;
+    {
+        std::unordered_map<std::string, int> perQuestCount;
+        std::set<std::string> seenQuestCargo;
+        for (TripSuggestion& ts : tripCandidates) {
+            const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
+            const std::string qckey = ts.questId + "\n" + subKey;
+            if (!seenQuestCargo.insert(qckey).second) continue;
+            if (ts.badge == TripBadgeKind::Accept && perQuestCount[ts.questId] > 0) continue;
+            if (perQuestCount[ts.questId] >= 2) continue;
+            perQuestCount[ts.questId]++;
+            ts.key = qckey;
+            uniqueCandidates.push_back(std::move(ts));
+        }
+    }
+
+    // Refine top candidates with road-following paths & broken-bridge detours BEFORE autoBundle
+    // so broken-bridge detours are downgraded before autoBundle decides what to bundle!
+    const size_t refineLimit = std::min<size_t>(uniqueCandidates.size(), 8);
+    if (haveRoadGrid && gs.valid) {
+        auto roadLenBetween = [&](float x0, float z0, float x1, float z1, bool staticEndpoints) {
+            const float straight = Dist2D(x1 - x0, z1 - z0);
+            if (straight < 12.0f) return straight;
+            const RoadPathResult& rp = s_routeCache.GetOrCompute(
+                *level.roadGrid, x0, z0, x1, z1, &save.finished, true, staticEndpoints);
+            return (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
+        };
+
+        for (size_t i = 0; i < refineLimit; ++i) {
+            TripSuggestion& ts = uniqueCandidates[i];
+            const float prevTripMeters = ts.totalTripMeters;
+            const Zone* gz = !ts.giverZoneId.empty() ? level.FindZone(ts.giverZoneId) : nullptr;
+
+            if (ts.hasPickup) {
+                if (!ts.isVehicleRecovery && ts.extraPickupZoneIds.empty() &&
+                    !ts.cargoId.empty()) {
+                    const auto ait = sources.all.find(ts.cargoId);
+                    if (ait != sources.all.end() && ait->second.size() > 1) {
+                        if (const LocalSource* bestRoadWh = chooseBestSource(
+                                ts.cargoId, true, ts.dropoffX, ts.dropoffZ, ts.countNeeded,
+                                trackedPickupZones, true);
+                            bestRoadWh && bestRoadWh->zone &&
+                            bestRoadWh->zone->name != ts.pickupZoneId) {
+                            ts.pickupZoneId = bestRoadWh->zone->name;
+                            ts.pickupZoneName = bestRoadWh->zoneDisplayName;
+                            ts.pickupX = bestRoadWh->zone->x;
+                            ts.pickupZ = bestRoadWh->zone->z;
+                            ts.pickupDist = bestRoadWh->dist;
+                            ts.pickupRelAngle = bestRoadWh->relAngle;
+                            ts.samePickupWarehouse =
+                                trackedPickupZones.count(ts.pickupZoneId) != 0;
+                        }
+                    }
+                }
+                const float prePrimary = ts.pickupDist + ts.haulDist;
+                const float extraTail = std::max(0.0f, prevTripMeters - prePrimary);
+
+                const RoadPathResult& p1 = s_routeCache.GetOrCompute(
+                    *level.roadGrid, gs.position.x, gs.position.z, ts.pickupX, ts.pickupZ,
+                    &save.finished, true, false);
+                // Static zone-to-zone haul uses symmetric 4m caching (reused in reverse legs & TSP).
+                const RoadPathResult& p2 = s_routeCache.GetOrCompute(
+                    *level.roadGrid, ts.pickupX, ts.pickupZ, ts.dropoffX, ts.dropoffZ,
+                    &save.finished, true, true);
+                const float straightHaul = Dist2D(ts.dropoffX - ts.pickupX, ts.dropoffZ - ts.pickupZ);
+                const float extraPalletOnly = std::max(0.0f, ts.haulDist - straightHaul);
+
+                if (p1.valid && p1.points.size() >= 2) {
+                    ts.pickupDist = p1.roadMeters;
+                    ts.pickupRoadPoints = p1.points;
+                    if (p1.detouredAroundBlocker) {
+                        ts.detouredBridge = true;
+                        ts.avoidedBlockerTitle = blockerTitleOf(p1.avoidedBlockerQuestId);
+                    }
+                }
+                if (p2.valid && p2.points.size() >= 2) {
+                    ts.haulDist = p2.roadMeters + extraPalletOnly;
+                    ts.haulRoadPoints = p2.points;
+                    if (p2.detouredAroundBlocker) {
+                        ts.detouredBridge = true;
+                        if (ts.avoidedBlockerTitle.empty()) {
+                            ts.avoidedBlockerTitle = blockerTitleOf(p2.avoidedBlockerQuestId);
+                        }
+                    }
+                }
+                if (gz && Dist2D(gz->x - ts.pickupX, gz->z - ts.pickupZ) > 60.0f &&
+                    Dist2D(gz->x - ts.dropoffX, gz->z - ts.dropoffZ) > 60.0f) {
+                    const float rPtoG =
+                        roadLenBetween(gs.position.x, gs.position.z, gz->x, gz->z, false);
+                    const float rGtoPk =
+                        roadLenBetween(gz->x, gz->z, ts.pickupX, ts.pickupZ, true);
+                    const float rGtoDp =
+                        roadLenBetween(gz->x, gz->z, ts.dropoffX, ts.dropoffZ, true);
+                    const float viaGiverFirst = rPtoG + rGtoPk + ts.haulDist;
+                    const float viaGiverMid = ts.pickupDist + rGtoPk + rGtoDp + extraPalletOnly;
+                    ts.totalTripMeters = std::min(viaGiverFirst, viaGiverMid);
+                } else {
+                    ts.totalTripMeters = ts.pickupDist + ts.haulDist + extraTail;
+                }
+            } else {
+                const RoadPathResult& p = s_routeCache.GetOrCompute(
+                    *level.roadGrid, gs.position.x, gs.position.z, ts.dropoffX, ts.dropoffZ,
+                    &save.finished, true, false);
+                if (p.valid && p.points.size() >= 2) {
+                    ts.dropoffDist = p.roadMeters;
+                    ts.haulRoadPoints = p.points;
+                    if (p.detouredAroundBlocker) {
+                        ts.detouredBridge = true;
+                        ts.avoidedBlockerTitle = blockerTitleOf(p.avoidedBlockerQuestId);
+                    }
+                }
+                // Compute full multi-stop road tour (including separate giver + extra visit zones)
+                float totalRoad = ts.dropoffDist;
+                if (gz && ts.badge != TripBadgeKind::Accept &&
+                    Dist2D(gz->x - ts.dropoffX, gz->z - ts.dropoffZ) > 60.0f) {
+                    const float rPtoG =
+                        roadLenBetween(gs.position.x, gs.position.z, gz->x, gz->z, false);
+                    const float rGtoFirst =
+                        roadLenBetween(gz->x, gz->z, ts.dropoffX, ts.dropoffZ, true);
+                    totalRoad = rPtoG + rGtoFirst;
+                }
+                float cx = ts.dropoffX, cz = ts.dropoffZ;
+                for (const std::string& extraZid : ts.extraVisitZoneIds) {
+                    if (const Zone* ez = level.FindZone(extraZid)) {
+                        totalRoad += roadLenBetween(cx, cz, ez->x, ez->z, true);
+                        cx = ez->x;
+                        cz = ez->z;
+                    }
+                }
+                ts.totalTripMeters = totalRoad;
+            }
+            // Downgrade QuickWin / OnRoute badges if actual road routing (e.g. broken bridge
+            // or river detour) proves the full trip is much longer than straight-line.
+            if (ts.badge == TripBadgeKind::QuickWin && ts.totalTripMeters > 1100.0f) {
+                ts.badge = !ts.infraTag.empty() ? TripBadgeKind::Infra : TripBadgeKind::Nearby;
+                ts.score -= 3000;
+            } else if (ts.badge == TripBadgeKind::OnRoute && !ts.hasPickup &&
+                       ts.totalTripMeters > 1250.0f) {
+                ts.badge = !ts.infraTag.empty() ? TripBadgeKind::Infra : TripBadgeKind::Nearby;
+                ts.onRoute = false;
+                ts.score -= 2400;
+            }
+            // Adjust score when actual road distance diverges from the Euclidean pre-filter
+            // (e.g., cross-lake or broken-bridge detours) and re-rank the refined shortlist.
+            const float deltaMeters = ts.totalTripMeters - prevTripMeters;
+            if (std::fabs(deltaMeters) > 25.0f) {
+                ts.score -= static_cast<int>(std::clamp(deltaMeters, -400.0f, 1800.0f) * 1.4f);
+            }
+        }
+        std::stable_sort(uniqueCandidates.begin(),
+                         uniqueCandidates.begin() + static_cast<std::ptrdiff_t>(refineLimit),
+                         [](const TripSuggestion& a, const TripSuggestion& b) {
+                             if (a.score != b.score) return a.score > b.score;
+                             return a.totalTripMeters < b.totalTripMeters;
+                         });
+    }
+
+    // Determine which road-verified suggestions are bundled into the multi-stop route plan
+    const int slotBudget = planner ? planner->slotBudget : cfg.routeSlotBudget;
+    const bool allowOverpack = planner && planner->allowOverpack;
+    const int bundleBudget = (slotBudget > 0 && allowOverpack)
+                                 ? slotBudget + kOverpackSlotAllowance
+                                 : slotBudget;
+    const bool autoBundle = planner && planner->autoBundle;
+    int overpackCandidates = 0;
+    float overpackTripMeters = 0.0f;
+    std::set<std::string> overpackCounted;
+    std::set<std::string> activeBundledKeys;
+    if (planner) {
+        for (const TripSuggestion& ts : uniqueCandidates) {
+            if (planner->selectedKeys.count(ts.key)) activeBundledKeys.insert(ts.key);
+        }
+    }
+
+    int baseTrackedSlots =
+        (out.tracked.hasTracked && out.tracked.onCurrentMap) ? out.tracked.totalRemainingSlots : 0;
+    int bundledSlotsUsed = baseTrackedSlots;
+    int backhaulSlotsUsed = 0;
+    for (const TripSuggestion& ts : uniqueCandidates) {
+        if (!activeBundledKeys.count(ts.key)) continue;
+        if (ts.isBackhaul) backhaulSlotsUsed += ts.slots;
+        else bundledSlotsUsed += ts.slots;
+    }
+
+    if (autoBundle) {
+        int autoAdded = static_cast<int>(activeBundledKeys.size());
+        auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
+            if (autoAdded >= 3) return false;
+            if (activeBundledKeys.count(ts.key)) return false;
+            if (ts.hasLogs) return false;
+            const bool goodFit =
+                allowSiblingFinish || ts.badge == TripBadgeKind::Onboard ||
+                ts.badge == TripBadgeKind::GrabHere || ts.badge == TripBadgeKind::SameCargo ||
+                ts.badge == TripBadgeKind::OnRoute || ts.samePickupWarehouse || ts.sameDropoff ||
+                ts.isBackhaul || ts.clearsTrackedDetour || ts.unlocksTrackedCargo ||
+                (ts.badge == TripBadgeKind::QuickWin && ts.totalTripMeters <= 950.0f) ||
+                (ts.badge == TripBadgeKind::Accept && ts.dropoffDist <= 180.0f);
+            if (!goodFit) return false;
+            // Backhaul legs load AFTER the tracked dropoff frees slots, so check against
+            // backhaulSlotsUsed rather than adding on top of outbound baseTrackedSlots!
+            if (slotBudget > 0 && ts.slots > 0) {
+                const int used = ts.isBackhaul ? backhaulSlotsUsed : bundledSlotsUsed;
+                if (used + ts.slots > bundleBudget) {
+                    // Only the slot cap blocks this job: with overpack it would fit and save
+                    // the separate trip. Report it once so the HUD can offer Alt+O.
+                    if (!allowOverpack && used + ts.slots <= slotBudget + kOverpackSlotAllowance &&
+                        overpackCounted.insert(ts.key).second) {
+                        ++overpackCandidates;
+                        overpackTripMeters += ts.totalTripMeters;
+                    }
+                    return false;
+                }
+            }
+            activeBundledKeys.insert(ts.key);
+            if (ts.isBackhaul) backhaulSlotsUsed += ts.slots;
+            else bundledSlotsUsed += ts.slots;
+            ++autoAdded;
+            return true;
+        };
+
+        for (const TripSuggestion& ts : uniqueCandidates) {
+            if (autoAdded >= 3) break;
+            if (!tryBundleCandidate(ts, false)) continue;
+            // Multi-cargo quest co-bundling: if we just bundled 1 cargo of a multi-cargo quest,
+            // also grab its sibling cargo leg(s) if they fit in remaining bed slots so the whole
+            // task/contract finishes in ONE trip!
+            if (!ts.completesQuest && !ts.cargoId.empty()) {
+                for (const TripSuggestion& sib : uniqueCandidates) {
+                    if (autoAdded >= 3) break;
+                    if (sib.questId != ts.questId || sib.key == ts.key) continue;
+                    if (sib.totalTripMeters <= 1350.0f) {
+                        tryBundleCandidate(sib, true);
+                    }
+                }
+            }
+        }
+    }
+
+    for (TripSuggestion& ts : uniqueCandidates) {
+        ts.selected = activeBundledKeys.count(ts.key) != 0;
+    }
+    // Surface bundled/selected legs first so auto-bundled backhauls or co-bundled sibling
+    // legs are always visible & toggleable in the 4-slot Quick Wins HUD, then fill with top unselected.
+    for (const TripSuggestion& ts : uniqueCandidates) {
+        if (!ts.selected) continue;
+        if (out.quickWins.size() >= 4) break;
+        TripSuggestion copy = ts;
+        copy.rank = static_cast<int>(out.quickWins.size()) + 1;
+        out.quickWins.push_back(std::move(copy));
+    }
+    for (const TripSuggestion& ts : uniqueCandidates) {
+        if (ts.selected) continue;
+        if (out.quickWins.size() >= 4) break;
+        TripSuggestion copy = ts;
+        copy.rank = static_cast<int>(out.quickWins.size()) + 1;
+        out.quickWins.push_back(std::move(copy));
+    }
+
+    // ========================================================================
+    // Precedence-Constrained Multi-Stop Route Optimizer
+    // Builds a clear, ordered trip (PICK UP -> DROP OFF / ACCEPT / VISIT)
+    // combining the tracked mission + any user-selected or auto-bundled stops.
+    // ========================================================================
+    {
+        struct LegSpec {
+            bool hasPickup = false;
+            bool needsAccept = false;
+            RouteStopKind dropKind = RouteStopKind::Dropoff;
+            std::string acceptZoneId;
+            std::string acceptZoneName;
+            float acceptX = 0.0f, acceptZ = 0.0f;
+            std::string pickupZoneId;
+            std::string pickupZoneName;
+            float pickupX = 0.0f, pickupZ = 0.0f;
+            int pickupCount = 0;  // units still needed after subtracting live carried cargo
+            std::string dropoffZoneId;
+            std::string dropoffZoneName;
+            float dropoffX = 0.0f, dropoffZ = 0.0f;
+            RouteStopItem item;
+        };
+        std::vector<LegSpec> legs;
+        std::set<std::string> bundledQuestIds;
+
+        // Track onboard cargo as a decremented pool across tracked + bundled legs so two
+        // rows sharing a cargo type never double-count the same crates on the truck.
+        std::unordered_map<std::string, int> remainingCarried;
+        for (const auto& [cid, cc] : effectiveCarried) {
+            if (cc.total() > 0) remainingCarried[cid] = cc.total();
+        }
+
+        // 1. Tracked mission legs on the current map
+        if (out.tracked.hasTracked && out.tracked.onCurrentMap) {
+            const Zone* fallbackDrop = out.tracked.hasTargetZone
+                                           ? level.FindZone(out.tracked.targetZoneId)
+                                           : nullptr;
+
+            bool addedTrackedLeg = false;
+            for (const TrackedCargoRow& row : out.tracked.cargoRows) {
+                const int rem = std::max(0, row.aim - row.cur);
+                if (rem <= 0) continue;
+                const Zone* dz =
+                    !row.dropoffZoneId.empty() ? level.FindZone(row.dropoffZoneId) : nullptr;
+                if (!dz) dz = fallbackDrop;
+                if (!dz) continue;
+
+                // Only top up what is not already covered by the remaining carried pool.
+                int& availCarried = remainingCarried[row.cargoId];
+                const int covered = std::min(rem, availCarried);
+                availCarried -= covered;
+                const int stillNeeded = rem - covered;
+
+                // Dropped/world-spawn tracked cargo (no local warehouse): emit each dropped-pallet
+                // stage zone as a Pickup prerequisite -> Dropoff so Lost Cargo routes cleanly!
+                if (!row.hasLocalSource && stillNeeded > 0) {
+                    const Quest* tq = level.FindQuest(out.tracked.questId);
+                    const std::string giverId = tq ? tq->giver : std::string{};
+                    std::vector<const Zone*> dropSpots;
+                    for (const std::string& zn : out.tracked.stageZoneIds) {
+                        if (zn == giverId || zn == dz->name) continue;
+                        if (const Zone* pz = level.FindZone(zn)) {
+                            if (std::find(dropSpots.begin(), dropSpots.end(), pz) == dropSpots.end()) {
+                                dropSpots.push_back(pz);
+                            }
+                        }
+                    }
+                    if (!dropSpots.empty()) {
+                        const int perSpotCount = std::max(
+                            1, stillNeeded / static_cast<int>(dropSpots.size()));
+                        int remainingEmit = stillNeeded;
+                        for (size_t di = 0; di < dropSpots.size(); ++di) {
+                            const Zone* pz = dropSpots[di];
+                            const int cnt = (di + 1 == dropSpots.size())
+                                                ? std::max(1, remainingEmit)
+                                                : std::min(perSpotCount, remainingEmit);
+                            remainingEmit = std::max(0, remainingEmit - cnt);
+                            LegSpec leg;
+                            leg.hasPickup = true;
+                            leg.pickupCount = cnt;
+                            leg.pickupZoneId = pz->name;
+                            leg.pickupZoneName = strings.ZoneName(*pz);
+                            leg.pickupX = pz->x;
+                            leg.pickupZ = pz->z;
+                            leg.dropKind = RouteStopKind::Dropoff;
+                            leg.dropoffZoneId = dz->name;
+                            leg.dropoffZoneName = strings.ZoneName(*dz);
+                            leg.dropoffX = dz->x;
+                            leg.dropoffZ = dz->z;
+                            leg.item.cargoId = row.cargoId;
+                            leg.item.cargoName = row.cargoName;
+                            leg.item.count = (di == 0) ? (cnt + covered) : cnt;
+                            leg.item.hasLogs = (row.slots < 0);
+                            leg.item.slots = leg.item.hasLogs ? 0 : (row.slots * leg.item.count);
+                            leg.item.questId = out.tracked.questId;
+                            leg.item.questTitle = out.tracked.title;
+                            leg.item.isTracked = true;
+                            legs.push_back(std::move(leg));
+                        }
+                        addedTrackedLeg = true;
+                        continue;
+                    }
+                }
+
+                LegSpec leg;
+                leg.dropKind = RouteStopKind::Dropoff;
+                leg.dropoffZoneId = dz->name;
+                leg.dropoffZoneName = strings.ZoneName(*dz);
+                leg.dropoffX = dz->x;
+                leg.dropoffZ = dz->z;
+                leg.item.cargoId = row.cargoId;
+                leg.item.cargoName = row.cargoName;
+                leg.item.count = rem;
+                leg.item.hasLogs = (row.slots < 0);
+                leg.item.slots = leg.item.hasLogs ? 0 : (row.slots * rem);
+                leg.item.questId = out.tracked.questId;
+                leg.item.questTitle = out.tracked.title;
+                leg.item.isTracked = true;
+
+                if (row.hasLocalSource && stillNeeded > 0) {
+                    if (const Zone* pz = level.FindZone(row.sourceZoneId);
+                        pz && pz->name != dz->name) {
+                        leg.hasPickup = true;
+                        leg.pickupCount = stillNeeded;
+                        leg.pickupZoneId = pz->name;
+                        leg.pickupZoneName = strings.ZoneName(*pz);
+                        leg.pickupX = pz->x;
+                        leg.pickupZ = pz->z;
+                    }
+                }
+                legs.push_back(std::move(leg));
+                addedTrackedLeg = true;
+            }
+
+            if (!addedTrackedLeg) {
+                // Emit proper 2-stop TOW -> DROP OFF legs for tracked vehicle/trailer recoveries,
+                // multi-stop Visit legs for multi-zone visit/action tasks, and Repair stops.
+                const auto trActIt = activeById.find(out.tracked.questId);
+                auto emitTrackedTruckLeg = [&](const std::string& truckId,
+                                               const std::string& dropZoneId) {
+                    const Zone* dz = level.FindZone(dropZoneId);
+                    if (!dz) dz = fallbackDrop;
+                    if (!dz) return;
+                    const WorldVehicleEntry* veh = findWorldVehicle(truckId);
+                    const std::string vLabel = formatVehicleLabel(truckId, veh);
+                    const bool offMap =
+                        veh != nullptr && !veh->levelId.empty() && veh->levelId != level.id;
+                    LegSpec leg;
+                    leg.dropKind = RouteStopKind::Dropoff;
+                    leg.dropoffZoneId = dz->name;
+                    leg.dropoffZoneName = strings.ZoneName(*dz);
+                    leg.dropoffX = dz->x;
+                    leg.dropoffZ = dz->z;
+                    leg.item.questId = out.tracked.questId;
+                    leg.item.questTitle = out.tracked.title;
+                    leg.item.isTracked = true;
+                    leg.item.note = veh ? ("Tow " + vLabel) : FormatTruckDelivery(truckId);
+                    if (offMap) {
+                        // The trailer is on another map: the next actionable stop is the
+                        // gateway that leads there. Without this the plan showed only the
+                        // dropoff and the player never got told to fetch the trailer.
+                        const Zone* gw = nullptr;
+                        float bestGw = 1e30f;
+                        for (const Zone& z : level.zones) {
+                            if (z.gatewayToMap != veh->levelId) continue;
+                            const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
+                            if (d < bestGw) {
+                                bestGw = d;
+                                gw = &z;
+                            }
+                        }
+                        if (gw == nullptr) {
+                            for (const Zone& z : level.zones) {
+                                if (z.gatewayToMap.empty()) continue;
+                                const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
+                                if (d < bestGw) {
+                                    bestGw = d;
+                                    gw = &z;
+                                }
+                            }
+                        }
+                        leg.item.note = "Via gateway: pick up " + vLabel + " on " +
+                                        strings.LevelName(veh->levelId);
+                        if (gw != nullptr) {
+                            leg.hasPickup = true;
+                            leg.pickupZoneId = gw->name;
+                            leg.pickupZoneName = strings.ZoneName(*gw);
+                            leg.pickupX = gw->x;
+                            leg.pickupZ = gw->z;
+                            leg.pickupCount = 0;
+                        }
+                    } else if (veh) {
+                        leg.hasPickup = true;
+                        leg.pickupZoneId = "__veh_" + truckId;
+                        leg.pickupZoneName = vLabel;
+                        leg.pickupX = veh->x;
+                        leg.pickupZ = veh->z;
+                        leg.pickupCount = 0;
+                    } else {
+                        leg.item.note = FormatTruckDelivery(truckId) + " · location unknown";
+                    }
+                    legs.push_back(std::move(leg));
+                    addedTrackedLeg = true;
+                };
+                auto emitTrackedVisitLeg = [&](const std::string& zoneId, const char* prefix) {
+                    const Zone* vz = level.FindZone(zoneId);
+                    if (!vz) return;
+                    LegSpec leg;
+                    leg.hasPickup = false;
+                    leg.dropKind = RouteStopKind::Visit;
+                    leg.dropoffZoneId = vz->name;
+                    leg.dropoffZoneName = strings.ZoneName(*vz);
+                    leg.dropoffX = vz->x;
+                    leg.dropoffZ = vz->z;
+                    leg.item.questId = out.tracked.questId;
+                    leg.item.questTitle = out.tracked.title;
+                    leg.item.isTracked = true;
+                    leg.item.note = std::string(prefix) + strings.ZoneName(*vz);
+                    legs.push_back(std::move(leg));
+                    addedTrackedLeg = true;
+                };
+
+                if (trActIt != activeById.end()) {
+                    for (const TruckNeed& tn : trActIt->second->trucks) {
+                        if (tn.delivered) continue;
+                        if (!tn.map.empty() && tn.map != level.id) continue;
+                        emitTrackedTruckLeg(tn.truckId, tn.zone);
+                    }
+                    for (const VisitNeed& vn : trActIt->second->visits) {
+                        if (vn.visited) continue;
+                        if (!vn.map.empty() && vn.map != level.id) continue;
+                        emitTrackedVisitLeg(vn.zone, "Visit ");
+                    }
+                    for (const RepairNeed& rn : trActIt->second->repairs) {
+                        if (rn.repaired && rn.refueled) continue;
+                        const WorldVehicleEntry* veh = findWorldVehicle(rn.truckId);
+                        if (!veh) continue;
+                        const std::string vLabel = formatVehicleLabel(rn.truckId, veh);
+                        const char* verb = (!rn.repaired && !rn.refueled)
+                                               ? "Repair & Refuel "
+                                               : (!rn.repaired ? "Repair " : "Refuel ");
+                        LegSpec leg;
+                        leg.hasPickup = false;
+                        leg.dropKind = RouteStopKind::Visit;
+                        leg.dropoffZoneId = "__repair_" + rn.truckId;
+                        leg.dropoffZoneName = vLabel;
+                        leg.dropoffX = veh->x;
+                        leg.dropoffZ = veh->z;
+                        leg.item.questId = out.tracked.questId;
+                        leg.item.questTitle = out.tracked.title;
+                        leg.item.isTracked = true;
+                        leg.item.note = std::string(verb) + vLabel;
+                        legs.push_back(std::move(leg));
+                        addedTrackedLeg = true;
+                    }
+                } else if (const Quest* tq = level.FindQuest(out.tracked.questId);
+                           tq && !tq->stages.empty()) {
+                    const size_t stIdx = std::min<size_t>(
+                        static_cast<size_t>(std::max(0, out.tracked.stageIndex)),
+                        tq->stages.size() - 1);
+                    const QuestStage& tst = tq->stages[stIdx];
+                    for (const StageTruck& tr : tst.trucks) {
+                        if (!tr.map.empty() && tr.map != level.id) continue;
+                        emitTrackedTruckLeg(tr.truckId, tr.zone);
+                    }
+                    for (const StageZoneRef& vr : tst.visits) {
+                        if (!vr.map.empty() && vr.map != level.id) continue;
+                        emitTrackedVisitLeg(vr.zone, "Visit ");
+                    }
+                    for (const StageZoneRef& ar : tst.actions) {
+                        if (!ar.map.empty() && ar.map != level.id) continue;
+                        emitTrackedVisitLeg(ar.zone, "Action at ");
+                    }
+                }
+            }
+
+            if (!addedTrackedLeg && fallbackDrop) {
+                LegSpec leg;
+                leg.hasPickup = false;
+                leg.dropKind = RouteStopKind::Visit;
+                leg.dropoffZoneId = fallbackDrop->name;
+                leg.dropoffZoneName = strings.ZoneName(*fallbackDrop);
+                leg.dropoffX = fallbackDrop->x;
+                leg.dropoffZ = fallbackDrop->z;
+                leg.item.questId = out.tracked.questId;
+                leg.item.questTitle = out.tracked.title;
+                leg.item.isTracked = true;
+                leg.item.note =
+                    out.tracked.fallbackSummary.empty() ? "Objective" : out.tracked.fallbackSummary;
+                legs.push_back(std::move(leg));
+            }
+        }
+
+        // 2. Selected / Auto-Bundled suggestion legs
+        for (const TripSuggestion& ts : uniqueCandidates) {
+            if (!activeBundledKeys.count(ts.key)) continue;
+            bundledQuestIds.insert(ts.questId);
+
+            LegSpec leg;
+            leg.hasPickup = ts.hasPickup;
+            leg.dropKind = (ts.badge == TripBadgeKind::Accept)
+                               ? RouteStopKind::Accept
+                               : ((!ts.cargoId.empty() || ts.isVehicleRecovery)
+                                      ? RouteStopKind::Dropoff
+                                      : RouteStopKind::Visit);
+            leg.pickupZoneId = ts.pickupZoneId;
+            leg.pickupZoneName = ts.pickupZoneName;
+            leg.pickupX = ts.pickupX;
+            leg.pickupZ = ts.pickupZ;
+            leg.dropoffZoneId = ts.dropoffZoneId;
+            leg.dropoffZoneName = ts.dropoffZoneName;
+            leg.dropoffX = ts.dropoffX;
+            leg.dropoffZ = ts.dropoffZ;
+            leg.item.cargoId = ts.cargoId;
+            leg.item.cargoName = ts.cargoName;
+            leg.item.count = ts.countNeeded;
+            leg.item.slots = ts.slots;
+            leg.item.hasLogs = ts.hasLogs;
+            leg.item.questId = ts.questId;
+            leg.item.questTitle = ts.questTitle;
+            leg.item.isTracked = false;
+            leg.item.note = ts.actionHint;
+            leg.pickupCount = ts.countNeeded;
+            if (leg.hasPickup && !ts.cargoId.empty()) {
+                int& availCarried = remainingCarried[ts.cargoId];
+                const int covered = std::min(ts.countNeeded, availCarried);
+                availCarried -= covered;
+                const int stillNeeded = ts.countNeeded - covered;
+                if (stillNeeded <= 0) {
+                    leg.hasPickup = false;
+                    leg.pickupCount = 0;
+                } else {
+                    leg.pickupCount = stillNeeded;
+                }
+            }
+            // Unaccepted tasks require visiting the task giver before dropoff/completion
+            const Zone* acceptGz = nullptr;
+            if (leg.dropKind != RouteStopKind::Accept && !ts.giverZoneId.empty() &&
+                ts.giverZoneId != ts.dropoffZoneId) {
+                acceptGz = level.FindZone(ts.giverZoneId);
+                if (acceptGz) {
+                    leg.needsAccept = true;
+                    leg.acceptZoneId = acceptGz->name;
+                    leg.acceptZoneName = strings.ZoneName(*acceptGz);
+                    leg.acceptX = acceptGz->x;
+                    leg.acceptZ = acceptGz->z;
+                }
+            }
+            legs.push_back(std::move(leg));
+
+            // Multi-pallet dropped cargo bundled task: emit remaining pallet pickup zones too!
+            if (ts.hasPickup && !ts.extraPickupZoneIds.empty()) {
+                for (const std::string& epZid : ts.extraPickupZoneIds) {
+                    if (const Zone* epz = level.FindZone(epZid)) {
+                        LegSpec epLeg;
+                        epLeg.hasPickup = true;
+                        epLeg.pickupCount = 1;
+                        epLeg.pickupZoneId = epz->name;
+                        epLeg.pickupZoneName = strings.ZoneName(*epz);
+                        epLeg.pickupX = epz->x;
+                        epLeg.pickupZ = epz->z;
+                        epLeg.dropKind = RouteStopKind::Dropoff;
+                        epLeg.dropoffZoneId = ts.dropoffZoneId;
+                        epLeg.dropoffZoneName = ts.dropoffZoneName;
+                        epLeg.dropoffX = ts.dropoffX;
+                        epLeg.dropoffZ = ts.dropoffZ;
+                        epLeg.item.cargoId = ts.cargoId;
+                        epLeg.item.cargoName = ts.cargoName;
+                        epLeg.item.count = 0;  // already counted on primary dropoff item
+                        epLeg.item.slots = 0;
+                        epLeg.item.questId = ts.questId;
+                        epLeg.item.questTitle = ts.questTitle;
+                        epLeg.item.isTracked = false;
+                        legs.push_back(std::move(epLeg));
+                    }
+                }
+            }
+
+            // Multi-visit bundled task: add remaining visit zones to the route plan too
+            for (const std::string& extraZid : ts.extraVisitZoneIds) {
+                if (const Zone* ez = level.FindZone(extraZid)) {
+                    LegSpec extraLeg;
+                    extraLeg.hasPickup = false;
+                    extraLeg.dropKind = RouteStopKind::Visit;
+                    extraLeg.dropoffZoneId = ez->name;
+                    extraLeg.dropoffZoneName = strings.ZoneName(*ez);
+                    extraLeg.dropoffX = ez->x;
+                    extraLeg.dropoffZ = ez->z;
+                    extraLeg.item.questId = ts.questId;
+                    extraLeg.item.questTitle = ts.questTitle;
+                    extraLeg.item.isTracked = false;
+                    extraLeg.item.note = "Visit " + extraLeg.dropoffZoneName;
+                    if (acceptGz && acceptGz->name != ez->name) {
+                        extraLeg.needsAccept = true;
+                        extraLeg.acceptZoneId = acceptGz->name;
+                        extraLeg.acceptZoneName = strings.ZoneName(*acceptGz);
+                        extraLeg.acceptX = acceptGz->x;
+                        extraLeg.acceptZ = acceptGz->z;
+                    }
+                    legs.push_back(std::move(extraLeg));
+                }
+            }
+        }
+
+        if (!legs.empty()) {
+            // Coalesce stops at the same (kind, zoneId) and build precedence masks
+            struct RawStop {
+                RouteStopKind kind = RouteStopKind::Dropoff;
+                bool completed = false;
+                std::string visitKey;
+                std::string zoneId;
+                std::string zoneName;
+                float x = 0.0f, z = 0.0f;
+                int deltaSlots = 0;
+                int onTruckUnits = 0;
+                int onTruckLooseUnits = 0;
+                std::vector<RouteStopItem> items;
+                std::set<int> prereqIndices;  // indices into rawStops
+            };
+            std::vector<RawStop> rawStops;
+            std::unordered_map<std::string, int> stopMap;
+
+            auto findOrCreateStop = [&](RouteStopKind kind, const std::string& zid,
+                                        const std::string& zname, float x, float z) -> int {
+                const std::string k = std::to_string(static_cast<int>(kind)) + "|" + zid;
+                auto it = stopMap.find(k);
+                if (it != stopMap.end()) return it->second;
+                const int idx = static_cast<int>(rawStops.size());
+                RawStop rs;
+                rs.kind = kind;
+                rs.zoneId = zid;
+                rs.zoneName = zname;
+                rs.x = x;
+                rs.z = z;
+                rawStops.push_back(std::move(rs));
+                stopMap.emplace(k, idx);
+                return idx;
+            };
+
+            auto roadOrStraightDist = [&](float x0, float z0, float x1, float z1,
+                                          bool staticEndpoints) -> float {
+                const float straight = Dist2D(x1 - x0, z1 - z0);
+                if (!haveRoadGrid || straight < 12.0f) return straight;
+                const RoadPathResult& rp = s_routeCache.GetOrCompute(
+                    *level.roadGrid, x0, z0, x1, z1, &save.finished, true, staticEndpoints);
+                return (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
+            };
+
+            float separateTripsMeters = 0.0f;
+            for (const LegSpec& leg : legs) {
+                int pkIdx = -1;
+                int accIdx = -1;
+                if (leg.needsAccept && !leg.acceptZoneId.empty()) {
+                    accIdx = findOrCreateStop(RouteStopKind::Accept, leg.acceptZoneId,
+                                              leg.acceptZoneName, leg.acceptX, leg.acceptZ);
+                    RouteStopItem accItem = leg.item;
+                    accItem.note = "Accept task first";
+                    // Avoid duplicate accept items for same quest at same giver
+                    bool dupAcc = false;
+                    for (const auto& existing : rawStops[static_cast<size_t>(accIdx)].items) {
+                        if (existing.questId == accItem.questId) {
+                            dupAcc = true;
+                            break;
+                        }
+                    }
+                    if (!dupAcc) rawStops[static_cast<size_t>(accIdx)].items.push_back(std::move(accItem));
+                }
+                if (leg.hasPickup && !leg.pickupZoneId.empty()) {
+                    pkIdx = findOrCreateStop(RouteStopKind::Pickup, leg.pickupZoneId,
+                                             leg.pickupZoneName, leg.pickupX, leg.pickupZ);
+                    RouteStopItem pickupItem = leg.item;
+                    if (leg.pickupCount > 0 && leg.pickupCount < pickupItem.count) {
+                        const int perUnit = pickupItem.count > 0
+                                                ? pickupItem.slots / pickupItem.count
+                                                : 0;
+                        pickupItem.count = leg.pickupCount;
+                        pickupItem.slots = pickupItem.hasLogs ? 0 : perUnit * leg.pickupCount;
+                    }
+                    rawStops[static_cast<size_t>(pkIdx)].items.push_back(pickupItem);
+                    rawStops[static_cast<size_t>(pkIdx)].deltaSlots += pickupItem.slots;
+                    separateTripsMeters +=
+                        roadOrStraightDist(gs.position.x, gs.position.z, leg.pickupX, leg.pickupZ,
+                                           false) +
+                        roadOrStraightDist(leg.pickupX, leg.pickupZ, leg.dropoffX, leg.dropoffZ,
+                                           true);
+                } else {
+                    separateTripsMeters += roadOrStraightDist(
+                        gs.position.x, gs.position.z, leg.dropoffX, leg.dropoffZ, false);
+                }
+                if (!leg.dropoffZoneId.empty()) {
+                    const int dpIdx = findOrCreateStop(leg.dropKind, leg.dropoffZoneId,
+                                                       leg.dropoffZoneName, leg.dropoffX,
+                                                       leg.dropoffZ);
+                    rawStops[static_cast<size_t>(dpIdx)].items.push_back(leg.item);
+                    if (leg.dropKind == RouteStopKind::Dropoff) {
+                        rawStops[static_cast<size_t>(dpIdx)].deltaSlots -= leg.item.slots;
+                    }
+                    if (pkIdx >= 0 && pkIdx != dpIdx) {
+                        rawStops[static_cast<size_t>(dpIdx)].prereqIndices.insert(pkIdx);
+                    }
+                    if (accIdx >= 0 && accIdx != dpIdx) {
+                        rawStops[static_cast<size_t>(dpIdx)].prereqIndices.insert(accIdx);
+                    }
+                }
+            }
+
+            // Compute cargo-aware visitKey + live truck bed / overpacked cargo coverage per stop
+            for (RawStop& rs : rawStops) {
+                std::unordered_map<std::string, int> neededByCargo;
+                for (const RouteStopItem& it : rs.items) {
+                    if (!it.cargoId.empty() && it.count > 0) {
+                        neededByCargo[it.cargoId] += it.count;
+                    }
+                }
+                bool allPacked = !neededByCargo.empty();
+                bool allCarried = !neededByCargo.empty();
+                for (const auto& [cid, needed] : neededByCargo) {
+                    int packed = 0, loose = 0;
+                    const int tot = save.GetCarriedCount(cid, &packed, &loose);
+                    rs.onTruckUnits += tot;
+                    rs.onTruckLooseUnits += loose;
+                    if (packed < needed) allPacked = false;
+                    if (tot < needed) allCarried = false;
+                }
+
+                if (rs.kind != RouteStopKind::Pickup) continue;
+                std::vector<std::string> parts;
+                parts.reserve(rs.items.size());
+                for (const RouteStopItem& it : rs.items) {
+                    parts.push_back(it.questId + ":" + it.cargoId + ":" + std::to_string(it.count));
+                }
+                std::sort(parts.begin(), parts.end());
+                rs.visitKey = rs.zoneId;
+                for (const std::string& pt : parts) {
+                    rs.visitKey += "|";
+                    rs.visitKey += pt;
+                }
+                if (planner && planner->visitedPickupKeys.count(rs.visitKey)) {
+                    rs.completed = true;
+                } else if (save.cargoTelemetryValid && (allPacked || allCarried)) {
+                    // Recomputed every frame from live proximity: if the cargo leaves the
+                    // overpack radius the stop reappears, so no permanent false positive.
+                    rs.completed = true;
+                }
+            }
+
+            // Partition completed pickups (already loaded) vs pending stops to optimize
+            std::vector<int> doneStops;
+            std::vector<int> pendingStops;
+            for (int i = 0; i < static_cast<int>(rawStops.size()); ++i) {
+                if (rawStops[static_cast<size_t>(i)].completed) doneStops.push_back(i);
+                else pendingStops.push_back(i);
+            }
+
+            // Map pending raw indices to 0..K-1 and compute pending precedence bitmasks
+            const int K = static_cast<int>(pendingStops.size());
+            std::unordered_map<int, int> rawToPend;
+            for (int i = 0; i < K; ++i) rawToPend[pendingStops[static_cast<size_t>(i)]] = i;
+
+            std::vector<std::vector<int>> prereqList(static_cast<size_t>(K));
+            for (int i = 0; i < K; ++i) {
+                const RawStop& rs = rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                for (int pr : rs.prereqIndices) {
+                    auto it = rawToPend.find(pr);
+                    if (it != rawToPend.end() && it->second != i) {
+                        prereqList[static_cast<size_t>(i)].push_back(it->second);
+                    }
+                }
+            }
+
+            // Initial carried slots = slots from already-completed pickups
+            int initCarried = 0;
+            for (int di : doneStops) initCarried += std::max(0, rawStops[static_cast<size_t>(di)].deltaSlots);
+
+            std::vector<int> bestOrder;
+            if (K > 0 && K <= 10) {
+                uint32_t prereqMask[10]{};
+                for (int i = 0; i < K; ++i) {
+                    for (int p : prereqList[static_cast<size_t>(i)]) {
+                        prereqMask[i] |= (1u << p);
+                    }
+                }
+                // Precompute symmetric road-aware cost matrix (origin = -1 for player, 0..K-1 for pending stops).
+                // Terrain costs are undirected, so only the upper triangle (j > i) is queried, halving A* calls.
+                float playerToStop[10]{};
+                float stopToStop[10][10]{};
+                for (int i = 0; i < K; ++i) {
+                    const RawStop& ri =
+                        rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                    playerToStop[i] =
+                        roadOrStraightDist(gs.position.x, gs.position.z, ri.x, ri.z, false);
+                    stopToStop[i][i] = 0.0f;
+                    for (int j = i + 1; j < K; ++j) {
+                        const RawStop& rj =
+                            rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(j)])];
+                        const float d = roadOrStraightDist(ri.x, ri.z, rj.x, rj.z, true);
+                        stopToStop[i][j] = d;
+                        stopToStop[j][i] = d;
+                    }
+                }
+
+                // Exact branch-and-bound precedence-constrained TSP using road distances
+                float bestCost = 1e30f;
+                std::vector<int> curOrder;
+                curOrder.reserve(static_cast<size_t>(K));
+
+                auto dfs = [&](auto&& self, uint32_t visitedMask, int prevStopIdx, float cost,
+                               int carried) -> void {
+                    if (cost >= bestCost) return;
+                    if (static_cast<int>(curOrder.size()) == K) {
+                        bestCost = cost;
+                        bestOrder = curOrder;
+                        return;
+                    }
+                    int cands[10];
+                    float cdists[10];
+                    int nc = 0;
+                    for (int i = 0; i < K; ++i) {
+                        const uint32_t bit = 1u << i;
+                        if (visitedMask & bit) continue;
+                        if ((visitedMask & prereqMask[i]) != prereqMask[i]) {
+                            continue;
+                        }
+                        cands[nc] = i;
+                        cdists[nc] = (prevStopIdx < 0) ? playerToStop[i]
+                                                       : stopToStop[prevStopIdx][i];
+                        ++nc;
+                    }
+                    for (int a = 0; a < nc; ++a) {
+                        for (int b = a + 1; b < nc; ++b) {
+                            if (cdists[b] < cdists[a]) {
+                                std::swap(cdists[a], cdists[b]);
+                                std::swap(cands[a], cands[b]);
+                            }
+                        }
+                    }
+                    for (int idx = 0; idx < nc; ++idx) {
+                        const int i = cands[idx];
+                        const RawStop& rs =
+                            rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                        const int nextCarried = std::max(0, carried + rs.deltaSlots);
+                        float stepCost = cdists[idx];
+                        if (bundleBudget > 0 && rs.kind == RouteStopKind::Pickup &&
+                            nextCarried > bundleBudget) {
+                            stepCost += 220.0f * static_cast<float>(nextCarried - bundleBudget);
+                        }
+                        curOrder.push_back(i);
+                        self(self, visitedMask | (1u << i), i, cost + stepCost, nextCarried);
+                        curOrder.pop_back();
+                    }
+                };
+                dfs(dfs, 0u, -1, 0.0f, initCarried);
+            } else if (K > 10) {
+                // Greedy nearest-eligible fallback for large stop lists: enforces full precedence
+                // for arbitrary K (no 30-stop bitmask cap) and pre-filters by Euclidean distance so
+                // road A* runs at most 6 times per step instead of O(K^2).
+                std::vector<uint8_t> visited(static_cast<size_t>(K), 0);
+                std::vector<std::pair<float, int>> eligible;
+                eligible.reserve(static_cast<size_t>(K));
+                bestOrder.reserve(static_cast<size_t>(K));
+                float cx = gs.position.x, cz = gs.position.z;
+                constexpr size_t kMaxRoadEvalPerStep = 6;
+                for (int step = 0; step < K; ++step) {
+                    eligible.clear();
+                    for (int i = 0; i < K; ++i) {
+                        if (visited[static_cast<size_t>(i)]) continue;
+                        bool ready = true;
+                        for (int p : prereqList[static_cast<size_t>(i)]) {
+                            if (!visited[static_cast<size_t>(p)]) {
+                                ready = false;
+                                break;
+                            }
+                        }
+                        if (!ready) continue;
+                        const RawStop& rs =
+                            rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                        eligible.emplace_back(Dist2D(rs.x - cx, rs.z - cz), i);
+                    }
+                    if (eligible.empty()) {
+                        for (int i = 0; i < K; ++i) {
+                            if (visited[static_cast<size_t>(i)]) continue;
+                            const RawStop& rs =
+                                rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                            eligible.emplace_back(Dist2D(rs.x - cx, rs.z - cz), i);
+                        }
+                        if (eligible.empty()) break;
+                    }
+                    const size_t evalCount = std::min(eligible.size(), kMaxRoadEvalPerStep);
+                    if (eligible.size() > evalCount) {
+                        std::partial_sort(eligible.begin(), eligible.begin() + evalCount,
+                                          eligible.end());
+                    }
+                    int bestI = -1;
+                    float bestD = 1e30f;
+                    for (size_t e = 0; e < evalCount; ++e) {
+                        const int i = eligible[e].second;
+                        const RawStop& rs =
+                            rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(i)])];
+                        const float d = roadOrStraightDist(cx, cz, rs.x, rs.z, step > 0);
+                        if (d < bestD) {
+                            bestD = d;
+                            bestI = i;
+                        }
+                    }
+                    if (bestI < 0) break;
+                    visited[static_cast<size_t>(bestI)] = 1;
+                    const RawStop& rs =
+                        rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(bestI)])];
+                    cx = rs.x;
+                    cz = rs.z;
+                    bestOrder.push_back(bestI);
+                }
+            }
+
+            // Deliver-first: a dropoff whose cargo is already on the truck must not be
+            // passed for a pickup. Stable-partition those dropoffs to the front; a stop
+            // with an unmet prerequisite (accept the task, etc.) stays where the
+            // precedence solver put it.
+            if (!bestOrder.empty()) {
+                std::vector<int> deliverFirst, rest;
+                deliverFirst.reserve(bestOrder.size());
+                rest.reserve(bestOrder.size());
+                for (int idx : bestOrder) {
+                    const RawStop& rs = rawStops[pendingStops[static_cast<size_t>(idx)]];
+                    bool satisfiable = rs.kind == RouteStopKind::Dropoff;
+                    if (satisfiable) {
+                        for (const RouteStopItem& it : rs.items) {
+                            if (it.cargoId.empty() || it.count <= 0) continue;
+                            if (save.GetCarriedCount(it.cargoId) < it.count) {
+                                satisfiable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (satisfiable) {
+                        for (int pr : rs.prereqIndices) {
+                            if (std::find(doneStops.begin(), doneStops.end(), pr) ==
+                                doneStops.end()) {
+                                satisfiable = false;
+                                break;
+                            }
+                        }
+                    }
+                    (satisfiable ? deliverFirst : rest).push_back(idx);
+                }
+                if (!deliverFirst.empty()) {
+                    deliverFirst.insert(deliverFirst.end(), rest.begin(), rest.end());
+                    bestOrder = std::move(deliverFirst);
+                }
+            }
+
+            // Build final RouteStop list with clear human-readable instructions + road polylines
+            auto formatStop = [&](const RawStop& rs, int stepNum, float prevX, float prevZ) {
+                RouteStop st;
+                st.stepNumber = stepNum;
+                st.kind = rs.kind;
+                st.completed = rs.completed;
+                st.visitKey = rs.visitKey;
+                st.zoneId = rs.zoneId;
+                st.zoneName = rs.zoneName;
+                st.x = rs.x;
+                st.z = rs.z;
+                st.distFromPrev = Dist2D(rs.x - prevX, rs.z - prevZ);
+                st.distFromPlayer = Dist2D(rs.x - gs.position.x, rs.z - gs.position.z);
+                if (!rs.completed && haveRoadGrid) {
+                    const bool prevIsPlayer = std::fabs(prevX - gs.position.x) < 1e-3f &&
+                                              std::fabs(prevZ - gs.position.z) < 1e-3f;
+                    if (st.distFromPrev >= 8.0f) {
+                        const RoadPathResult& rp = s_routeCache.GetOrCompute(
+                            *level.roadGrid, prevX, prevZ, rs.x, rs.z, &save.finished, true,
+                            !prevIsPlayer);
+                        if (rp.valid && rp.points.size() >= 2) {
+                            st.distFromPrev = rp.roadMeters;
+                            st.legPoints = rp.points;
+                            st.roadRouted = rp.usedRoadNetwork;
+                            st.detouredAroundBlocker = rp.detouredAroundBlocker;
+                            if (rp.detouredAroundBlocker) {
+                                st.avoidedBlockerTitle = blockerTitleOf(rp.avoidedBlockerQuestId);
+                            }
+                        }
+                    }
+                    if (gs.valid && st.distFromPlayer >= 8.0f) {
+                        if (prevIsPlayer) {
+                            st.distFromPlayer = st.distFromPrev;
+                        } else {
+                            const RoadPathResult& pp = s_routeCache.GetOrCompute(
+                                *level.roadGrid, gs.position.x, gs.position.z, rs.x, rs.z,
+                                &save.finished, true, false);
+                            if (pp.valid && pp.roadMeters > 0.0f) {
+                                st.distFromPlayer = pp.roadMeters;
+                            }
+                        }
+                    }
+                }
+                st.relAngleFromPlayer =
+                    RelativeBearingRad(gs, cfg, rs.x - gs.position.x, rs.z - gs.position.z);
+                st.deltaSlots = rs.deltaSlots;
+                st.onTruckUnits = rs.onTruckUnits;
+                st.onTruckLooseUnits = rs.onTruckLooseUnits;
+                st.items = rs.items;
+
+                const bool isVehStop = (rs.zoneId.rfind("__veh_", 0) == 0);
+                const char* verb = "VISIT";
+                if (rs.kind == RouteStopKind::Pickup) {
+                    verb = isVehStop ? (rs.completed ? "TOWED" : "TOW")
+                                     : (rs.completed ? "LOADED" : "PICK UP");
+                } else if (rs.kind == RouteStopKind::Dropoff) {
+                    verb = "DROP OFF";
+                } else if (rs.kind == RouteStopKind::Accept) {
+                    verb = "ACCEPT";
+                }
+                st.headline = std::string(verb) + " @ " + rs.zoneName;
+                {
+                    std::string why;
+                    for (const RouteStopItem& it : rs.items) {
+                        if (it.questTitle.empty()) continue;
+                        if (it.isTracked) {
+                            why = it.questTitle;
+                            break;
+                        }
+                        if (why.empty()) why = it.questTitle;
+                    }
+                    if (!why.empty()) {
+                        st.reason = (rs.kind == RouteStopKind::Pickup ? "load for "
+                                                                     : "deliver for ") +
+                                    why;
+                    }
+                }
+
+                // Merge identical cargo types at the same stop for crisp readability
+                std::string det;
+                if (rs.kind == RouteStopKind::Pickup || rs.kind == RouteStopKind::Dropoff) {
+                    struct MergedCargo {
+                        std::string name;
+                        int count = 0;
+                        int slots = 0;
+                        bool hasLogs = false;
+                        bool hasTracked = false;
+                        std::vector<std::string> quests;
+                    };
+                    std::unordered_map<std::string, MergedCargo> mc;
+                    std::vector<std::string> order;
+                    for (const RouteStopItem& it : rs.items) {
+                        const std::string key = it.cargoId.empty() ? it.note : it.cargoId;
+                        auto mit = mc.find(key);
+                        if (mit == mc.end()) {
+                            order.push_back(key);
+                            mit = mc.emplace(key, MergedCargo{}).first;
+                            mit->second.name = it.cargoName.empty() ? it.note : it.cargoName;
+                        }
+                        mit->second.count += it.count;
+                        mit->second.slots += it.slots;
+                        mit->second.hasLogs = mit->second.hasLogs || it.hasLogs;
+                        mit->second.hasTracked = mit->second.hasTracked || it.isTracked;
+                        const std::string qtag = it.isTracked ? "Tracked" : it.questTitle;
+                        if (std::find(mit->second.quests.begin(), mit->second.quests.end(), qtag) ==
+                            mit->second.quests.end()) {
+                            mit->second.quests.push_back(qtag);
+                        }
+                    }
+                    for (size_t i = 0; i < order.size(); ++i) {
+                        const MergedCargo& m = mc[order[i]];
+                        if (i > 0) det += " + ";
+                        det += m.name;
+                        if (m.count > 0) det += " x" + std::to_string(m.count);
+                        if (m.hasLogs) det += " [LOG]";
+                        else if (m.slots > 0) det += " [" + std::to_string(m.slots) + "s]";
+                        if (rs.kind == RouteStopKind::Dropoff && !m.quests.empty()) {
+                            det += " -> " + m.quests[0];
+                            if (m.quests.size() > 1) {
+                                det += " (+" + std::to_string(m.quests.size() - 1) + ")";
+                            }
+                        } else if (rs.kind == RouteStopKind::Pickup && m.quests.size() > 1) {
+                            det += " (" + std::to_string(m.quests.size()) + " jobs)";
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < rs.items.size(); ++i) {
+                        if (i > 0) det += ", ";
+                        det += rs.items[i].questTitle;
+                        if (!rs.items[i].note.empty() && rs.kind == RouteStopKind::Visit) {
+                            det += " (" + rs.items[i].note + ")";
+                        }
+                    }
+                }
+                st.detail = std::move(det);
+                return st;
+            };
+
+            RoutePlan plan;
+            plan.slotBudget = slotBudget;
+            plan.autoBundled = autoBundle && !activeBundledKeys.empty();
+            plan.hasBundled = !activeBundledKeys.empty();
+            plan.bundledJobCount = static_cast<int>(bundledQuestIds.size());
+
+            // Emit already-loaded pickups first (compact completed state) if dropoffs remain
+            for (int di : doneStops) {
+                plan.stops.push_back(formatStop(rawStops[static_cast<size_t>(di)], 0, gs.position.x,
+                                                gs.position.z));
+            }
+
+            float prevX = gs.position.x;
+            float prevZ = gs.position.z;
+            int carried = initCarried;
+            int peak = carried;
+            int stepNum = 1;
+            // Track carried units along the ordered stop list: credit pending pickups as they
+            // are visited and spend carried units once at each dropoff so a "carry 2, pick up 4,
+            // deliver 6" route delivers all 6 while two competing dropoffs still detect reload.
+            std::unordered_map<std::string, int> carriedByCargo;
+            if (out.onboardHold) {
+                for (const auto& [cid, cc] : effectiveCarried) carriedByCargo[cid] = cc.total();
+            }
+            for (int pendIdx : bestOrder) {
+                RawStop rs =
+                    rawStops[static_cast<size_t>(pendingStops[static_cast<size_t>(pendIdx)])];
+                if (out.onboardHold && rs.kind == RouteStopKind::Pickup) {
+                    for (const RouteStopItem& it : rs.items) {
+                        if (!it.cargoId.empty() && it.count > 0) {
+                            carriedByCargo[it.cargoId] += it.count;
+                        }
+                    }
+                } else if (out.onboardHold && rs.kind == RouteStopKind::Dropoff) {
+                    std::unordered_map<std::string, int> shortfall;
+                    if (!ClampDropoffToCarried(rs.items, carriedByCargo, &shortfall)) {
+                        for (const auto& [cid, n] : shortfall) {
+                            ReloadHint rh;
+                            rh.zoneName = rs.zoneName;
+                            rh.cargoName = strings.CargoName(cid);
+                            rh.count = n;
+                            plan.reloadNeeded.push_back(std::move(rh));
+                        }
+                        continue;  // cannot deliver here with the current load
+                    }
+                    int slots = 0;
+                    for (const RouteStopItem& it : rs.items) slots += it.slots;
+                    rs.deltaSlots = -slots;
+                }
+                if (plan.activeStopIndex < 0) {
+                    plan.activeStopIndex = static_cast<int>(plan.stops.size());
+                }
+                RouteStop st = formatStop(rs, stepNum++, prevX, prevZ);
+                if (st.detouredAroundBlocker) {
+                    plan.hasRoadDetour = true;
+                    if (plan.detourBlockerTitle.empty()) {
+                        plan.detourBlockerTitle = st.avoidedBlockerTitle;
+                    }
+                }
+                plan.totalMeters += st.distFromPrev;
+                carried = std::max(0, carried + rs.deltaSlots);
+                peak = std::max(peak, carried);
+                if (slotBudget > 0 && carried > slotBudget) {
+                    st.overpackUnits = carried - slotBudget;
+                }
+                prevX = rs.x;
+                prevZ = rs.z;
+                plan.stops.push_back(std::move(st));
+            }
+            plan.peakSlots = peak;
+            plan.overpackCandidates = overpackCandidates;
+            plan.overpackTripMeters = overpackTripMeters;
+            if (plan.hasBundled && separateTripsMeters > plan.totalMeters + 40.0f) {
+                plan.savedMeters = separateTripsMeters - plan.totalMeters;
+            }
+            if (gs.fuelValid && plan.totalMeters > 100.0f) {
+                const bool rangeShort =
+                    gs.fuelRangeKm > 0.0f && gs.fuelRangeKm * 1000.0f < plan.totalMeters * 1.15f;
+                const bool tankCritical =
+                    gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.20f &&
+                    plan.totalMeters > 350.0f;
+                plan.lowFuelForRoute = rangeShort || tankCritical;
+            }
+            plan.active = !plan.stops.empty();
+            out.route = std::move(plan);
+        }
+    }
+
+    out.progression = BuildMapProgression(level, gs, save, strings, siblings, worldVehicles);
+    return out;
+}
+
+LockedPlan CaptureLockedPlan(const MapLogistics& logi, const std::string& levelId) {
+    LockedPlan lp;
+    lp.valid = true;
+    lp.levelId = levelId;
+    lp.route = logi.route;
+    lp.loadPlan = logi.loadPlan;
+    lp.quickWins = logi.quickWins;
+    lp.cargoDemand = logi.cargoDemand;
+    return lp;
+}
+
+void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveState& save,
+                     const RoutePlannerState* planner) {
+    if (!locked.valid) return;
+    logi.route = locked.route;
+    logi.route.locked = true;
+    logi.loadPlan = locked.loadPlan;
+    logi.quickWins = locked.quickWins;
+    logi.cargoDemand = locked.cargoDemand;
+    // Locked plan: stop scanning the world for new work; upgrades stay visible.
+    logi.warehouseAlert.active = false;
+    logi.gatewayAlert.active = false;
+    logi.nearbyItems.clear();
+
+    // Keep step progress live inside the frozen plan: pickups complete when the cargo is
+    // carried (same rule as the live planner) or when the player marks them loaded, then the
+    // active stop advances so the HUD always points at the next thing to do.
+    for (RouteStop& st : logi.route.stops) {
+        if (st.completed) continue;
+        if (planner != nullptr && !st.visitKey.empty() &&
+            planner->visitedPickupKeys.count(st.visitKey)) {
+            st.completed = true;
+            continue;
+        }
+        if (st.kind == RouteStopKind::Pickup && save.cargoTelemetryValid) {
+            bool any = false;
+            bool all = true;
+            for (const RouteStopItem& it : st.items) {
+                if (it.cargoId.empty() || it.count <= 0) continue;
+                any = true;
+                const auto c = save.carriedCargos.find(it.cargoId);
+                const int have = c == save.carriedCargos.end() ? 0 : c->second.total();
+                if (have < it.count) {
+                    all = false;
+                    break;
+                }
+            }
+            if (any && all) st.completed = true;
+        }
+    }
+    logi.route.activeStopIndex = -1;
+    for (size_t i = 0; i < logi.route.stops.size(); ++i) {
+        if (!logi.route.stops[i].completed) {
+            logi.route.activeStopIndex = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
+void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Config& cfg) {
+    if (!gs.valid) return;
+    const float px = gs.position.x;
+    const float pz = gs.position.z;
+
+    if (logi.tracked.hasTargetZone) {
+        const float dx = logi.tracked.targetX - px;
+        const float dz = logi.tracked.targetZ - pz;
+        logi.tracked.targetDist = Dist2D(dx, dz);
+        logi.tracked.targetRelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+    }
+    for (TrackedCargoRow& row : logi.tracked.cargoRows) {
+        if (row.hasLocalSource) {
+            row.sourceRelAngle = RelativeBearingRad(gs, cfg, row.sourceX - px, row.sourceZ - pz);
+        }
+        if (row.hasGateway) {
+            row.gatewayRelAngle = RelativeBearingRad(gs, cfg, row.gatewayX - px, row.gatewayZ - pz);
+        }
+    }
+    for (OpenPin& p : logi.pins) {
+        const float dx = p.x - px;
+        const float dz = p.z - pz;
+        p.dist = Dist2D(dx, dz);
+        p.relAngleRad = RelativeBearingRad(gs, cfg, dx, dz);
+    }
+    for (OpenPin& p : logi.nearbyItems) {
+        const float dx = p.x - px;
+        const float dz = p.z - pz;
+        p.dist = Dist2D(dx, dz);
+        p.relAngleRad = RelativeBearingRad(gs, cfg, dx, dz);
+    }
+    if (logi.warehouseAlert.active) {
+        const float dx = logi.warehouseAlert.x - px;
+        const float dz = logi.warehouseAlert.z - pz;
+        logi.warehouseAlert.dist = Dist2D(dx, dz);
+        logi.warehouseAlert.relAngle = RelativeBearingRad(gs, cfg, dx, dz);
+        for (WarehouseMatchJob& m : logi.warehouseAlert.matches) {
+            m.dropoffRelAngle = RelativeBearingRad(gs, cfg, m.dropoffX - px, m.dropoffZ - pz);
+        }
+    }
+    if (logi.gatewayAlert.active) {
+        const float dx = logi.gatewayAlert.x - px;
+        const float dz = logi.gatewayAlert.z - pz;
+        logi.gatewayAlert.dist = Dist2D(dx, dz);
+        logi.gatewayAlert.relAngle = RelativeBearingRad(gs, cfg, dx, dz);
+    }
+    for (TripSuggestion& ts : logi.quickWins) {
+        if (ts.hasPickup) {
+            ts.pickupRelAngle = RelativeBearingRad(gs, cfg, ts.pickupX - px, ts.pickupZ - pz);
+        }
+        ts.dropoffRelAngle = RelativeBearingRad(gs, cfg, ts.dropoffX - px, ts.dropoffZ - pz);
+    }
+    for (RouteStop& st : logi.route.stops) {
+        const float dx = st.x - px;
+        const float dz = st.z - pz;
+        const float straight = Dist2D(dx, dz);
+        st.relAngleFromPlayer = RelativeBearingRad(gs, cfg, dx, dz);
+        // Keep close-range dwell check (<=42m) frame-accurate between async recomputes.
+        if (straight <= 65.0f || !st.roadRouted) {
+            st.distFromPlayer = straight;
+        }
+    }
+    if (logi.hasNearbyUpgrade) {
+        const float dx = logi.nearbyUpgradeX - px;
+        const float dz = logi.nearbyUpgradeZ - pz;
+        logi.nearbyUpgradeDist = Dist2D(dx, dz);
+        logi.nearbyUpgradeAngle = RelativeBearingRad(gs, cfg, dx, dz);
+    }
+    for (WorldVehicleEntry& v : logi.progression.vehicles) {
+        v.distMeters = Dist2D(v.x - px, v.z - pz);
+    }
+}
+
+void HeldCargoTracker::Reset() { *this = HeldCargoTracker{}; }
+
+void HeldCargoTracker::Update(const std::unordered_map<std::string, int>& worldNow,
+                              const std::unordered_map<std::string, int>& packedNow,
+                              const std::unordered_map<std::string, int>& deliveredNow,
+                              float speedKmh, double nowSeconds, std::string* detail) {
+    if (!primed) {
+        prevWorld = worldNow;
+        prevPacked = packedNow;
+        prevDelivered = deliveredNow;
+        primed = true;
+        return;
+    }
+    std::set<std::string> ids;
+    for (const auto& [k, v] : prevWorld) ids.insert(k);
+    for (const auto& [k, v] : worldNow) ids.insert(k);
+    for (const auto& [k, v] : prevPacked) ids.insert(k);
+    for (const auto& [k, v] : packedNow) ids.insert(k);
+    for (const auto& [k, v] : prevDelivered) ids.insert(k);
+    for (const auto& [k, v] : deliveredNow) ids.insert(k);
+
+    for (const std::string& cid : ids) {
+        const int wPrev = prevWorld.count(cid) ? prevWorld.at(cid) : 0;
+        const int wNow = worldNow.count(cid) ? worldNow.at(cid) : 0;
+        const int pPrev = prevPacked.count(cid) ? prevPacked.at(cid) : 0;
+        const int pNow = packedNow.count(cid) ? packedNow.at(cid) : 0;
+        const int dPrev = prevDelivered.count(cid) ? prevDelivered.at(cid) : 0;
+        const int dNow = deliveredNow.count(cid) ? deliveredNow.at(cid) : 0;
+        int& h = held[cid];
+
+        // A crane placing cargo into a bed slot raises the packed count without a world change.
+        int packedGain = std::max(0, pNow - pPrev);
+        if (packedGain > 0 && h > 0) {
+            const int used = std::min(h, packedGain);
+            h -= used;
+            packedGain -= used;
+        }
+        // Delivered units are gone on purpose; never infer a hold for them.
+        const int deliveredGain = std::max(0, dNow - dPrev);
+        if (deliveredGain > 0 && h > 0) h = std::max(0, h - deliveredGain);
+        if (dNow < dPrev) h = 0;  // objective reset (undo / mission restart)
+
+        const int lost = wPrev - wNow;
+        if (lost > 0) {
+            const int accounted = std::min(lost, packedGain) + std::min(lost, deliveredGain);
+            const int unattributed = lost - accounted;
+            if (unattributed > 0 && speedKmh > 4.0f) {
+                h += unattributed;
+                heldUntil[cid] = nowSeconds + 90.0;
+                if (detail != nullptr) {
+                    if (!detail->empty()) *detail += ", ";
+                    *detail += "+" + std::to_string(unattributed) + " " + cid;
+                }
+            }
+        }
+        const int gained = wNow - wPrev;
+        if (gained > 0 && h > 0) {
+            const int back = std::min(h, gained);
+            h -= back;
+            if (detail != nullptr) {
+                if (!detail->empty()) *detail += ", ";
+                *detail += "-" + std::to_string(back) + " " + cid;
+            }
+        }
+        if (h > 0) {
+            const auto it = heldUntil.find(cid);
+            if (it == heldUntil.end() || nowSeconds > it->second) h = 0;
+        }
+    }
+    prevWorld = worldNow;
+    prevPacked = packedNow;
+    prevDelivered = deliveredNow;
+}
+
+void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
+                        const std::unordered_map<std::string, int>& world,
+                        const std::unordered_map<std::string, int>& delivered,
+                        PackedCargoUpdate* updateOut,
+                        std::chrono::steady_clock::time_point now) {
+    const bool wasPrimed = tracker.primed && tracker.level == level;
+    const std::unordered_map<std::string, int> before = tracker.onTruck;
+    if (!wasPrimed) {
+        tracker.level = level;
+        tracker.world = world;
+        tracker.baseline = world;
+        tracker.delivered = delivered;
+        tracker.onTruck.clear();
+        tracker.primed = true;
+        if (updateOut) {
+            updateOut->changed = !before.empty();
+            updateOut->detail.clear();
+        }
+        return;
+    }
+    std::set<std::string> ids;
+    for (const auto& [id, n] : world) ids.insert(id);
+    for (const auto& [id, n] : tracker.world) ids.insert(id);
+    for (const auto& [id, n] : delivered) ids.insert(id);
+    for (const auto& [id, n] : tracker.onTruck) ids.insert(id);
+
+    std::string detail;
+    for (const std::string& id : ids) {
+        const auto wNowIt = world.find(id);
+        const auto wPrevIt = tracker.world.find(id);
+        const auto dNowIt = delivered.find(id);
+        const auto dPrevIt = tracker.delivered.find(id);
+        const int wNow = wNowIt == world.end() ? 0 : wNowIt->second;
+        const int wPrev = wPrevIt == tracker.world.end() ? 0 : wPrevIt->second;
+        const int dNow = dNowIt == delivered.end() ? 0 : dNowIt->second;
+        const int dPrev = dPrevIt == tracker.delivered.end() ? 0 : dPrevIt->second;
+        const auto bIt = tracker.baseline.find(id);
+        const int base = bIt == tracker.baseline.end() ? 0 : bIt->second;
+        const auto onIt = tracker.onTruck.find(id);
+        int n = onIt == tracker.onTruck.end() ? 0 : onIt->second;
+        n -= std::min(n, std::max(0, dNow - dPrev));  // consumed from the bed
+        // A rise above the level's opening stock is a loading place spawning its pile, not the
+        // player unpacking; ignore it so carried cargo is never wrongly cleared.
+        const int unpacked =
+            (wNow > base) ? 0 : std::max(0, wNow - wPrev);
+        n -= std::min(n, unpacked);
+
+        // Packing: the level dict oscillates by the number of crates on the truck every ~0.6 s
+        // (measured: 13 <-> 8), so a drop only counts once it has persisted. Without this the
+        // count grew 5 -> 10 -> ... -> 30 while the player just drove back and unpacked.
+        if (wNow < wPrev) {
+            auto& pd = tracker.pendingDrop[id];
+            if (pd.baseline <= wNow) {
+                pd.baseline = wPrev;
+                pd.since = now;
+            }
+        }
+        if (const auto pit = tracker.pendingDrop.find(id); pit != tracker.pendingDrop.end()) {
+            const int dropBase = pit->second.baseline;
+            const float heldSec =
+                std::chrono::duration<float>(now - pit->second.since).count();
+            if (wNow >= dropBase) {
+                tracker.pendingDrop.erase(pit);  // recovered before confirming
+            } else if (heldSec >= kPackedDropConfirmSeconds) {
+                n += dropBase - wNow;
+                tracker.pendingDrop.erase(pit);
+            }
+        }
+        n = std::clamp(n, 0, 999);
+        if (n > 0) {
+            tracker.onTruck[id] = n;
+            if (!detail.empty()) detail += ", ";
+            detail += id + ":" + std::to_string(n);
+        } else {
+            tracker.onTruck.erase(id);
+        }
+    }
+    tracker.world = world;
+    tracker.delivered = delivered;
+
+    if (updateOut) {
+        updateOut->changed = tracker.onTruck != before;
+        updateOut->detail = std::move(detail);
+    }
+}
+
+MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save,
+                                   const StringTable& strings) {
+    MapLogistics logi;
+    if (save.valid && !save.tracked.empty()) {
+        logi.tracked.hasTracked = true;
+        logi.tracked.questId = save.tracked;
+        const Quest* tq = (level && level->loaded) ? level->FindQuest(save.tracked) : nullptr;
+        logi.tracked.title = strings.QuestName(save.tracked, tq ? tq->name : std::string{});
+        logi.tracked.kind = tq ? tq->kind : std::string{};
+        logi.tracked.infraTag = tq ? tq->infraTag : std::string{};
+        std::string resolvedMap = save.trackedMap;
+        if (level && level->loaded && save.trackedMaps.count(level->id)) resolvedMap = level->id;
+        logi.tracked.mapId = resolvedMap;
+        logi.tracked.mapName = resolvedMap.empty() ? std::string{} : strings.LevelName(resolvedMap);
+        logi.tracked.onCurrentMap =
+            (level && level->loaded && !resolvedMap.empty() && resolvedMap == level->id);
+        logi.tracked.fallbackSummary = save.trackedProgress;
+    }
+    if (save.cargoTelemetryValid) {
+        int totalUnits = 0;
+        int totalTypes = 0;
+        for (const auto& [cid, cc] : save.carriedCargos) {
+            if (cc.total() > 0) {
+                totalUnits += cc.total();
+                ++totalTypes;
+            }
+        }
+        if (totalTypes > 0) {
+            logi.onboardHold = true;
+            logi.onboardUnits = save.totalCarriedUnits > 0 ? save.totalCarriedUnits : totalUnits;
+            int listed = 0;
+            for (const auto& [cid, cc] : save.carriedCargos) {
+                const int tot = cc.total();
+                if (tot <= 0) continue;
+                if (listed > 0) logi.onboardSummary += " + ";
+                logi.onboardSummary += std::to_string(tot) + " " + strings.CargoName(cid);
+                if (cc.packedCount == 0 && cc.looseCount > 0) {
+                    logi.onboardSummary += " (nearby)";
+                } else if (cc.looseCount > 0) {
+                    logi.onboardSummary += " (" + std::to_string(cc.looseCount) + " loose)";
+                }
+                if (++listed == 3) {
+                    if (totalTypes > 3) {
+                        logi.onboardSummary += " +" + std::to_string(totalTypes - 3) + " more";
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return logi;
+}
+
+namespace {
+
+inline void HashCombine(uint64_t& h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+
+inline void HashString(uint64_t& h, const std::string& s) {
+    uint64_t sh = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        sh ^= c;
+        sh *= 1099511628211ULL;
+    }
+    HashCombine(h, sh);
+}
+
+}  // namespace
+
+AsyncLogisticsQueue::~AsyncLogisticsQueue() { Stop(); }
+
+void AsyncLogisticsQueue::Start() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (running_) return;
+    stopping_ = false;
+    running_ = true;
+    worker_ = std::thread(&AsyncLogisticsQueue::WorkerLoop, this);
+}
+
+void AsyncLogisticsQueue::Stop() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!running_) return;
+        stopping_ = true;
+        hasPending_ = false;
+        pending_ = {};
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> lock(mu_);
+    running_ = false;
+    stopping_ = false;
+    busy_ = false;
+    idleCv_.notify_all();
+}
+
+void AsyncLogisticsQueue::Reset() {
+    std::lock_guard<std::mutex> lock(mu_);
+    hasPending_ = false;
+    pending_ = {};
+    hasSubmitted_ = false;
+    lastSubmittedHash_ = 0;
+    lastSubmittedLevel_.clear();
+    latest_.reset();
+}
+
+uint64_t AsyncLogisticsQueue::ComputeRequestHash(const AsyncLogisticsRequest& req) {
+    uint64_t h = 14695981039346656037ULL;
+    if (req.level) {
+        HashString(h, req.level->id);
+        HashCombine(h, reinterpret_cast<uintptr_t>(req.level.get()));
+        HashCombine(h, req.level->zones.size());
+        HashCombine(h, req.level->quests.size());
+    }
+    if (req.siblings) {
+        HashCombine(h, req.siblings->size());
+        HashCombine(h, reinterpret_cast<uintptr_t>(req.siblings.get()));
+    }
+    const bool planLocked = req.hasPlanner && req.planner.locked;
+    HashCombine(h, req.gs.valid ? 1ULL : 0ULL);
+    if (req.gs.valid && !planLocked) {
+        // 6m spatial cell quantization keeps road snapping crisp without spamming
+        // full logistics recomputes on every 60-144 FPS render frame.
+        const int64_t qx = static_cast<int64_t>(std::floor(req.gs.position.x / 6.0f));
+        const int64_t qz = static_cast<int64_t>(std::floor(req.gs.position.z / 6.0f));
+        HashCombine(h, static_cast<uint64_t>(qx));
+        HashCombine(h, static_cast<uint64_t>(qz));
+        const int fuelBucket =
+            req.gs.fuelValid ? static_cast<int>(std::floor(req.gs.fuelCur / 5.0f)) : -1;
+        HashCombine(h, static_cast<uint64_t>(fuelBucket));
+        // Only incorporate coarse 30-deg heading when using the forward-heading corridor fallback.
+        if (!req.save || (req.save->tracked.empty() && req.save->waypoints.empty())) {
+            const float ang = std::atan2(req.gs.forward.x, -req.gs.forward.z);
+            const int sector = static_cast<int>(std::floor(ang / 0.5235987756f));
+            HashCombine(h, static_cast<uint64_t>(sector));
+        }
+    }
+    if (req.save) {
+        HashCombine(h, req.save->revision);
+        HashCombine(h, req.save->valid ? 1ULL : 0ULL);
+        HashString(h, req.save->tracked);
+        HashString(h, req.save->trackedMap);
+        HashCombine(h, req.save->finished.size());
+        HashCombine(h, req.save->active.size());
+        HashCombine(h, req.save->waypoints.size());
+        HashCombine(h, req.save->cargoTelemetryValid ? 1ULL : 0ULL);
+        HashCombine(h, static_cast<uint64_t>(req.save->totalCarriedUnits));
+        HashCombine(h, static_cast<uint64_t>(req.save->totalLooseUnits));
+        // When save.revision == 0 (e.g., synthetic snapshots in unit tests), mix save address
+        // and finished/carried hashes so mutations without bumping revision never falsely dedup.
+        if (req.save->revision == 0) {
+            HashCombine(h, reinterpret_cast<uintptr_t>(req.save.get()));
+            for (const std::string& f : req.save->finished) HashString(h, f);
+            for (const auto& [cid, cc] : req.save->carriedCargos) {
+                HashString(h, cid);
+                HashCombine(h, static_cast<uint64_t>(cc.packedCount) |
+                                   (static_cast<uint64_t>(cc.looseCount) << 32));
+            }
+        }
+    }
+    HashCombine(h, req.hasPlanner ? 1ULL : 0ULL);
+    if (req.hasPlanner) {
+        HashCombine(h, req.planner.revision);
+        HashCombine(h, req.planner.locked ? 1ULL : 0ULL);
+        HashCombine(h, req.planner.autoBundle ? 1ULL : 0ULL);
+        HashCombine(h, req.planner.allowOverpack ? 1ULL : 0ULL);
+        HashCombine(h, static_cast<uint64_t>(req.planner.slotBudget));
+        HashCombine(h, req.planner.selectedKeys.size());
+        HashCombine(h, req.planner.visitedPickupKeys.size());
+        for (const std::string& k : req.planner.selectedKeys) HashString(h, k);
+        for (const std::string& k : req.planner.visitedPickupKeys) HashString(h, k);
+    }
+    HashCombine(h, req.cfg.showUnacceptedQuests ? 1ULL : 0ULL);
+    HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.nearbyRadiusMeters)));
+    HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.warehouseAlertMeters)));
+    HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.gatewayAlertMeters)));
+    HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.routeCorridorMeters)));
+    HashCombine(h, static_cast<uint64_t>(req.cfg.routeSlotBudget));
+    HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.waypointScale * 100.0f)));
+    return h;
+}
+
+bool AsyncLogisticsQueue::Submit(AsyncLogisticsRequest req, bool force) {
+    if (!req.level || !req.level->loaded || !req.save || !req.strings) return false;
+    const uint64_t reqHash = ComputeRequestHash(req);
+    const std::string levelId = req.level->id;
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!running_) {
+            stopping_ = false;
+            running_ = true;
+            worker_ = std::thread(&AsyncLogisticsQueue::WorkerLoop, this);
+        }
+        if (!force && hasSubmitted_ && reqHash == lastSubmittedHash_ &&
+            levelId == lastSubmittedLevel_) {
+            ++stats_.skippedClean;
+            return false;
+        }
+        if (hasPending_) {
+            ++stats_.coalesced;
+        }
+        pending_ = std::move(req);
+        pendingHash_ = reqHash;
+        hasPending_ = true;
+        hasSubmitted_ = true;
+        lastSubmittedHash_ = reqHash;
+        lastSubmittedLevel_ = levelId;
+        ++stats_.submitted;
+    }
+    cv_.notify_one();
+    return true;
+}
+
+std::shared_ptr<const AsyncLogisticsResult> AsyncLogisticsQueue::GetLatest(
+    const std::string& levelId) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!latest_ || latest_->levelId != levelId) return nullptr;
+    return latest_;
+}
+
+void AsyncLogisticsQueue::WaitIdle() {
+    std::unique_lock<std::mutex> lock(mu_);
+    idleCv_.wait(lock, [&]() { return !hasPending_ && !busy_; });
+}
+
+AsyncLogisticsStats AsyncLogisticsQueue::GetStats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stats_;
+}
+
+void AsyncLogisticsQueue::WorkerLoop() {
+    static const std::vector<LevelInfo> kEmptySiblings;
+    for (;;) {
+        AsyncLogisticsRequest req;
+        uint64_t reqHash = 0;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [&]() { return stopping_ || hasPending_; });
+            if (stopping_) return;
+            req = std::move(pending_);
+            reqHash = pendingHash_;
+            hasPending_ = false;
+            busy_ = true;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::vector<LevelInfo>& sibs = req.siblings ? *req.siblings : kEmptySiblings;
+        MapLogistics built = BuildMapLogistics(
+            *req.level, req.gs, *req.save, req.cfg, *req.strings, sibs,
+            req.hasPlanner ? &req.planner : nullptr, req.worldVehicles,
+            req.regionVehicles ? req.regionVehicles.get() : nullptr);
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t elapsedUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+
+        auto res = std::make_shared<AsyncLogisticsResult>();
+        res->levelId = req.level->id;
+        res->requestHash = reqHash;
+        res->computeUs = elapsedUs;
+        res->logistics = std::move(built);
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            res->generation = ++generation_;
+            latest_ = std::move(res);
+            ++stats_.completed;
+            stats_.lastComputeUs = elapsedUs;
+            busy_ = false;
+            if (!hasPending_) {
+                idleCv_.notify_all();
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+# Download cache for tools/build_data.py; regenerated on demand.
+/tools/cache/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# ImGui runtime window state
+/imgui.ini
+
+# Runtime output
+*.log
+*.dmp
+VXNQRQoL-capture.png
+VXNQRQoL-probe.txt
+horizon_preview.png
+
+# Web companion build artifacts
+/node_modules/
+/.playwright-cli/
+
+# Mod binaries are tracked: dist/VXNQRQoL.asi and dist/dinput8.dll.
+
