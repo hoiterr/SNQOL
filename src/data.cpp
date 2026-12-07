@@ -144,6 +144,15 @@ Quest ParseQuest(const json& j) {
             sd.count = GetInt(d, "n", 1);
             if (!sd.zone.empty() && !sd.cargo.empty()) st.deliveries.push_back(std::move(sd));
         }
+        for (const auto& sp : GetArray(s, "spawns")) {
+            if (!sp.is_object()) continue;
+            StageDelivery sd;
+            sd.map = GetString(sp, "m");
+            sd.zone = GetString(sp, "z");
+            sd.cargo = GetString(sp, "c");
+            sd.count = GetInt(sp, "n", 1);
+            if (!sd.zone.empty() && !sd.cargo.empty()) st.spawns.push_back(std::move(sd));
+        }
         for (const auto& t : GetArray(s, "trucks")) {
             if (!t.is_object()) continue;
             StageTruck tr;

@@ -2183,6 +2183,9 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
                       std::to_string(tj.trailerCapacitySlots) + "s = " +
                       std::to_string(tj.capacitySlots) + "s · " +
                       std::to_string(tj.occupiedSlots) + " used";
+            } else if (tj.trailerAttached) {
+                cap = "Rig " + std::to_string(tj.capacitySlots) + "s (w/ trailer) · " +
+                      std::to_string(tj.occupiedSlots) + " used";
             } else {
                 cap = "Bed " + std::to_string(tj.capacitySlots) + "s · " +
                       std::to_string(tj.occupiedSlots) + " used";
@@ -2442,9 +2445,15 @@ float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const Sav
 
     if (rp.hasBundled) {
         const float hsz = std::max(14.0f, szSmall - 2.5f);
+        const float maxHintW = rx - (lx + 18.0f);
         DrawShadowText(dl, fSmall, hsz, ImVec2(lx + 18.0f, cy), kColTextMuted,
-                       "Alt+1..4 add · Alt+A auto · Alt+N loaded · Alt+S slots · Alt+O overpack "
-                       "· Alt+L lock · Alt+C clear");
+                       FitText(fSmall, hsz,
+                               "Alt+1..4 add · Alt+A auto · Alt+L lock · Alt+C clear", maxHintW)
+                           .c_str());
+        cy += hsz + 2.0f;
+        DrawShadowText(dl, fSmall, hsz, ImVec2(lx + 18.0f, cy), kColTextMuted,
+                       FitText(fSmall, hsz, "Alt+N loaded · Alt+S slots · Alt+O overpack", maxHintW)
+                           .c_str());
         cy += hsz + 4.0f;
     }
 
@@ -2684,23 +2693,34 @@ float DrawNearbyPanel(ImDrawList* dl, float x, float y, float width, float maxY,
                           FormatDistCompact(qw.haulDist > 0.0f ? qw.haulDist : qw.dropoffDist,
                                             metric) +
                           ")";
+                    if (!qw.giverZoneId.empty()) sub += " (accept)";
                     if (qw.isBackhaul) sub += " [BACKHAUL]";
-                    if (qw.completesQuest) sub += " [DONE]";
+                    if (qw.completesQuest) sub += " [1-TRIP]";
                 } else if (qw.hasPickup) {
                     sub = Shorten(qw.cargoName, 15) + " x" + std::to_string(qw.countNeeded);
                     if (!sTag.empty()) sub += " [" + sTag + "]";
-                    sub += " · " + Shorten(qw.pickupZoneName, 13) + " (" +
+                    sub += " · ";
+                    if (!qw.giverZoneId.empty() && qw.pickupSpawnsOnAccept) {
+                        sub += "Accept -> ";
+                    }
+                    sub += Shorten(qw.pickupZoneName, 13) + " (" +
                            FormatDistCompact(qw.pickupDist, metric) + ") -> " +
                            Shorten(qw.dropoffZoneName, 12) + " (" +
                            FormatDistCompact(qw.haulDist > 0.0f ? qw.haulDist : qw.dropoffDist,
                                              metric) +
                            ")";
+                    if (!qw.giverZoneId.empty() && !qw.pickupSpawnsOnAccept) {
+                        sub += " (accept)";
+                    } else if (qw.giverZoneId.empty() && qw.pickupSpawnsOnAccept &&
+                               qw.status == QuestStatus::Contract) {
+                        sub += " (start contract)";
+                    }
                     if (qw.clearsTrackedDetour) sub += " [FIX ROUTE]";
                     else if (qw.unlocksTrackedCargo) sub += " [UNLOCKS CARGO]";
                     else if (qw.samePickupWarehouse) sub += " [CO-LOAD]";
                     else if (qw.sameDropoff) sub += " [SAME DROP]";
                     else if (qw.isBackhaul) sub += " [BACKHAUL]";
-                    if (qw.completesQuest) sub += " [DONE]";
+                    if (qw.completesQuest) sub += " [1-TRIP]";
                 } else {
                     if (qw.dropoffZoneName.empty() ||
                         qw.actionHint.find(qw.dropoffZoneName) != std::string::npos) {

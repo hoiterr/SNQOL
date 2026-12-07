@@ -173,6 +173,7 @@ struct QuestStage {
     std::vector<std::string> zones;
     std::string desc;
     std::vector<StageDelivery> deliveries;
+    std::vector<StageDelivery> spawns;
     std::vector<StageTruck> trucks;
     std::vector<StageZoneRef> visits;
     std::vector<StageZoneRef> actions;

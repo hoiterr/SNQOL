@@ -130,6 +130,15 @@ Quest ParseQuest(const json& j) {
             sd.count = GetInt(d, "n", 1);
             if (!sd.zone.empty() && !sd.cargo.empty()) st.deliveries.push_back(std::move(sd));
         }
+        for (const auto& sp : GetArray(s, "spawns")) {
+            if (!sp.is_object()) continue;
+            StageDelivery sd;
+            sd.map = GetString(sp, "m");
+            sd.zone = GetString(sp, "z");
+            sd.cargo = GetString(sp, "c");
+            sd.count = GetInt(sp, "n", 1);
+            if (!sd.zone.empty() && !sd.cargo.empty()) st.spawns.push_back(std::move(sd));
+        }
         for (const auto& t : GetArray(s, "trucks")) {
             if (!t.is_object()) continue;
             StageTruck tr;
@@ -1648,6 +1657,111 @@ int main(int argc, char** argv) {
         ht.Update({{"CargoBeams", 1}}, {}, {}, 12.0f, 4.0, &hDet);  // moving lift: inferred hold
         assert(ht.Held().count("CargoBeams") && ht.Held().at("CargoBeams") == 1);
         std::cout << "[PASS] PackedCargoTracker (pendingDrop + base=0 unpack) & HeldCargoTracker\n";
+    }
+
+    // 7e. Smithville Dam Lost Bags (spawn-on-accept), multi-pallet splitting, case-insensitive
+    //     quest names (The Essentials / Materials Order / Fuel Order), & 5-slot semi-trailer.
+    {
+        assert(strings.QuestName("US_01_02_FARM_ORDER_OBJ", "") == "The Essentials");
+        assert(strings.QuestName("US_01_02_MATERIALS_ORDER_OBJ", "") == "Materials Order");
+        assert(strings.QuestName("US_01_02_FUEL_ORDER_OBJ", "") == "Fuel Order");
+
+        LevelInfo smith;
+        assert(LoadLevelInfo(dataDir, "level_us_01_02", smith, nullptr));
+        const Quest* lostBagsQ = smith.FindQuest("US_01_02_LOST_BAGS_TSK");
+        assert(lostBagsQ != nullptr && !lostBagsQ->stages.empty());
+        assert(lostBagsQ->stages[0].spawns.size() == 4);
+
+        // Live 5-slot semi-trailer (attached trailer shares pool -> trlCap=0, cargoTelemetryRead=true)
+        SaveState smSave;
+        smSave.valid = true;
+        smSave.lastLevel = smith.id;
+        smSave.tracked = "US_01_02_FARM_ORDER_OBJ";
+        smSave.trackedMap = smith.id;
+        smSave.trackedMaps.insert(smith.id);
+        ObjectiveState farmObj;
+        farmObj.id = "US_01_02_FARM_ORDER_OBJ";
+        farmObj.map = smith.id;
+        farmObj.cargos.push_back(CargoNeed{smith.id, "US_01_02_FARM", "CargoWoodenPlanks", 0, 2, 1});
+        smSave.active.push_back(farmObj);
+        smSave.cargoTelemetryRead = true;
+        smSave.cargoTelemetryValid = true;
+        smSave.cargoCapacityValid = true;
+        smSave.truckCargoCapacity = 5;
+        smSave.trailerCargoCapacity = 0;
+        smSave.trailerAttached = true;
+
+        GameState smGs;
+        smGs.valid = true;
+        smGs.levelId = smith.id;
+        smGs.position = {790.0f, 50.0f, -410.0f};  // right next to Lost Bags giver & spots
+        smGs.forward = {0.0f, 0.0f, 1.0f};
+
+        RoutePlannerState autoPlanner;
+        const MapLogistics initLogi =
+            BuildMapLogistics(smith, smGs, smSave, cfg, strings, {}, &autoPlanner);
+        assert(initLogi.tracked.capacityKnown);
+        assert(initLogi.tracked.capacitySlots == 5);
+        assert(initLogi.route.slotBudget == 5);
+
+        std::string lostBagsKey;
+        for (const TripSuggestion& qw : initLogi.quickWins) {
+            if (qw.questId == "US_01_02_LOST_BAGS_TSK") {
+                lostBagsKey = qw.key;
+                assert(qw.pickupSpawnsOnAccept);
+                assert(qw.extraPickupSpots.size() == 3);
+                break;
+            }
+        }
+        assert(!lostBagsKey.empty());
+
+        autoPlanner.selectedKeys.insert(lostBagsKey);
+        const MapLogistics bundledLogi =
+            BuildMapLogistics(smith, smGs, smSave, cfg, strings, {}, &autoPlanner);
+        int acceptIdx = -1;
+        int cementPickups = 0;
+        int timDropoffs = 0;
+        for (size_t i = 0; i < bundledLogi.route.stops.size(); ++i) {
+            const RouteStop& st = bundledLogi.route.stops[i];
+            if (st.kind == RouteStopKind::Accept && st.zoneId == "US_01_02_LOST_BAGS_TSK") {
+                acceptIdx = static_cast<int>(i);
+            } else if (st.kind == RouteStopKind::Pickup &&
+                       st.zoneId.rfind("US_01_02_DROPPED_BUG_", 0) == 0) {
+                ++cementPickups;
+                assert(acceptIdx >= 0 && static_cast<int>(i) > acceptIdx);
+                assert(!st.items.empty() && st.items[0].count == 1);
+                assert(st.detail == "Cement x1 [1s]");
+            } else if (st.kind == RouteStopKind::Dropoff && st.zoneId == "US_01_02_TIM_HOUSE") {
+                ++timDropoffs;
+                assert(!st.items.empty() && st.items[0].count == 4);
+                assert(st.detail.find("Cement x4 [4s]") != std::string::npos);
+            }
+        }
+        assert(acceptIdx >= 0 && cementPickups == 4 && timDropoffs == 1);
+
+        // Accepted & tracked Lost Bags resolves the 4 spawned Cement spots cleanly
+        SaveState trackedLost = smSave;
+        trackedLost.tracked = "US_01_02_LOST_BAGS_TSK";
+        ObjectiveState lbObj;
+        lbObj.id = "US_01_02_LOST_BAGS_TSK";
+        lbObj.map = smith.id;
+        lbObj.zones = {"US_01_02_TIM_HOUSE"};
+        lbObj.cargos.push_back(CargoNeed{smith.id, "US_01_02_TIM_HOUSE", "CargoBags", 0, 4, 1});
+        trackedLost.active = {lbObj};
+        const MapLogistics trackedLostLogi =
+            BuildMapLogistics(smith, smGs, trackedLost, cfg, strings, {});
+        assert(trackedLostLogi.tracked.cargoRows.size() == 1);
+        assert(trackedLostLogi.tracked.cargoRows[0].hasLocalSource);
+        int trCementPickups = 0;
+        for (const RouteStop& st : trackedLostLogi.route.stops) {
+            if (st.kind == RouteStopKind::Pickup &&
+                st.zoneId.rfind("US_01_02_DROPPED_BUG_", 0) == 0) {
+                ++trCementPickups;
+                assert(!st.items.empty() && st.items[0].count == 1);
+            }
+        }
+        assert(trCementPickups == 4);
+        std::cout << "[PASS] Lost Bags spawn-on-accept routing, 4x1 Cement splits, localized names, & 5s rig\n";
     }
 
     // Initialize ImGui

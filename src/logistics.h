@@ -271,6 +271,11 @@ struct OpenQuestSummary {
 
 enum class TripBadgeKind { GrabHere, SameCargo, Onboard, QuickWin, OnRoute, Infra, Accept, Nearby };
 
+struct PickupSpot {
+    std::string zoneId;
+    int count = 1;
+};
+
 struct TripSuggestion {
     int rank = 0;  // 1..4
     std::string key;
@@ -282,17 +287,20 @@ struct TripSuggestion {
     TripBadgeKind badge = TripBadgeKind::Nearby;
 
     bool hasPickup = false;
+    bool pickupSpawnsOnAccept = false;
     bool isVehicleRecovery = false;
     int stopCount = 1;  // total legs/stops including giver detour, pickups, and multi-visit chain
     std::string giverZoneId;
     std::string cargoId;
     std::string cargoName;
     int countNeeded = 0;
+    int primaryPickupCount = 0;
     int slots = 0;
     bool hasLogs = false;
     bool completesQuest = false;
     std::string pickupZoneId;
     std::string pickupZoneName;
+    std::string primaryPickupSpotName;
     float pickupX = 0.0f;
     float pickupZ = 0.0f;
     float pickupDist = 0.0f;
@@ -307,6 +315,7 @@ struct TripSuggestion {
     float haulDist = 0.0f;
     float totalTripMeters = 0.0f;
     std::vector<std::string> extraPickupZoneIds;
+    std::vector<PickupSpot> extraPickupSpots;
     std::vector<std::string> extraVisitZoneIds;
 
     bool onRoute = false;
@@ -415,7 +424,8 @@ struct RoutePlannerState {
     std::string dwellKey;                      // pickup visitKey currently dwelling at
     float dwellSeconds = 0.0f;                 // accumulated low-speed dwell time at pickup
     bool autoBundle = false;                   // toggled by Alt+A
-    int slotBudget = 4;                        // 2 / 4 / 6 / 8 / 0 (unlimited), cycled by Alt+S
+    int slotBudget = 4;                        // 2 / 4 / 5 / 6 / 8 / 0 (unlimited), cycled by Alt+S
+    bool slotBudgetManual = false;             // false = auto-adopt live rig capacity when known
     bool allowOverpack = false;                // Alt+O: bundle past the budget, excess rides loose
     bool locked = false;                       // Alt+L: freeze the plan snapshot
     uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations

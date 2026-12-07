@@ -577,6 +577,37 @@ def quest_summary(qid: str, q: dict, kind: str, default_level: str = "") -> dict
             if zn or tid:
                 repairs.append({"m": m, "z": zn, "t": tid})
 
+        spawns = []
+        raw_spawns: list = []
+        sc_stage = st.get("spawnCargoOnStageActive")
+        if isinstance(sc_stage, list):
+            raw_spawns.extend(sc_stage)
+        sc_zone = st.get("spawnCargoOnZoneActive")
+        if isinstance(sc_zone, dict):
+            raw_spawns.append(sc_zone)
+        elif isinstance(sc_zone, list):
+            raw_spawns.extend(sc_zone)
+        for sp in raw_spawns:
+            if not isinstance(sp, dict):
+                continue
+            gid = (sp.get("zone") or {}).get("globalZoneId") or ""
+            m, zn = split_gid(gid, default_level)
+            if not zn:
+                continue
+            zs.add(zn)
+            for cg in sp.get("cargos") or []:
+                if not isinstance(cg, dict) or not cg.get("name"):
+                    continue
+                cnt = cg.get("count")
+                spawns.append(
+                    {
+                        "m": m,
+                        "z": zn,
+                        "c": str(cg["name"]),
+                        "n": int(cnt) if cnt is not None else 1,
+                    }
+                )
+
         stage_obj = {
             "zones": sorted(zs),
             "desc": st.get("uiDesc") or "",
@@ -587,6 +618,8 @@ def quest_summary(qid: str, q: dict, kind: str, default_level: str = "") -> dict
         }
         if repairs:
             stage_obj["repairs"] = repairs
+        if spawns:
+            stage_obj["spawns"] = spawns
         stages.append(stage_obj)
     giver = None
     tg = q.get("taskGiverZone")
@@ -809,14 +842,21 @@ def build_strings_json(
     quests: dict[str, str] = {}
     zones: dict[str, str] = {}
 
+    tbl_ci = {k.lower(): v for k, v in tbl.items()}
+
     def record_quest(q: dict) -> None:
         qid = q.get("id") or ""
         name = q.get("name") or ""
         if qid:
             if qid in tbl:
                 quests[qid] = tbl[qid]
-            elif name and name in tbl and not name.endswith("_DESC") and not name.endswith("_DESCRIPTION"):
-                quests[qid] = tbl[name]
+            elif qid.lower() in tbl_ci:
+                quests[qid] = tbl_ci[qid.lower()]
+            elif name and not name.endswith("_DESC") and not name.endswith("_DESCRIPTION"):
+                if name in tbl:
+                    quests[qid] = tbl[name]
+                elif name.lower() in tbl_ci:
+                    quests[qid] = tbl_ci[name.lower()]
         for st in q.get("stages") or []:
             for d in st.get("deliveries") or []:
                 c = d.get("c") or ""

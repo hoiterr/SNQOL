@@ -496,7 +496,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         float giverExtraMeters = 0.0f;
     };
     auto evalPickupDropoffWithGiver = [&](const Zone* gz, float pkX, float pkZ, float dpX,
-                                          float dpZ, float pkDist, float haul) -> GiverTripEval {
+                                          float dpZ, float pkDist, float haul,
+                                          bool mustAcceptBeforePickup = false) -> GiverTripEval {
         const float baseTrip = pkDist + haul;
         if (!gz) return GiverTripEval{false, baseTrip, 0.0f};
         if (Dist2D(gz->x - pkX, gz->z - pkZ) <= 60.0f ||
@@ -508,7 +509,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         const float dGtoDp = Dist2D(dpX - gz->x, dpZ - gz->z);
         const float viaGiverFirst = dPtoG + dGtoPk + haul;
         const float viaGiverMid = pkDist + dGtoPk + dGtoDp;
-        const float bestTotal = std::min(viaGiverFirst, viaGiverMid);
+        const float bestTotal =
+            mustAcceptBeforePickup ? viaGiverFirst : std::min(viaGiverFirst, viaGiverMid);
         return GiverTripEval{true, bestTotal, std::max(0.0f, bestTotal - baseTrip)};
     };
 
@@ -1172,7 +1174,57 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             const LocalSource* chosen = chooseBestSource(
                 row.cargoId, dropZ != nullptr, dropZ ? dropZ->x : 0.0f,
                 dropZ ? dropZ->z : 0.0f, std::max(1, toLoad), trackedPickupZones, true);
-            if (chosen && chosen->zone) {
+
+            // Check stage-spawned world cargo (spawnCargoOnStageActive / spawnCargoOnZoneActive)
+            // for the active tracked stage so missions like Lost Bags show spawn spots directly.
+            std::vector<const Zone*> spawnZones;
+            float bestSpawnDist = 1e30f;
+            if (tq != nullptr && !tq->stages.empty()) {
+                const size_t stIdx = std::min<size_t>(
+                    static_cast<size_t>(std::max(0, out.tracked.stageIndex)),
+                    tq->stages.size() - 1);
+                for (const StageDelivery& sp : tq->stages[stIdx].spawns) {
+                    if (!sp.map.empty() && sp.map != level.id) continue;
+                    if (sp.cargo != row.cargoId) continue;
+                    if (const Zone* sz = level.FindZone(sp.zone)) {
+                        if (std::find(spawnZones.begin(), spawnZones.end(), sz) ==
+                            spawnZones.end()) {
+                            spawnZones.push_back(sz);
+                            const float d =
+                                Dist2D(sz->x - gs.position.x, sz->z - gs.position.z);
+                            if (d < bestSpawnDist) bestSpawnDist = d;
+                        }
+                    }
+                }
+            }
+            if (!spawnZones.empty() && (!chosen || !chosen->zone || bestSpawnDist < chosen->dist)) {
+                const Zone* firstSpawn = nullptr;
+                float firstDist = 1e30f;
+                for (const Zone* sz : spawnZones) {
+                    const float d = Dist2D(sz->x - gs.position.x, sz->z - gs.position.z);
+                    if (d < firstDist) {
+                        firstDist = d;
+                        firstSpawn = sz;
+                    }
+                }
+                if (firstSpawn) {
+                    row.hasLocalSource = true;
+                    row.sourceIsCraft = false;
+                    row.sourceZoneId = firstSpawn->name;
+                    row.sourceZoneName = strings.ZoneName(*firstSpawn);
+                    if (spawnZones.size() > 1) {
+                        row.sourceZoneName +=
+                            " (+" + std::to_string(spawnZones.size() - 1) + ")";
+                    }
+                    row.sourceX = firstSpawn->x;
+                    row.sourceZ = firstSpawn->z;
+                    row.sourceDist = firstDist;
+                    row.sourceRelAngle = RelativeBearingRad(
+                        gs, cfg, firstSpawn->x - gs.position.x, firstSpawn->z - gs.position.z);
+                    row.sourceStock = -1;
+                    if (toLoad > 0) trackedPickupZones.insert(firstSpawn->name);
+                }
+            } else if (chosen && chosen->zone) {
                 row.hasLocalSource = true;
                 row.sourceIsCraft = chosen->isCraft;
                 row.craftRecipeHint = chosen->craftHint;
@@ -1390,8 +1442,9 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         out.tracked.trailerCapacitySlots = save.trailerCargoCapacity;
         out.tracked.capacitySlots =
             save.cargoCapacityValid ? (save.truckCargoCapacity + save.trailerCargoCapacity) : 0;
-        out.tracked.capacityKnown =
-            out.tracked.capacitySlots > 0 && (!save.trailerAttached || save.trailerCargoCapacity > 0);
+        const bool pendingTrailerCap =
+            save.trailerAttached && save.trailerCargoCapacity <= 0 && !save.cargoTelemetryRead;
+        out.tracked.capacityKnown = out.tracked.capacitySlots > 0 && !pendingTrailerCap;
         out.tracked.trailerAttached = save.trailerAttached;
         out.tracked.cargoUnknown = save.cargoTelemetryRead && !save.cargoTelemetryValid &&
                                    save.packedSlotWidth > 0;
@@ -2175,74 +2228,122 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 const Zone* dp = cdb.nearestDrop;
                 const Zone* pk = nullptr;
                 std::string pkDisplayName;
+                std::string primarySpotName;
+                int primarySpotCount = cdb.totalRemaining;
                 float pkDist = 0.0f;
                 float pkRelAngle = 0.0f;
                 int pkStock = -1;
                 float extraPalletHaul = 0.0f;
                 int extraPalletStops = 0;
+                bool pickupSpawnsOnAccept = false;
                 std::vector<std::string> extraPalletZoneIds;
+                std::vector<PickupSpot> extraPalletSpots;
+
+                // Collect stage-spawned world cargo (spawnCargoOnStageActive / spawnCargoOnZoneActive)
+                // when available so tasks like Lost Bags guide accept -> each spawn spot cleanly.
+                struct SpawnSpot {
+                    const Zone* zone = nullptr;
+                    int count = 1;
+                };
+                std::vector<SpawnSpot> spawnSpots;
+                float nearestSpawnDist = 1e30f;
+                if (currentStageIdx < q.stages.size()) {
+                    for (const StageDelivery& sp : q.stages[currentStageIdx].spawns) {
+                        if (!sp.map.empty() && sp.map != level.id) continue;
+                        if (sp.cargo != cid) continue;
+                        if (const Zone* sz = level.FindZone(sp.zone)) {
+                            auto it = std::find_if(spawnSpots.begin(), spawnSpots.end(),
+                                                   [&](const SpawnSpot& s) { return s.zone == sz; });
+                            if (it != spawnSpots.end()) {
+                                it->count += std::max(1, sp.count);
+                            } else {
+                                spawnSpots.push_back(SpawnSpot{sz, std::max(1, sp.count)});
+                                const float d =
+                                    Dist2D(sz->x - gs.position.x, sz->z - gs.position.z);
+                                if (d < nearestSpawnDist) nearestSpawnDist = d;
+                            }
+                        }
+                    }
+                }
 
                 // Choose optimal warehouse for (player -> warehouse -> dropoff), preferring
                 // co-loading at a warehouse the tracked mission is ALREADY visiting!
                 const LocalSource* chosenSrc = chooseBestSource(
                     cid, true, dp->x, dp->z, cdb.totalRemaining, trackedPickupZones);
-                if (chosenSrc && chosenSrc->zone) {
+                if (chosenSrc && chosenSrc->zone &&
+                    (spawnSpots.empty() || chosenSrc->dist <= nearestSpawnDist)) {
                     pk = chosenSrc->zone;
                     pkDisplayName = chosenSrc->zoneDisplayName;
+                    primarySpotName = pkDisplayName;
                     pkDist = chosenSrc->dist;
                     pkRelAngle = chosenSrc->relAngle;
                     pkStock = chosenSrc->stock;
                 } else {
-                    // Fallback for dropped/world-spawn special cargo (e.g. Lost Cargo pallets):
-                    // look for non-dropoff, non-giver stage zones on this map where the cargo sits.
-                    const std::vector<std::string>* stZones = nullptr;
-                    if (isActive && !activeIt->second->zones.empty()) {
-                        stZones = &activeIt->second->zones;
-                    } else if (currentStageIdx < q.stages.size()) {
-                        stZones = &q.stages[currentStageIdx].zones;
-                    }
-                    std::vector<const Zone*> droppedZones;
-                    if (stZones) {
-                        for (const std::string& zn : *stZones) {
-                            if (zn == q.giver || zoneNeeds.count(zn)) continue;
-                            if (const Zone* dz = level.FindZone(zn)) {
-                                if (std::find(droppedZones.begin(), droppedZones.end(), dz) ==
-                                    droppedZones.end()) {
-                                    droppedZones.push_back(dz);
+                    bool usedStageSpawns = !spawnSpots.empty();
+                    std::vector<SpawnSpot> droppedSpots = spawnSpots;
+                    if (droppedSpots.empty()) {
+                        // Fallback for dropped/world-spawn special cargo without explicit spawns[]:
+                        // look for non-dropoff, non-giver stage zones on this map.
+                        const std::vector<std::string>* stZones = nullptr;
+                        if (isActive && !activeIt->second->zones.empty()) {
+                            stZones = &activeIt->second->zones;
+                        } else if (currentStageIdx < q.stages.size()) {
+                            stZones = &q.stages[currentStageIdx].zones;
+                        }
+                        if (stZones) {
+                            for (const std::string& zn : *stZones) {
+                                if (zn == q.giver || zoneNeeds.count(zn)) continue;
+                                if (const Zone* dz = level.FindZone(zn)) {
+                                    auto it = std::find_if(
+                                        droppedSpots.begin(), droppedSpots.end(),
+                                        [&](const SpawnSpot& s) { return s.zone == dz; });
+                                    if (it == droppedSpots.end()) {
+                                        droppedSpots.push_back(SpawnSpot{dz, 1});
+                                    }
                                 }
                             }
+                            if (!droppedSpots.empty()) usedStageSpawns = true;
                         }
                     }
-                    if (!droppedZones.empty()) {
-                        // Nearest-neighbor chain over dropped cargo spots -> dropoff
-                        std::vector<bool> used(droppedZones.size(), false);
-                        float cx = gs.position.x, cz = gs.position.z;
+                    if (!droppedSpots.empty()) {
+                        if (usedStageSpawns && !isActive) pickupSpawnsOnAccept = true;
+                        // Order spots starting from giver when cargo spawns on accept, otherwise player.
+                        std::vector<bool> used(droppedSpots.size(), false);
+                        const bool startFromGiver =
+                            pickupSpawnsOnAccept && taskGiverZone != nullptr;
+                        float cx = startFromGiver ? taskGiverZone->x : gs.position.x;
+                        float cz = startFromGiver ? taskGiverZone->z : gs.position.z;
                         const Zone* firstSpot = nullptr;
                         const Zone* prevSpot = nullptr;
-                        for (size_t step = 0; step < droppedZones.size(); ++step) {
-                            size_t bestI = droppedZones.size();
+                        int firstCount = cdb.totalRemaining;
+                        for (size_t step = 0; step < droppedSpots.size(); ++step) {
+                            size_t bestI = droppedSpots.size();
                             float bestD = 1e30f;
-                            for (size_t k = 0; k < droppedZones.size(); ++k) {
+                            for (size_t k = 0; k < droppedSpots.size(); ++k) {
                                 if (used[k]) continue;
-                                const float d =
-                                    Dist2D(droppedZones[k]->x - cx, droppedZones[k]->z - cz);
+                                const float d = Dist2D(droppedSpots[k].zone->x - cx,
+                                                       droppedSpots[k].zone->z - cz);
                                 if (d < bestD) {
                                     bestD = d;
                                     bestI = k;
                                 }
                             }
-                            if (bestI >= droppedZones.size()) break;
+                            if (bestI >= droppedSpots.size()) break;
                             used[bestI] = true;
-                            const Zone* curSpot = droppedZones[bestI];
+                            const Zone* curSpot = droppedSpots[bestI].zone;
+                            const int curCnt = droppedSpots[bestI].count;
                             if (!firstSpot) {
                                 firstSpot = curSpot;
-                                pkDist = bestD;
+                                firstCount = curCnt;
+                                pkDist = Dist2D(curSpot->x - gs.position.x,
+                                                curSpot->z - gs.position.z);
                                 pkRelAngle = RelativeBearingRad(gs, cfg, curSpot->x - gs.position.x,
                                                                 curSpot->z - gs.position.z);
                             } else if (prevSpot) {
                                 extraPalletHaul += bestD;
                                 ++extraPalletStops;
                                 extraPalletZoneIds.push_back(curSpot->name);
+                                extraPalletSpots.push_back(PickupSpot{curSpot->name, curCnt});
                             }
                             prevSpot = curSpot;
                             cx = curSpot->x;
@@ -2250,10 +2351,14 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         }
                         if (firstSpot && prevSpot) {
                             pk = firstSpot;
-                            pkDisplayName = strings.ZoneName(*firstSpot);
-                            if (droppedZones.size() > 1) {
+                            primarySpotName = strings.ZoneName(*firstSpot);
+                            pkDisplayName = primarySpotName;
+                            primarySpotCount = (droppedSpots.size() == 1)
+                                                   ? cdb.totalRemaining
+                                                   : std::max(1, firstCount);
+                            if (droppedSpots.size() > 1) {
                                 pkDisplayName +=
-                                    " (+" + std::to_string(droppedZones.size() - 1) + ")";
+                                    " (+" + std::to_string(droppedSpots.size() - 1) + ")";
                             }
                             const float directHaul =
                                 Dist2D(dp->x - firstSpot->x, dp->z - firstSpot->z);
@@ -2270,7 +2375,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 const float haul =
                     Dist2D(dp->x - pk->x, dp->z - pk->z) + extraPalletHaul;
                 const GiverTripEval gEval = evalPickupDropoffWithGiver(
-                    taskGiverZone, pk->x, pk->z, dp->x, dp->z, pkDist, haul);
+                    taskGiverZone, pk->x, pk->z, dp->x, dp->z, pkDist, haul,
+                    pickupSpawnsOnAccept);
                 const float trip = gEval.totalMeters;
                 const int legSlots =
                     cdb.hasLogs ? 0 : (cdb.perUnitSlots * std::max(1, cdb.totalRemaining));
@@ -2339,16 +2445,20 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 ts.status = status;
                 ts.badge = badge;
                 ts.hasPickup = true;
+                ts.pickupSpawnsOnAccept = pickupSpawnsOnAccept;
                 ts.stopCount = 2 + extraPalletStops + (gEval.needsGiverStop ? 1 : 0);
                 if (taskGiverZone) ts.giverZoneId = q.giver;
                 ts.cargoId = cid;
                 ts.cargoName = cdb.cargoName;
                 ts.countNeeded = cdb.totalRemaining;
+                ts.primaryPickupCount = primarySpotCount;
                 ts.slots = legSlots;
                 ts.hasLogs = cdb.hasLogs;
                 ts.completesQuest = oneCargoLeft;
                 ts.pickupZoneId = pk->name;
                 ts.pickupZoneName = pkDisplayName;
+                ts.primaryPickupSpotName =
+                    primarySpotName.empty() ? pkDisplayName : primarySpotName;
                 ts.pickupX = pk->x;
                 ts.pickupZ = pk->z;
                 ts.pickupDist = pkDist;
@@ -2362,6 +2472,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 ts.haulDist = haul;
                 ts.totalTripMeters = trip;
                 ts.extraPickupZoneIds = std::move(extraPalletZoneIds);
+                ts.extraPickupSpots = std::move(extraPalletSpots);
                 ts.onRoute = legOnRoute;
                 ts.detourMeters = bestDet;
                 ts.sharesTrackedCargo = shares;
@@ -3221,7 +3332,11 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             // Respect the same slot budget the route planner uses (Alt+S), so the load stop
             // never suggests more than the truck/trailer can carry. Rows arrive sorted
             // now-demand first, so the budget is spent on the current stage before later ones.
-            const int budget = (planner != nullptr) ? planner->slotBudget : 0;
+            const bool manualBudget = (planner != nullptr) && planner->slotBudgetManual;
+            const int budget =
+                (out.tracked.capacityKnown && out.tracked.capacitySlots > 0 && !manualBudget)
+                    ? out.tracked.capacitySlots
+                    : ((planner != nullptr) ? planner->slotBudget : 0);
             const bool overpack = (planner != nullptr) && planner->allowOverpack;
             const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
             out.loadPlan.slotBudget = budget;
@@ -3598,7 +3713,9 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         roadLenBetween(gz->x, gz->z, ts.dropoffX, ts.dropoffZ, true);
                     const float viaGiverFirst = rPtoG + rGtoPk + ts.haulDist;
                     const float viaGiverMid = ts.pickupDist + rGtoPk + rGtoDp + extraPalletOnly;
-                    ts.totalTripMeters = std::min(viaGiverFirst, viaGiverMid);
+                    ts.totalTripMeters =
+                        ts.pickupSpawnsOnAccept ? viaGiverFirst
+                                                : std::min(viaGiverFirst, viaGiverMid);
                 } else {
                     ts.totalTripMeters = ts.pickupDist + ts.haulDist + extraTail;
                 }
@@ -3661,7 +3778,11 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     }
 
     // Determine which road-verified suggestions are bundled into the multi-stop route plan
-    const int slotBudget = planner ? planner->slotBudget : cfg.routeSlotBudget;
+    const bool manualBudget = planner && planner->slotBudgetManual;
+    const int slotBudget =
+        (out.tracked.capacityKnown && out.tracked.capacitySlots > 0 && !manualBudget)
+            ? out.tracked.capacitySlots
+            : (planner ? planner->slotBudget : cfg.routeSlotBudget);
     const bool allowOverpack = planner && planner->allowOverpack;
     const int bundleBudget = (slotBudget > 0 && allowOverpack)
                                  ? slotBudget + kOverpackSlotAllowance
@@ -3771,6 +3892,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         struct LegSpec {
             bool hasPickup = false;
             bool needsAccept = false;
+            bool mustAcceptBeforePickup = false;
+            bool skipDropoffItem = false;
             RouteStopKind dropKind = RouteStopKind::Dropoff;
             std::string acceptZoneId;
             std::string acceptZoneName;
@@ -3815,6 +3938,105 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 const int covered = std::min(rem, availCarried);
                 availCarried -= covered;
                 const int stillNeeded = rem - covered;
+
+                // Tracked stage-spawned world cargo (e.g. Lost Bags) with >1 spot: split pickup
+                // quantities evenly/per-spot across nearest-neighbor spots into a single dropoff.
+                bool emittedSplitTrackedSpawns = false;
+                if (stillNeeded > 0) {
+                    const Quest* tq = level.FindQuest(out.tracked.questId);
+                    if (tq != nullptr && !tq->stages.empty()) {
+                        const size_t stIdx = std::min<size_t>(
+                            static_cast<size_t>(std::max(0, out.tracked.stageIndex)),
+                            tq->stages.size() - 1);
+                        struct TrSpawnSpot {
+                            const Zone* zone = nullptr;
+                            int count = 1;
+                        };
+                        std::vector<TrSpawnSpot> trSpawns;
+                        for (const StageDelivery& sp : tq->stages[stIdx].spawns) {
+                            if (!sp.map.empty() && sp.map != level.id) continue;
+                            if (sp.cargo != row.cargoId) continue;
+                            if (const Zone* sz = level.FindZone(sp.zone)) {
+                                auto it = std::find_if(trSpawns.begin(), trSpawns.end(),
+                                                       [&](const TrSpawnSpot& s) {
+                                                           return s.zone == sz;
+                                                       });
+                                if (it != trSpawns.end()) it->count += std::max(1, sp.count);
+                                else trSpawns.push_back(TrSpawnSpot{sz, std::max(1, sp.count)});
+                            }
+                        }
+                        if (!trSpawns.empty()) {
+                            std::vector<bool> used(trSpawns.size(), false);
+                            std::vector<TrSpawnSpot> ordered;
+                            float cx = gs.position.x, cz = gs.position.z;
+                            for (size_t step = 0; step < trSpawns.size(); ++step) {
+                                size_t bestI = trSpawns.size();
+                                float bestD = 1e30f;
+                                for (size_t k = 0; k < trSpawns.size(); ++k) {
+                                    if (used[k]) continue;
+                                    const float d = Dist2D(trSpawns[k].zone->x - cx,
+                                                           trSpawns[k].zone->z - cz);
+                                    if (d < bestD) {
+                                        bestD = d;
+                                        bestI = k;
+                                    }
+                                }
+                                if (bestI >= trSpawns.size()) break;
+                                used[bestI] = true;
+                                ordered.push_back(trSpawns[bestI]);
+                                cx = trSpawns[bestI].zone->x;
+                                cz = trSpawns[bestI].zone->z;
+                            }
+                            if (ordered.size() > 1 && row.hasLocalSource &&
+                                row.sourceZoneId == ordered[0].zone->name) {
+                                const bool isLogs = (row.slots < 0);
+                                const int perUnit = isLogs ? 0 : std::max(1, row.slots);
+                                int remToAssign = stillNeeded;
+                                for (size_t si = 0; si < ordered.size() && remToAssign > 0; ++si) {
+                                    const int spotCap = std::max(1, ordered[si].count);
+                                    const int take = (si + 1 == ordered.size())
+                                                         ? remToAssign
+                                                         : std::min(remToAssign, spotCap);
+                                    remToAssign -= take;
+                                    LegSpec leg;
+                                    leg.hasPickup = true;
+                                    leg.pickupCount = take;
+                                    leg.pickupZoneId = ordered[si].zone->name;
+                                    leg.pickupZoneName = strings.ZoneName(*ordered[si].zone);
+                                    leg.pickupX = ordered[si].zone->x;
+                                    leg.pickupZ = ordered[si].zone->z;
+                                    leg.dropKind = RouteStopKind::Dropoff;
+                                    leg.dropoffZoneId = dz->name;
+                                    leg.dropoffZoneName = strings.ZoneName(*dz);
+                                    leg.dropoffX = dz->x;
+                                    leg.dropoffZ = dz->z;
+                                    leg.item.cargoId = row.cargoId;
+                                    leg.item.cargoName = row.cargoName;
+                                    leg.item.hasLogs = isLogs;
+                                    leg.item.questId = out.tracked.questId;
+                                    leg.item.questTitle = out.tracked.title;
+                                    leg.item.isTracked = true;
+                                    if (si == 0) {
+                                        leg.item.count = rem;
+                                        leg.item.baselineCarried = covered;
+                                        leg.item.slots = isLogs ? 0 : perUnit * rem;
+                                        leg.skipDropoffItem = false;
+                                    } else {
+                                        leg.item.count = take;
+                                        leg.item.slots = isLogs ? 0 : perUnit * take;
+                                        leg.skipDropoffItem = true;
+                                    }
+                                    legs.push_back(std::move(leg));
+                                }
+                                emittedSplitTrackedSpawns = true;
+                            }
+                        }
+                    }
+                }
+                if (emittedSplitTrackedSpawns) {
+                    addedTrackedLeg = true;
+                    continue;
+                }
 
                 // Dropped/world-spawn tracked cargo (no local warehouse): emit each dropped-pallet
                 // stage zone as a Pickup prerequisite -> Dropoff so Lost Cargo routes cleanly!
@@ -4190,46 +4412,83 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 }
             }
             // Unaccepted tasks require visiting the task giver before dropoff/completion
+            // (and before picking up cargo when the task spawns its cargo upon acceptance).
             const Zone* acceptGz = nullptr;
             if (leg.dropKind != RouteStopKind::Accept && !ts.giverZoneId.empty() &&
                 ts.giverZoneId != ts.dropoffZoneId) {
                 acceptGz = level.FindZone(ts.giverZoneId);
                 if (acceptGz) {
                     leg.needsAccept = true;
+                    leg.mustAcceptBeforePickup = ts.pickupSpawnsOnAccept;
                     leg.acceptZoneId = acceptGz->name;
                     leg.acceptZoneName = strings.ZoneName(*acceptGz);
                     leg.acceptX = acceptGz->x;
                     leg.acceptZ = acceptGz->z;
                 }
             }
-            legs.push_back(std::move(leg));
 
-            // Multi-pallet dropped cargo bundled task: emit remaining pallet pickup zones too!
-            if (ts.hasPickup && !ts.extraPickupZoneIds.empty()) {
-                for (const std::string& epZid : ts.extraPickupZoneIds) {
-                    if (const Zone* epz = level.FindZone(epZid)) {
-                        LegSpec epLeg;
-                        epLeg.hasPickup = true;
-                        epLeg.pickupCount = 1;
-                        epLeg.pickupZoneId = epz->name;
-                        epLeg.pickupZoneName = strings.ZoneName(*epz);
-                        epLeg.pickupX = epz->x;
-                        epLeg.pickupZ = epz->z;
-                        epLeg.dropKind = RouteStopKind::Dropoff;
-                        epLeg.dropoffZoneId = ts.dropoffZoneId;
-                        epLeg.dropoffZoneName = ts.dropoffZoneName;
-                        epLeg.dropoffX = ts.dropoffX;
-                        epLeg.dropoffZ = ts.dropoffZ;
-                        epLeg.item.cargoId = ts.cargoId;
-                        epLeg.item.cargoName = ts.cargoName;
-                        epLeg.item.count = 0;  // already counted on primary dropoff item
-                        epLeg.item.slots = 0;
-                        epLeg.item.questId = ts.questId;
-                        epLeg.item.questTitle = ts.questTitle;
-                        epLeg.item.isTracked = false;
-                        legs.push_back(std::move(epLeg));
-                    }
+            // Multi-pallet dropped cargo bundled task: split pickup counts cleanly across each
+            // pickup spot and keep the full dropoff requirement on the primary leg only.
+            if (ts.hasPickup && !ts.extraPickupSpots.empty()) {
+                if (!ts.primaryPickupSpotName.empty()) {
+                    leg.pickupZoneName = ts.primaryPickupSpotName;
                 }
+                const int totalToPick = leg.pickupCount;
+                const int perUnit = ts.hasLogs
+                                        ? 0
+                                        : (ts.countNeeded > 0
+                                               ? std::max(1, ts.slots / ts.countNeeded)
+                                               : 1);
+                int remToAssign = totalToPick;
+                const int firstTake =
+                    std::min(remToAssign, std::max(1, ts.primaryPickupCount));
+                leg.pickupCount = firstTake;
+                remToAssign = std::max(0, remToAssign - firstTake);
+                legs.push_back(std::move(leg));
+
+                for (size_t si = 0; si < ts.extraPickupSpots.size() && remToAssign > 0; ++si) {
+                    const PickupSpot& sp = ts.extraPickupSpots[si];
+                    const Zone* epz = level.FindZone(sp.zoneId);
+                    if (!epz) continue;
+                    const int spotCap = std::max(1, sp.count);
+                    const int take = (si + 1 == ts.extraPickupSpots.size())
+                                         ? remToAssign
+                                         : std::min(remToAssign, spotCap);
+                    remToAssign = std::max(0, remToAssign - take);
+
+                    LegSpec epLeg;
+                    epLeg.hasPickup = true;
+                    epLeg.pickupCount = take;
+                    epLeg.pickupZoneId = epz->name;
+                    epLeg.pickupZoneName = strings.ZoneName(*epz);
+                    epLeg.pickupX = epz->x;
+                    epLeg.pickupZ = epz->z;
+                    epLeg.dropKind = RouteStopKind::Dropoff;
+                    epLeg.dropoffZoneId = ts.dropoffZoneId;
+                    epLeg.dropoffZoneName = ts.dropoffZoneName;
+                    epLeg.dropoffX = ts.dropoffX;
+                    epLeg.dropoffZ = ts.dropoffZ;
+                    epLeg.item.cargoId = ts.cargoId;
+                    epLeg.item.cargoName = ts.cargoName;
+                    epLeg.item.count = take;
+                    epLeg.item.hasLogs = ts.hasLogs;
+                    epLeg.item.slots = ts.hasLogs ? 0 : perUnit * take;
+                    epLeg.item.questId = ts.questId;
+                    epLeg.item.questTitle = ts.questTitle;
+                    epLeg.item.isTracked = false;
+                    epLeg.skipDropoffItem = true;
+                    if (acceptGz && acceptGz->name != epz->name) {
+                        epLeg.needsAccept = true;
+                        epLeg.mustAcceptBeforePickup = ts.pickupSpawnsOnAccept;
+                        epLeg.acceptZoneId = acceptGz->name;
+                        epLeg.acceptZoneName = strings.ZoneName(*acceptGz);
+                        epLeg.acceptX = acceptGz->x;
+                        epLeg.acceptZ = acceptGz->z;
+                    }
+                    legs.push_back(std::move(epLeg));
+                }
+            } else {
+                legs.push_back(std::move(leg));
             }
 
             // Multi-visit bundled task: add remaining visit zones to the route plan too
@@ -4264,6 +4523,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 RouteStopKind kind = RouteStopKind::Dropoff;
                 bool completed = false;
                 bool completedByManual = false;
+                bool spawnsAfterAccept = false;
                 std::string visitKey;
                 std::string zoneId;
                 std::string zoneName;
@@ -4311,11 +4571,19 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     accIdx = findOrCreateStop(RouteStopKind::Accept, leg.acceptZoneId,
                                               leg.acceptZoneName, leg.acceptX, leg.acceptZ);
                     RouteStopItem accItem = leg.item;
-                    accItem.note = "Accept task first";
+                    accItem.note =
+                        (leg.mustAcceptBeforePickup && !leg.item.cargoName.empty())
+                            ? ("Accept to spawn " + std::to_string(leg.item.count) + " " +
+                               leg.item.cargoName)
+                            : "Accept task first";
                     // Avoid duplicate accept items for same quest at same giver
                     bool dupAcc = false;
-                    for (const auto& existing : rawStops[static_cast<size_t>(accIdx)].items) {
+                    for (auto& existing : rawStops[static_cast<size_t>(accIdx)].items) {
                         if (existing.questId == accItem.questId) {
+                            if (leg.mustAcceptBeforePickup &&
+                                existing.note == "Accept task first") {
+                                existing.note = accItem.note;
+                            }
                             dupAcc = true;
                             break;
                         }
@@ -4333,8 +4601,15 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         pickupItem.count = leg.pickupCount;
                         pickupItem.slots = pickupItem.hasLogs ? 0 : perUnit * leg.pickupCount;
                     }
-                    rawStops[static_cast<size_t>(pkIdx)].items.push_back(pickupItem);
-                    rawStops[static_cast<size_t>(pkIdx)].deltaSlots += pickupItem.slots;
+                    RawStop& pkStop = rawStops[static_cast<size_t>(pkIdx)];
+                    pkStop.items.push_back(pickupItem);
+                    pkStop.deltaSlots += pickupItem.slots;
+                    if (leg.mustAcceptBeforePickup) {
+                        pkStop.spawnsAfterAccept = true;
+                        if (accIdx >= 0 && accIdx != pkIdx) {
+                            pkStop.prereqIndices.insert(accIdx);
+                        }
+                    }
                     separateTripsMeters +=
                         roadOrStraightDist(gs.position.x, gs.position.z, leg.pickupX, leg.pickupZ,
                                            false) +
@@ -4348,9 +4623,11 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     const int dpIdx = findOrCreateStop(leg.dropKind, leg.dropoffZoneId,
                                                        leg.dropoffZoneName, leg.dropoffX,
                                                        leg.dropoffZ);
-                    rawStops[static_cast<size_t>(dpIdx)].items.push_back(leg.item);
-                    if (leg.dropKind == RouteStopKind::Dropoff) {
-                        rawStops[static_cast<size_t>(dpIdx)].deltaSlots -= leg.item.slots;
+                    if (!leg.skipDropoffItem) {
+                        rawStops[static_cast<size_t>(dpIdx)].items.push_back(leg.item);
+                        if (leg.dropKind == RouteStopKind::Dropoff) {
+                            rawStops[static_cast<size_t>(dpIdx)].deltaSlots -= leg.item.slots;
+                        }
                     }
                     if (pkIdx >= 0 && pkIdx != dpIdx) {
                         rawStops[static_cast<size_t>(dpIdx)].prereqIndices.insert(pkIdx);
@@ -4729,9 +5006,14 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                             const int have = getEffCarried(primaryItem->cargoId);
                             st.reason = "need " + std::to_string(primaryItem->count) + " " +
                                         primaryItem->cargoName + " (carry " +
-                                        std::to_string(have) + ") · " + why;
+                                        std::to_string(have) + ")";
+                            if (rs.spawnsAfterAccept) st.reason += " (spawns after Accept)";
+                            st.reason += " · " + why;
                         } else if (rs.kind == RouteStopKind::Accept) {
-                            st.reason = "accept contract first · " + why;
+                            const std::string accPrefix =
+                                (primaryItem && !primaryItem->note.empty()) ? primaryItem->note
+                                                                            : "Accept task first";
+                            st.reason = accPrefix + " · " + why;
                         } else if (rs.kind == RouteStopKind::Visit && primaryItem &&
                                    !primaryItem->note.empty()) {
                             st.reason = primaryItem->note + " · " + why;
@@ -5081,8 +5363,9 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         logi.tracked.trailerCapacitySlots = save.trailerCargoCapacity;
         logi.tracked.capacitySlots =
             save.cargoCapacityValid ? (save.truckCargoCapacity + save.trailerCargoCapacity) : 0;
-        logi.tracked.capacityKnown =
-            logi.tracked.capacitySlots > 0 && (!save.trailerAttached || save.trailerCargoCapacity > 0);
+        const bool pendingTrailerCap =
+            save.trailerAttached && save.trailerCargoCapacity <= 0 && !save.cargoTelemetryRead;
+        logi.tracked.capacityKnown = logi.tracked.capacitySlots > 0 && !pendingTrailerCap;
         logi.tracked.trailerAttached = save.trailerAttached;
         if (logi.tracked.capacityKnown) {
             const int needSlots = logi.tracked.occupiedSlots + logi.tracked.totalRemainingSlots;
@@ -5736,6 +6019,7 @@ uint64_t AsyncLogisticsQueue::ComputeRequestHash(const AsyncLogisticsRequest& re
         HashCombine(h, req.planner.locked ? 1ULL : 0ULL);
         HashCombine(h, req.planner.autoBundle ? 1ULL : 0ULL);
         HashCombine(h, req.planner.allowOverpack ? 1ULL : 0ULL);
+        HashCombine(h, req.planner.slotBudgetManual ? 1ULL : 0ULL);
         HashCombine(h, static_cast<uint64_t>(req.planner.slotBudget));
         HashCombine(h, req.planner.selectedKeys.size());
         HashCombine(h, req.planner.visitedPickupKeys.size());

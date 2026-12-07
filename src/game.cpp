@@ -2616,10 +2616,10 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         s_lastTrailerFlag = out.trailerAttached;
         s_lastTruckCap = truckCapSlots;
         s_lastTrlCap = trailerCapSlots;
-        Log("hud slots: truckSlots=%zu poolTaken=%zu truckCap=%d trlCap=%d trailer=%d truck=%d occ=%zu widthSlots=%d",
+        Log("hud slots: truckSlots=%zu poolTaken=%zu truckCap=%d trlCap=%d trlSlots=%d trlAtt=%d truck=%d occ=%zu widthSlots=%d",
             truckSlotSet.size(), slots.size(), truckCapSlots, trailerCapSlots,
-            out.trailerAttached ? 1 : 0, truckHasSlots ? 1 : 0, occupiedSlots,
-            occupiedSlotWidthUnits);
+            trailerHasSlots ? 1 : 0, out.trailerAttached ? 1 : 0, truckHasSlots ? 1 : 0,
+            occupiedSlots, occupiedSlotWidthUnits);
     }
 
     if (occupiedSlots == 0) {

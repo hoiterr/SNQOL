@@ -124,16 +124,18 @@ void HandleHotkeys() {
                         ? g_overlayFeedback.quickWinTitles[static_cast<size_t>(i)]
                         : ("#" + std::to_string(i + 1));
                 if (!key.empty()) {
+                    std::string logKey = key;
+                    std::replace(logKey.begin(), logKey.end(), '\n', '/');
                     if (g_routePlanner.selectedKeys.count(key)) {
                         g_routePlanner.selectedKeys.erase(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Removed " + title, IM_COL32(190, 200, 214, 255));
-                        Log("route: removed suggestion #%d (%s)", i + 1, key.c_str());
+                        Log("route: removed suggestion #%d (%s)", i + 1, logKey.c_str());
                     } else {
                         g_routePlanner.selectedKeys.insert(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Added " + title, IM_COL32(46, 213, 125, 255));
-                        Log("route: added suggestion #%d (%s)", i + 1, key.c_str());
+                        Log("route: added suggestion #%d (%s)", i + 1, logKey.c_str());
                     }
                 }
             }
@@ -204,21 +206,39 @@ void HandleHotkeys() {
         if (g_routePlanner.locked) {
             PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
         } else {
-            static constexpr int kBudgets[] = {2, 4, 6, 8, 0};
-            int next = 4;
-            for (size_t bi = 0; bi < std::size(kBudgets); ++bi) {
-                if (g_routePlanner.slotBudget == kBudgets[bi]) {
-                    next = kBudgets[(bi + 1) % std::size(kBudgets)];
-                    break;
+            static constexpr int kBudgets[] = {2, 4, 5, 6, 8, 0};
+            if (!g_routePlanner.slotBudgetManual) {
+                g_routePlanner.slotBudgetManual = true;
+                g_routePlanner.slotBudget = kBudgets[0];
+                g_config.routeSlotBudget = kBudgets[0];
+                ++g_routePlanner.revision;
+                PushToast("Route Slot Budget: 2 slots", IM_COL32(64, 198, 255, 255));
+                Log("route: slot budget=2 (manual)");
+            } else {
+                int idx = -1;
+                for (size_t bi = 0; bi < std::size(kBudgets); ++bi) {
+                    if (g_routePlanner.slotBudget == kBudgets[bi]) {
+                        idx = static_cast<int>(bi);
+                        break;
+                    }
+                }
+                if (idx >= 0 && static_cast<size_t>(idx + 1) >= std::size(kBudgets)) {
+                    g_routePlanner.slotBudgetManual = false;
+                    ++g_routePlanner.revision;
+                    PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
+                    Log("route: slot budget=auto");
+                } else {
+                    const int next = (idx >= 0) ? kBudgets[idx + 1] : 4;
+                    g_routePlanner.slotBudget = next;
+                    g_config.routeSlotBudget = next;
+                    ++g_routePlanner.revision;
+                    PushToast(next > 0
+                                  ? ("Route Slot Budget: " + std::to_string(next) + " slots")
+                                  : "Route Slot Budget: Unlimited",
+                              IM_COL32(64, 198, 255, 255));
+                    Log("route: slot budget=%d (manual)", next);
                 }
             }
-            g_routePlanner.slotBudget = next;
-            g_config.routeSlotBudget = next;
-            ++g_routePlanner.revision;
-            PushToast(next > 0 ? ("Route Slot Budget: " + std::to_string(next) + " slots")
-                               : "Route Slot Budget: Unlimited",
-                      IM_COL32(64, 198, 255, 255));
-            Log("route: slot budget=%d", next);
         }
     }
     if (AltPressed('L')) {

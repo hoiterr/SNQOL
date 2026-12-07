@@ -97,6 +97,11 @@ Quest ParseQuestJson(const json& j) {
             st.deliveries.push_back(
                 StageDelivery{GetStr(d, "m"), GetStr(d, "z"), GetStr(d, "c"), GetInt(d, "n", 1)});
         }
+        for (const auto& sp : GetArr(s, "spawns")) {
+            if (!sp.is_object()) continue;
+            st.spawns.push_back(
+                StageDelivery{GetStr(sp, "m"), GetStr(sp, "z"), GetStr(sp, "c"), GetInt(sp, "n", 1)});
+        }
         for (const auto& t : GetArr(s, "trucks")) {
             if (!t.is_object()) continue;
             st.trucks.push_back(StageTruck{GetStr(t, "m"), GetStr(t, "z"), GetStr(t, "t")});
