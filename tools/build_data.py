@@ -57,7 +57,7 @@ TYPE_MAP = {
     "ZonePropertyTrailerAttach": "trailer",
     "ZonePropertyWatchpoint": "watchpoint",
     "ZonePropertyGateway": "gateway",
-    "ZonePropertyGatewayOut": "gateway",
+    "ZonePropertyGatewayOut": "gateway_out",
     "ZonePropertyGatewayOutWinch": "gateway_winch",
     "ZonePropertyUpgradesGiver": "upgrade",
     "ZonePropertyRecovery": "recovery",
@@ -290,6 +290,7 @@ CARGO_SLOTS = {
     "CargoBags2": 1,
     "CargoBarrels": 1,
     "CargoBarrelsChemicals": 1,
+    "CargoBarrelsMasut": 1,
     "CargoBarrelsOil": 1,
     "CargoBigDrill": 5,
     "CargoBigbar": 5,
@@ -351,7 +352,7 @@ CARGO_SLOTS = {
     "CargoSoyabean": 1,
     "CargoStack": 1,
     "CargoStoneBlock": 2,
-    "CargoTelescope": 1,
+    "CargoTelescope": 5,
     "CargoTetrapod": 1,
     "CargoTransformer": 3,
     "CargoTrash": 2,
@@ -406,7 +407,7 @@ def extract_loads_crafts(props: dict) -> tuple[list[dict], list[dict]]:
 def classify_unlock_kind(props: dict) -> str:
     if "ZonePropertyGarageEntrance" in props or "ZonePropertyRecovery" in props:
         return "garage"
-    if "ZonePropertyGateway" in props or "ZonePropertyGatewayOut" in props:
+    if "ZonePropertyGateway" in props:
         return "gateway"
     if "ZonePropertyCargoLoading" in props:
         return "cargo"
@@ -424,18 +425,17 @@ def classify_unlock_kind(props: dict) -> str:
 
 
 def classify_infra_tag(qid: str, q: dict, unlocks: list[dict]) -> str:
-    for u in unlocks:
-        k = u.get("kind") or ""
-        if k == "garage":
-            return "UNLOCKS GARAGE"
-        if k == "gateway":
-            return "UNLOCKS GATEWAY"
-        if k in ("cargo", "craft"):
-            return "UNLOCKS SUPPLY"
-        if k == "fuel":
-            return "UNLOCKS FUEL"
-        if k == "repair":
-            return "UNLOCKS HUB"
+    kinds = {u.get("kind") or "" for u in unlocks}
+    if "garage" in kinds:
+        return "UNLOCKS GARAGE"
+    if "gateway" in kinds:
+        return "UNLOCKS GATEWAY"
+    if "cargo" in kinds or "craft" in kinds:
+        return "UNLOCKS SUPPLY"
+    if "fuel" in kinds:
+        return "UNLOCKS FUEL"
+    if "repair" in kinds:
+        return "UNLOCKS HUB"
     m = q.get("model")
     mtag = str(m.get("modelTag") or "").lower() if isinstance(m, dict) else ""
     text = f"{mtag} {qid.lower()}"
@@ -443,7 +443,6 @@ def classify_infra_tag(qid: str, q: dict, unlocks: list[dict]) -> str:
         return "BRIDGE"
     for kw in (
         "landslide",
-        "rock",
         "block",
         "blokage",
         "power_line",
@@ -456,6 +455,8 @@ def classify_infra_tag(qid: str, q: dict, unlocks: list[dict]) -> str:
     ):
         if kw in text:
             return "ROADBLOCK"
+    if re.search(r"rock(?!et)", text):
+        return "ROADBLOCK"
     return ""
 
 
@@ -564,16 +565,29 @@ def quest_summary(qid: str, q: dict, kind: str, default_level: str = "") -> dict
                     if zn:
                         actions.append({"m": m, "z": zn})
 
-        stages.append(
-            {
-                "zones": sorted(zs),
-                "desc": st.get("uiDesc") or "",
-                "deliveries": deliveries,
-                "trucks": trucks,
-                "visits": visits,
-                "actions": actions,
-            }
-        )
+        repairs = []
+        for rp in (st.get("repairTruck") or st.get("truckRepair") or []):
+            if not isinstance(rp, dict):
+                continue
+            gid = (rp.get("globalZoneDeliveryId") or {}).get("globalZoneId") or ""
+            m, zn = split_gid(gid, default_level) if gid else (default_level, "")
+            tid = str(rp.get("truckId") or "")
+            if zn:
+                zs.add(zn)
+            if zn or tid:
+                repairs.append({"m": m, "z": zn, "t": tid})
+
+        stage_obj = {
+            "zones": sorted(zs),
+            "desc": st.get("uiDesc") or "",
+            "deliveries": deliveries,
+            "trucks": trucks,
+            "visits": visits,
+            "actions": actions,
+        }
+        if repairs:
+            stage_obj["repairs"] = repairs
+        stages.append(stage_obj)
     giver = None
     tg = q.get("taskGiverZone")
     if isinstance(tg, dict):

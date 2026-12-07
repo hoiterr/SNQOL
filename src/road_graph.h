@@ -44,6 +44,9 @@ struct PolylineProximity {
     bool withinCorridor = false;
     float minDistanceMeters = 1e30f;
     float progressFraction = 0.0f;  // 0.0 = start of route, 1.0 = end of route
+    float nearestX = 0.0f;
+    float nearestZ = 0.0f;
+    float remainingMeters = 0.0f;
 };
 
 struct TerrainMemoStats {
@@ -102,7 +105,9 @@ private:
     struct TerrainCostLayer {
         uint64_t blockerMask = 0;
         std::vector<uint8_t> blockerIds;      // 0 = unblocked, 1..N = 1-based index into blockers_
-        std::vector<float> effectiveCosts;    // 0.0f = impassable, else baseCost + 45.0f if blocked
+        std::vector<float> effectiveCosts;    // soft cost mirror for public queries
+        std::vector<float> hardCosts;         // Pass 1: 0 inside core, +400 off-road pad
+        std::vector<float> softCosts;         // Pass 2: +60 inside core, +400 off-road pad
         std::vector<int32_t> activeBlockers;  // indices into blockers_ set in blockerMask
     };
 
@@ -117,8 +122,9 @@ private:
     float mapZ_ = 0.0f;
     float cellCostLut_[256]{};
     float edgeHalfScale_[8]{};
-    std::vector<uint8_t> cells_;      // row-major [iz * gridW_ + ix], 0=impassable, >=10 = cost * 10
-    std::vector<float> baseCosts_;    // pre-decoded float terrain cost per cell
+    std::vector<uint8_t> cells_;            // row-major [iz * gridW_ + ix], 0=impassable, >=10 = cost * 10
+    std::vector<float> baseCosts_;          // unscaled float terrain cost per cell
+    std::vector<float> searchBaseCosts_;    // A* search base costs (off-road >30 scaled 8.0x)
     std::vector<RoadBlocker> blockers_;
 
     struct SnapKey {

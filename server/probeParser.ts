@@ -68,13 +68,19 @@ export function parseProbeText(raw: string): ParsedProbeReport {
     if (lvlMatch && !levelId) levelId = lvlMatch[1];
 
     // Tracked quest
-    const questMatch = line.match(/tracked[_\s]?quest\s*[:=]\s*([A-Z0-9_]+)/i);
-    if (questMatch) trackedQuest = questMatch[1];
-
-    // Truck coordinates
-    const posMatch = line.match(
-      /(?:truck[_\s]?pos|player[_\s]?pos|position)\s*[:=]\s*\(?\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)?/i,
+    const questMatch = line.match(
+      /(?:tracked[_\s]?quest\s*[:=]\s*|\btracked\s*=\s*|\bTracked Objective Detail\s*\()([A-Za-z0-9_]+)/i,
     );
+    if (questMatch && questMatch[1].length > 1) trackedQuest = questMatch[1];
+
+    // Truck / Player coordinates (ignore SpawnedCargoData world object coords)
+    const posMatch = /^truck:/i.test(line)
+      ? line.match(
+          /\bpos\s*[:=]\s*\(?\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)?/i,
+        )
+      : line.match(
+          /(?:truck[_\s]?pos|player[_\s]?pos|position)\s*[:=]\s*\(?\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)?/i,
+        );
     if (posMatch) {
       truckPos = {
         x: Number(posMatch[1]),
@@ -83,25 +89,31 @@ export function parseProbeText(raw: string): ParsedProbeReport {
       };
     }
 
-    // SSL / Engine roots: SaveSystem, TrackedCtrl, GameSession, NetEntityMgr, ActiveTruck
-    const rootMatch = line.match(
-      /\b(SaveSystem|TrackedCtrl|TrackedObjectiveController|GameSession|MrNetEntityManager|MrNetEntityMgr|NetEntityMgr|ActiveTruck|WorldRoot)\b[^0-9a-fA-Fx]*(0x[0-9a-fA-F]+)(.*)/,
-    );
-    if (rootMatch) {
-      const name = rootMatch[1];
-      const addr = rootMatch[2];
-      const rest = (rootMatch[3] || '').trim().replace(/^[\s\-:|]+/, '');
-      const isNull = /^0x0+$/i.test(addr);
-      const isWarn = /stale|fail|missing|invalid|timeout/i.test(rest);
-      const entry: ProbeRootStatus = {
-        name,
-        address: addr,
-        status: isNull ? 'null' : isWarn ? 'warn' : 'ok',
-        detail: rest || (isNull ? 'Null pointer' : 'Resolved'),
-      };
-      if (!rootMap.has(name)) {
-        rootMap.set(name, entry);
-        roots.push(entry);
+    // SSL / Engine roots: skip poolOff lines so pool offsets don't shadow live pointers
+    if (!/^poolOff:/i.test(line)) {
+      const rootRe =
+        /\b(SaveSystem|TrackedCtrl|TrackedObjectiveController|GameSession|MrNetEntityManager|MrNetEntityMgr|NetEntityMgr|ActiveTruck|WorldRoot|SaveObject|ObjStorage)\b\s*[:=]\s*((?:0x)?[0-9a-fA-F]{8,16})(?:\s*\(([^)]*)\)|\s*\|\s*([^\r\n]+))?/g;
+      let rm: RegExpExecArray | null;
+      while ((rm = rootRe.exec(line)) !== null) {
+        const name = rm[1];
+        const rawAddr = rm[2];
+        const addr = /^0x/i.test(rawAddr) ? rawAddr : `0x${rawAddr}`;
+        const parenStatus = (rm[3] || '').trim();
+        const pipeTail = (rm[4] || '').trim().replace(/^[\s\-:|]+/, '');
+        const rest = parenStatus || pipeTail;
+        const isNull = /^0x0+$/i.test(addr);
+        const isWarn =
+          /^none$/i.test(parenStatus) || /stale|fail|missing|invalid|timeout/i.test(rest);
+        const entry: ProbeRootStatus = {
+          name,
+          address: addr,
+          status: isNull ? 'null' : isWarn ? 'warn' : 'ok',
+          detail: rest || (isNull ? 'Null pointer' : 'Resolved'),
+        };
+        if (!rootMap.has(name)) {
+          rootMap.set(name, entry);
+          roots.push(entry);
+        }
       }
     }
 
@@ -127,15 +139,22 @@ export function parseProbeText(raw: string): ParsedProbeReport {
       }
     }
 
-    // Cargo rows: CargoMetalPlanks ... packed/loose ... dist=4.2m ... (x, y, z)
+    // Cargo rows: supports both SAMPLE_PROBE_TEXT and live SpawnedCargoData / Carried lines
+    const isRealCargoLine =
+      /cls=SpawnedCargoData/i.test(line) || /\bminDist=/i.test(line) || !line.startsWith('[');
     const cargoMatch =
-      !line.startsWith('[') && !/TRUCK_CARGOES/i.test(line)
+      isRealCargoLine && !/TRUCK_CARGOES/i.test(line)
         ? line.match(/\b(Cargo[A-Z][A-Za-z0-9_]+)\b/)
         : null;
     if (cargoMatch) {
       const cargoId = cargoMatch[1];
-      const packed = /\bpacked\b|\bon[_\s]?truck\b|\battached\b/i.test(line) && !/\bloose\b|\bunpacked\b/i.test(line);
-      const distMatch = line.match(/(?:dist|d)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*m?/i);
+      const packedNum = line.match(/\bpacked\s*=\s*(\d+)/i);
+      const looseNum = line.match(/\bloose\s*=\s*(\d+)/i);
+      const packed = packedNum
+        ? Number(packedNum[1]) > 0
+        : /\bpacked\b|\bon[_\s]?truck\b|\battached\b/i.test(line) &&
+          !/\bloose\b|\bunpacked\b|\bslot=\(loose\)/i.test(line);
+      const distMatch = line.match(/(?:minDist|dist|d)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*m?/i);
       const distanceM = distMatch ? Number(distMatch[1]) : null;
       const coordMatch = line.match(
         /\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)/,
@@ -143,12 +162,17 @@ export function parseProbeText(raw: string): ParsedProbeReport {
       const coords = coordMatch
         ? { x: Number(coordMatch[1]), y: Number(coordMatch[2]), z: Number(coordMatch[3]) }
         : null;
-      const nearTruck = packed || (distanceM !== null ? distanceM <= 25 : /\bnear\b/i.test(line));
+      const nearTruck =
+        packed ||
+        (looseNum && Number(looseNum[1]) > 0) ||
+        (distanceM !== null ? distanceM <= 25 : /\bnear\b/i.test(line));
       const source = /net|slot\[8\]/i.test(line)
         ? 'MrNetEntityManager[8]'
-        : /save|ssl/i.test(line)
-          ? 'SaveSystem'
-          : 'WorldScan';
+        : /SpawnedCargoData|TruckCollision/i.test(line)
+          ? 'TruckCollisionController[30]'
+          : /save|ssl/i.test(line)
+            ? 'SaveSystem'
+            : 'WorldScan';
       cargos.push({ cargoId, packed, nearTruck, distanceM, coords, source });
     }
 

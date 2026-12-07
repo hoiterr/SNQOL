@@ -688,7 +688,7 @@ int main(int argc, char** argv) {
         assert(over.route.peakSlots > 1);
         bool anyOverpack = false;
         for (const RouteStop& st : over.route.stops) {
-            if (st.overpackUnits > 0) anyOverpack = true;
+            if (st.overpackSlots > 0) anyOverpack = true;
         }
         assert(anyOverpack);
 
@@ -1398,6 +1398,258 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Deterministic remote source & safe regional memo invalidation\n";
     }
 
+    // 7. Regression tests for Smart HUD v2 & logistics bug fixes:
+    // 7a. Partial-carry pickup must NOT auto-complete until full requirement is carried,
+    //     and remains LOADED monotonically after downstream dropoff clears truck bed.
+    {
+        LevelInfo lv;
+        lv.id = "level_partial";
+        lv.loaded = true;
+        lv.mapX = 1000.0f;
+        lv.mapZ = 1000.0f;
+        Zone wh;
+        wh.name = "Z_WH";
+        wh.x = 200.0f;
+        wh.z = 0.0f;
+        wh.typeMask = kZoneBitPickup;
+        wh.types = {"pickup"};
+        wh.loads.push_back(ZoneCargo{"CargoBricks", -1});
+        Zone dp;
+        dp.name = "Z_DP";
+        dp.x = 500.0f;
+        dp.z = 0.0f;
+        dp.typeMask = kZoneBitDropoff;
+        dp.types = {"dropoff"};
+        lv.zones = {wh, dp};
+        Quest q;
+        q.id = "Q_PARTIAL";
+        q.name = "Partial Carry Test";
+        q.kind = "task";
+        QuestStage st;
+        st.zones = {"Z_DP"};
+        st.deliveries.push_back(StageDelivery{lv.id, "Z_DP", "CargoBricks", 6});
+        q.stages.push_back(st);
+        lv.quests.push_back(q);
+        indexLevel(lv);
+
+        SaveState sv;
+        sv.valid = true;
+        sv.tracked = "Q_PARTIAL";
+        sv.trackedMap = lv.id;
+        sv.trackedMaps.insert(lv.id);
+        ObjectiveState os;
+        os.id = "Q_PARTIAL";
+        os.cargos.push_back(CargoNeed{lv.id, "Z_DP", "CargoBricks", 0, 6, 1});
+        sv.active.push_back(os);
+        sv.cargoTelemetryValid = true;
+        sv.carriedCargos["CargoBricks"] = CarriedCargo{"CargoBricks", 4, 0, 1.0f};
+        sv.totalCarriedUnits = 4;
+
+        GameState pGs;
+        pGs.valid = true;
+        pGs.levelId = lv.id;
+        pGs.position = {0.0f, 0.0f, 0.0f};
+        pGs.forward = {1.0f, 0.0f, 0.0f};
+        pGs.speedKmh = 20.0f;
+
+        const MapLogistics partialLogi = BuildMapLogistics(lv, pGs, sv, cfg, strings, {});
+        assert(partialLogi.route.active && partialLogi.route.stops.size() >= 2);
+        assert(partialLogi.route.stops[0].kind == RouteStopKind::Pickup);
+        assert(!partialLogi.route.stops[0].completed);
+        assert(partialLogi.route.stops[0].items[0].baselineCarried == 4);
+        assert(partialLogi.route.stops[0].items[0].count == 2);
+
+        const LockedPlan lp = CaptureLockedPlan(partialLogi, lv.id);
+        MapLogistics l4 = partialLogi;
+        ApplyLockedPlan(l4, lp, sv, nullptr, &lv, &strings);
+        assert(!l4.route.stops[0].completed);  // still carrying 4/6 -> must NOT auto-complete!
+
+        SaveState sv6 = sv;
+        sv6.carriedCargos["CargoBricks"].packedCount = 6;
+        sv6.totalCarriedUnits = 6;
+        MapLogistics l6 = l4;
+        ApplyLockedPlan(l6, lp, sv6, nullptr, &lv, &strings);
+        assert(l6.route.stops[0].completed);
+        assert(l6.route.stops[0].headline.rfind("LOADED @ ", 0) == 0);
+
+        SaveState svDelivered = sv6;
+        svDelivered.carriedCargos.clear();
+        svDelivered.totalCarriedUnits = 0;
+        svDelivered.active[0].cargos[0].cur = 6;
+        svDelivered.finished.insert("Q_PARTIAL");
+        MapLogistics lDone = l6;
+        ApplyLockedPlan(lDone, lp, svDelivered, nullptr, &lv, &strings);
+        assert(lDone.route.stops[0].completed);  // stays monotonically completed after delivery!
+        assert(lDone.route.stops[1].completed);
+        std::cout << "[PASS] Partial-carry pickup & monotonic locked stop completion\n";
+    }
+
+    // 7b. Mixed cargo + trailer stage, hitched trailer skips pickup, cross-map return gateway
+    {
+        LevelInfo home, sib;
+        home.id = "level_home";
+        home.loaded = true;
+        home.mapX = 1000.0f;
+        home.mapZ = 1000.0f;
+        Zone wh{"Z_WH", "wh", "WH", 100.0f, 0.0f, 10.0f, 10.0f, 1, kZoneBitPickup, {"pickup"}, {}, "", "", "", "", {ZoneCargo{"CargoBricks", -1}}, {}};
+        Zone dp{"Z_DP", "dp", "DP", 400.0f, 0.0f, 10.0f, 10.0f, 1, kZoneBitDropoff, {"dropoff"}, {}, "", "", "", "", {}, {}};
+        Zone gwHome{"GW_TO_SIB", "gw", "To Sib", -200.0f, 0.0f, 10.0f, 10.0f, 1, kZoneBitGateway, {"gateway"}, {}, "", "", "level_sib", "GW_TO_HOME", {}, {}};
+        home.zones = {wh, dp, gwHome};
+
+        sib.id = "level_sib";
+        sib.loaded = true;
+        sib.mapX = 1000.0f;
+        sib.mapZ = 1000.0f;
+        Zone gwSib{"GW_TO_HOME", "gw", "To Home", 200.0f, 0.0f, 10.0f, 10.0f, 1, kZoneBitGateway, {"gateway"}, {}, "", "", "level_home", "GW_TO_SIB", {}, {}};
+        sib.zones = {gwSib};
+
+        Quest q;
+        q.id = "Q_MIXED";
+        q.name = "Mixed Stage";
+        q.kind = "contract";
+        QuestStage st;
+        st.zones = {"Z_DP"};
+        st.deliveries.push_back(StageDelivery{home.id, "Z_DP", "CargoBricks", 1});
+        st.trucks.push_back(StageTruck{home.id, "Z_DP", "SERV_OIL_TRL"});
+        q.stages.push_back(st);
+        home.quests = {q};
+        sib.quests = {q};
+        indexLevel(home);
+        indexLevel(sib);
+
+        std::vector<WorldVehicleEntry> regionVehs = {
+            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", home.id, -50.0f, 80.0f, 0.0f, 0.0f},
+        };
+        SaveState sv;
+        sv.valid = true;
+        sv.tracked = "Q_MIXED";
+        sv.trackedMap = home.id;
+        sv.trackedMaps.insert(home.id);
+        ObjectiveState os;
+        os.id = "Q_MIXED";
+        os.map = home.id;
+        os.cargos.push_back(CargoNeed{home.id, "Z_DP", "CargoBricks", 0, 1, 1});
+        os.trucks.push_back(TruckNeed{home.id, "Z_DP", "SERV_OIL_TRL", false});
+        sv.active = {os};
+
+        GameState tGs;
+        tGs.valid = true;
+        tGs.levelId = home.id;
+        tGs.position = {0.0f, 0.0f, 0.0f};
+        tGs.forward = {1.0f, 0.0f, 0.0f};
+
+        const MapLogistics mixedLogi =
+            BuildMapLogistics(home, tGs, sv, cfg, strings, {home, sib}, nullptr, &regionVehs, &regionVehs);
+        bool hasCargoPk = false, hasVehPk = false;
+        for (const RouteStop& s : mixedLogi.route.stops) {
+            if (s.kind == RouteStopKind::Pickup && s.zoneId == "Z_WH") hasCargoPk = true;
+            if (s.kind == RouteStopKind::Pickup && s.zoneId == "__veh_SERV_OIL_TRL") hasVehPk = true;
+        }
+        assert(hasCargoPk && hasVehPk);  // mixed stage emits BOTH cargo + trailer pickup!
+
+        SaveState hitchedSv = sv;
+        hitchedSv.attachedTrailerName = "trailer_oil_maint";
+        const MapLogistics hitchedLogi =
+            BuildMapLogistics(home, tGs, hitchedSv, cfg, strings, {home, sib}, nullptr, &regionVehs, &regionVehs);
+        for (const RouteStop& s : hitchedLogi.route.stops) {
+            assert(!(s.kind == RouteStopKind::Pickup && s.zoneId == "__veh_SERV_OIL_TRL" && !s.completed));
+        }
+
+        // Cross-map: trailer lives on sibling map, player is on sibling map -> routes to trailer then return gateway!
+        std::vector<WorldVehicleEntry> sibVehs = {
+            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", sib.id, -50.0f, 80.0f, 0.0f, 0.0f},
+        };
+        GameState sibGs = tGs;
+        sibGs.levelId = sib.id;
+        const MapLogistics crossLogi =
+            BuildMapLogistics(sib, sibGs, sv, cfg, strings, {home, sib}, nullptr, &sibVehs, &sibVehs);
+        assert(crossLogi.route.active && crossLogi.route.stops.size() >= 2);
+        assert(crossLogi.route.stops[0].zoneId == "__veh_SERV_OIL_TRL");
+        assert(crossLogi.route.stops[1].zoneId == "GW_TO_HOME");
+        std::cout << "[PASS] Mixed cargo+trailer stage, hitched trailer skip, & cross-map return gateway\n";
+    }
+
+    // 7c. Lock mismatch, trailer detach shrink warning, delivery-only QuickWins, off-route spatial refresh
+    {
+        LockedPlan lp;
+        lp.valid = true;
+        lp.levelId = pedro.id;
+        lp.trackedQuestId = "Q_ORIG";
+        lp.trackedTitle = "Original Contract";
+        lp.lockCapacitySlots = 6;
+        lp.lockTrailerAttached = true;
+        lp.tracked.hasTracked = true;
+        lp.tracked.questId = "Q_ORIG";
+        lp.tracked.title = "Original Contract";
+        TrackedCargoRow cr;
+        cr.cargoId = "CargoBricks";
+        cr.cargoName = "Bricks";
+        cr.cur = 0;
+        cr.aim = 4;
+        cr.slots = 1;
+        lp.tracked.cargoRows.push_back(cr);
+        RouteStop dp;
+        dp.kind = RouteStopKind::Dropoff;
+        dp.zoneId = "Z_DROP";
+        dp.zoneName = "Factory";
+        dp.x = 300.0f;
+        dp.z = 0.0f;
+        dp.legPoints = {{0.0f, 0.0f}, {300.0f, 0.0f}};
+        dp.items.push_back(RouteStopItem{"CargoBricks", "Bricks", 4, 0, 4, false, "Q_ORIG", "Original Contract", true, ""});
+        lp.route.active = true;
+        lp.route.stops.push_back(dp);
+
+        SaveState detachSv;
+        detachSv.valid = true;
+        detachSv.tracked = "Q_OTHER";
+        detachSv.cargoCapacityValid = true;
+        detachSv.truckCargoCapacity = 2;
+        detachSv.trailerCargoCapacity = 0;
+        detachSv.trailerAttached = false;
+
+        MapLogistics lDet;
+        ApplyLockedPlan(lDet, lp, detachSv, nullptr, &pedro, &strings);
+        assert(lDet.tracked.lockedContractMismatch);
+        assert(lDet.route.capacityShrankWhileLocked);
+        assert(!lDet.route.capacityNotice.empty());
+
+        GameState offGs;
+        offGs.valid = true;
+        offGs.position = {100.0f, 0.0f, 150.0f};  // 150m perpendicular off the road polyline
+        offGs.forward = {1.0f, 0.0f, 0.0f};
+        RefreshLogisticsSpatial(lDet, offGs, cfg);
+        assert(lDet.route.isOffRoute);
+        assert(std::fabs(lDet.route.offRouteMeters - 150.0f) < 1.0f);
+        assert(std::fabs(lDet.route.backToRouteX - 100.0f) < 1.0f);
+        assert(std::fabs(lDet.route.backToRouteZ - 0.0f) < 1.0f);
+        std::cout << "[PASS] Lock contract mismatch, trailer detach warning, & off-route proximity\n";
+    }
+
+    // 7d. ObservePackedCargo (last-unit pendingDrop, dGain, base==0 unpack) & stationary HeldCargoTracker
+    {
+        PackedCargoTracker pt;
+        auto t0 = std::chrono::steady_clock::now();
+        ObservePackedCargo(pt, "lvl", {}, {}, nullptr, t0);  // base == 0 for Bricks
+        ObservePackedCargo(pt, "lvl", {{"CargoBricks", 1}}, {}, nullptr, t0 + std::chrono::seconds(1));
+        ObservePackedCargo(pt, "lvl", {}, {}, nullptr, t0 + std::chrono::seconds(2));
+        // Confirm after kPackedDropConfirmSeconds + 0.2s even though world & tracker.world are both 0!
+        ObservePackedCargo(pt, "lvl", {}, {}, nullptr, t0 + std::chrono::seconds(5));
+        assert(pt.onTruck.count("CargoBricks") && pt.onTruck["CargoBricks"] == 1);
+        // Unpack when base == 0 must clear onTruck back to 0:
+        ObservePackedCargo(pt, "lvl", {{"CargoBricks", 1}}, {}, nullptr, t0 + std::chrono::seconds(6));
+        assert(pt.onTruck.count("CargoBricks") == 0);
+
+        HeldCargoTracker ht;
+        ht.Update({{"CargoBeams", 2}}, {}, {}, 0.0f, 1.0);
+        std::string hDet;
+        ht.Update({{"CargoBeams", 1}}, {}, {}, 0.0f, 2.0, &hDet);  // stationary despawn: ignored
+        assert(!ht.Held().count("CargoBeams") || ht.Held().at("CargoBeams") == 0);
+        ht.Update({{"CargoBeams", 2}}, {}, {}, 0.0f, 3.0);
+        ht.Update({{"CargoBeams", 1}}, {}, {}, 12.0f, 4.0, &hDet);  // moving lift: inferred hold
+        assert(ht.Held().count("CargoBeams") && ht.Held().at("CargoBeams") == 1);
+        std::cout << "[PASS] PackedCargoTracker (pendingDrop + base=0 unpack) & HeldCargoTracker\n";
+    }
+
     // Initialize ImGui
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1708,6 +1960,44 @@ int main(int argc, char** argv) {
     CropSave(fbWvBottom, 1520, 440, 1920, 1080, artDir / "wv_v2_br.png");
     std::cout << "[PASS] Supply dedup, Quick Wins (#1=" << logiWv.quickWins[0].questTitle
               << "), and bottom-right minimap checks\n";
+
+    // 6. Tier 1 (Driving), Tier 2 (Stopped), & 1440p DPI captures
+    {
+        GameState gsDrive = gs;
+        gsDrive.speedKmh = 28.0f;
+        Config cfgTier = cfg;
+        cfgTier.minimapCorner = 0;  // standard top-right minimap for clear bottom-left HUD check
+        ImageRGBA fbDrive = renderScene(gsDrive, onboardShot, cfgTier, pedro, pedroMap,
+                                        alaskaSiblings, snowBg,
+                                        artDir / "hud_v2_driving_1080.png", false, false,
+                                        &pedroVehicles);
+        assert(fs::file_size(artDir / "hud_v2_driving_1080.png") > 4096);
+
+        // Stopped at 0 km/h: exercise 1.5s dwell to auto-open Tier 2 planning drawer
+        io.DeltaTime = 0.25f;
+        GameState gsStop = gs;
+        gsStop.speedKmh = 0.0f;
+        for (int f = 0; f < 7; ++f) {
+            ImGui::NewFrame();
+            DrawOverlay(gsStop, pedroSave, cfgTier, &pedro, kMapTexId, strings, fonts,
+                        alaskaSiblings, nullptr, nullptr, nullptr, &pedroVehicles);
+            ImGui::Render();
+        }
+        renderScene(gsStop, pedroSave, cfgTier, pedro, pedroMap, alaskaSiblings, snowBg,
+                    artDir / "hud_v2_stopped_1080.png", false, false, &pedroVehicles);
+        io.DeltaTime = 1.0f / 60.0f;
+        assert(fs::file_size(artDir / "hud_v2_stopped_1080.png") > 4096);
+
+        // 1440p render verification
+        ImageRGBA bg1440{2560, 1440, std::vector<uint8_t>(2560u * 1440u * 4u, 24u)};
+        io.DisplaySize = ImVec2(2560.0f, 1440.0f);
+        renderScene(gsDrive, onboardShot, cfgTier, pedro, pedroMap, alaskaSiblings, bg1440,
+                    artDir / "hud_v2_1440.png", false, false, &pedroVehicles);
+        assert(fs::file_size(artDir / "hud_v2_1440.png") > 4096);
+        io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        std::cout << "[PASS] Tier 1 driving (1080p), Tier 2 stopped (1080p), & 1440p PNG captures\n";
+    }
 
     ImGui::DestroyContext();
     return 0;

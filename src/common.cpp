@@ -114,7 +114,7 @@ bool ParseBool(const std::string& s, bool fallback) {
 
 int ParseInt(const std::string& s, int fallback) {
     try {
-        return std::stoi(Trim(s));
+        return std::stoi(Trim(s), nullptr, 0);
     } catch (...) {
         return fallback;
     }
@@ -204,8 +204,8 @@ Config LoadConfig(const std::wstring& dir) {
         else if (key == "hotkeytogglequest") cfg.hotkeyToggleQuest = ParseInt(value, cfg.hotkeyToggleQuest);
         else if (key == "hotkeytogglenearby") cfg.hotkeyToggleNearby = ParseInt(value, cfg.hotkeyToggleNearby);
         else if (key == "hotkeytoggleboard") cfg.hotkeyToggleBoard = ParseInt(value, cfg.hotkeyToggleBoard);
-        else if (key == "hotkeyboardprevtab") cfg.hotkeyBoardPrevTab = ParseInt(value, cfg.hotkeyBoardPrevTab);
-        else if (key == "hotkeyboardnexttab") cfg.hotkeyBoardNextTab = ParseInt(value, cfg.hotkeyBoardNextTab);
+        else if (key == "hotkeyboardprevtab" || key == "hotkey_board_prev_tab") cfg.hotkeyBoardPrevTab = ParseInt(value, cfg.hotkeyBoardPrevTab);
+        else if (key == "hotkeyboardnexttab" || key == "hotkey_board_next_tab") cfg.hotkeyBoardNextTab = ParseInt(value, cfg.hotkeyBoardNextTab);
         else if (key == "hotkeycyclepreset") cfg.hotkeyCyclePreset = ParseInt(value, cfg.hotkeyCyclePreset);
         else if (key == "hotkeycyclecorner") cfg.hotkeyCycleCorner = ParseInt(value, cfg.hotkeyCycleCorner);
         else if (key == "hotkeycyclezoom") cfg.hotkeyCycleZoom = ParseInt(value, cfg.hotkeyCycleZoom);

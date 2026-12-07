@@ -4,6 +4,7 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <functional>
 #include <set>
@@ -229,8 +230,13 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
 
             auto findVehicleById = [&](const std::string& truckId) -> const WorldVehicleEntry* {
                 if (!rawVehicles || truckId.empty()) return nullptr;
+                auto lowerAscii = [](std::string s) {
+                    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    return s;
+                };
+                const std::string want = lowerAscii(truckId);
                 for (const WorldVehicleEntry& v : *rawVehicles) {
-                    if (v.id == truckId) return &v;
+                    if (v.id == truckId || (!v.task.empty() && lowerAscii(v.task) == want)) return &v;
                 }
                 return nullptr;
             };

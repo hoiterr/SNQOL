@@ -137,6 +137,26 @@ uint64_t ComputeSaveFingerprint(const SaveState& s) {
         h = HashU64(HashU64(h, wpXor), upgXor);
     }
 
+    h = HashU64(h, static_cast<uint64_t>(s.truckCargoCapacity));
+    h = HashU64(h, static_cast<uint64_t>(s.trailerCargoCapacity));
+    h = HashU64(h, s.trailerAttached ? 1ULL : 0ULL);
+    h = HashU64(h, s.cargoCapacityValid ? 1ULL : 0ULL);
+    h = HashU64(h, s.cargoTelemetryRead ? 1ULL : 0ULL);
+    h = HashU64(h, static_cast<uint64_t>(s.packedSlotWidth));
+    h = HashU64(h, s.hasLiveTrailerPtr ? 1ULL : 0ULL);
+    h = HashStr(h, s.attachedTrailerName);
+    h = HashU64(h, static_cast<uint64_t>(s.liveCurrStageIdx));
+    h = HashStr(h, s.liveCurrObjId);
+    h = HashU64(h, s.liveObjectivePositions.size());
+    uint64_t lpXor = 0, lpSum = 0;
+    for (const auto& [oid, pos] : s.liveObjectivePositions) {
+        uint64_t lh = HashStr(1469598103934665603ULL, oid);
+        lh = HashU64(lh, static_cast<uint64_t>(std::lround(pos.x)));
+        lh = HashU64(lh, static_cast<uint64_t>(std::lround(pos.z)));
+        lpXor ^= lh;
+        lpSum += lh;
+    }
+    h = HashU64(HashU64(h, lpXor), lpSum);
     h = HashU64(h, static_cast<uint64_t>(s.totalCarriedUnits));
     h = HashU64(h, static_cast<uint64_t>(s.totalLooseUnits));
     uint64_t carriedXor = 0, carriedSum = 0;
@@ -183,12 +203,25 @@ void WorkerThread() {
     while (g_running.load(std::memory_order_relaxed)) {
         RefreshGame(gs);
 
+        // Resolve live level BEFORE ReadLiveSave so gateway transitions immediately feed the
+        // matching levelId into ReadLiveSpawnedCargos / ObservePackedCargo.
+        constexpr uint64_t kHalfSecFileTime = 5'000'000ULL;
+        std::string preLiveLevel;
+        if (gs.buildOk && gs.base != 0 && ReadLiveLevel(gs.base, preLiveLevel) &&
+            g_data.knownLevels().count(preLiveLevel)) {
+            gs.levelId = preLiveLevel;
+        }
+
         const auto now = std::chrono::steady_clock::now();
 
-        // Primary path: live in-memory SSL VM mission/save state (10 Hz, zero disk I/O).
+        // Primary path: live in-memory SSL VM mission/save state (1 Hz while driving, 4 Hz
+        // while stopped/loading, zero disk I/O).
+        const auto liveInterval =
+            (gs.speedKmh > 5.0f && wasLive) ? std::chrono::milliseconds(1000)
+                                            : std::chrono::milliseconds(250);
         bool liveOk = false;
         if (gs.buildOk && gs.base != 0 &&
-            (now - lastLivePoll >= std::chrono::milliseconds(100) || pendingCtrlRescan)) {
+            (now - lastLivePoll >= liveInterval || pendingCtrlRescan)) {
             lastLivePoll = now;
             const bool rescan = pendingCtrlRescan;
             pendingCtrlRescan = false;
@@ -200,7 +233,10 @@ void WorkerThread() {
                 lastHadLiveWaypoints = hasLiveWaypoints;
                 saveOk = true;
                 activeSlot = fresh.slotIndex;
-                saveLevel = fresh.lastLevel;
+                if (fresh.lastLevel != saveLevel) {
+                    diskWaypoints.clear();
+                    saveLevel = fresh.lastLevel;
+                }
                 if (hasLiveWaypoints && !diskWaypoints.empty()) {
                     fresh.waypoints = diskWaypoints;
                 }
@@ -303,10 +339,10 @@ void WorkerThread() {
         }
 
         // Preferred: the live level id in combine::GAME_LOGIC (exact, no lag).
-        constexpr uint64_t kHalfSecFileTime = 5'000'000ULL;
-        std::string liveLevel;
+        std::string liveLevel = preLiveLevel;
         std::string hint;
-        if (gs.buildOk && ReadLiveLevel(gs.base, liveLevel)) hint = liveLevel;
+        if (!liveLevel.empty()) hint = liveLevel;
+        else if (gs.buildOk && ReadLiveLevel(gs.base, liveLevel)) hint = liveLevel;
         else if (stampOk && (!saveOk || levelStamp > saveStamp + kHalfSecFileTime)) hint = stampLevel;
         else if (saveOk) hint = saveLevel;
 
@@ -348,6 +384,8 @@ void WorkerThread() {
     }
 }
 
+std::thread g_workerThread;
+
 DWORD WINAPI InitThread(LPVOID self) {
     g_modDir = ModuleDir(static_cast<HMODULE>(self));
     LogInit(g_modDir);
@@ -375,19 +413,23 @@ DWORD WINAPI InitThread(LPVOID self) {
         Log("overlay: installation failed; the mod will not draw");
     }
 
-    std::thread(WorkerThread).detach();
+    g_workerThread = std::thread(WorkerThread);
     return 0;
 }
 
 }  // namespace
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         HANDLE thread = CreateThread(nullptr, 0, InitThread, instance, 0, nullptr);
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false, std::memory_order_relaxed);
+        if (g_workerThread.joinable()) {
+            if (reserved == nullptr) g_workerThread.join();
+            else g_workerThread.detach();
+        }
     }
     return TRUE;
 }

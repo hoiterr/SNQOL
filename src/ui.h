@@ -38,4 +38,4 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
                  RoutePlannerState* planner = nullptr, OverlayFeedback* feedback = nullptr,
                  const UiToast* toast = nullptr,
                  const std::vector<WorldVehicleEntry>* worldVehicles = nullptr,
-                 const MapLogistics* precomputedLogi = nullptr);
+                 const MapLogistics* precomputedLogi = nullptr, int boardPage = 0);

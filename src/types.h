@@ -62,7 +62,7 @@ struct Config {
     float minimapMargin = 18.0f;
     float topClearance = 28.0f;  // minimum top margin so top-edge HUD/FPS bars stay clear
     float bottomClearance = 400.0f;  // raises right-side minimap to middle-bottom above Handbrake/Gearbox HUD
-    bool showPositionCoords = true;
+    bool showPositionCoords = false;
     bool showWaypoints = true;
     float waypointScale = 100.0f;  // save waypoint units -> metres (calibratable)
     bool smoothHeading = true;
@@ -349,7 +349,13 @@ struct SaveState {
     bool trailerAttached = false;
     bool cargoCapacityValid = false;
     bool cargoTelemetryRead = false;  // slot views were read, even when empty/unresolved
-    int packedSlotWidth = 0;          // summed CargoSlotView.cargoWidth of packed slots
+    int packedSlotWidth = 0;          // summed slot width units of occupied HUD cargo slots
+    std::string attachedTrailerName;  // GameSession[37] TrailerStatController[4]
+    bool hasLiveTrailerPtr = false;   // GameSession[22] IngameMarkersProvider[14] != 0
+    int liveCurrStageIdx = -1;        // GameSession[22] IngameMarkersProvider[19]
+    std::string liveCurrObjId;        // GameSession[22] IngameMarkersProvider[20]
+    std::unordered_map<std::string, Vec3> liveObjectivePositions;          // IngameMarkersProvider[18]
+    std::unordered_map<std::string, std::string> liveObjectiveTruckLevels; // ObjectiveTruckResolver[4..5]
     // Inline maps used by disk saves & unit test fixtures; live 10 Hz polls populate `slowData`
     // once per second to avoid deep-copying 500+ stock entries every 100 ms.
     std::unordered_map<std::string, std::unordered_map<std::string, int>> cargoStock;

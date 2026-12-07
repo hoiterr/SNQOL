@@ -14,7 +14,10 @@ constexpr int kDz[8] = {0, 0, -1, 1, -1, -1, 1, 1};
 constexpr float kMult[8] = {1.0f,        1.0f,        1.0f,        1.0f,
                             1.41421356f, 1.41421356f, 1.41421356f, 1.41421356f};
 constexpr float kDiagDelta = 0.41421356f;
-constexpr float kBlockerPenalty = 45.0f;
+constexpr float kOffroadScale = 2.0f;
+constexpr float kBlockerPadMeters = 36.0f;
+constexpr float kBlockerCoreSoftPenalty = 60.0f;
+constexpr float kBlockerOffroadPadPenalty = 400.0f;
 constexpr size_t kMaxMemoCostLayers = 16;
 constexpr size_t kMaxSnapMemoEntries = 4096;
 
@@ -144,6 +147,7 @@ void RoadNavGrid::Clear() {
     mapZ_ = 0.0f;
     cells_.clear();
     baseCosts_.clear();
+    searchBaseCosts_.clear();
     blockers_.clear();
     ClearMemoCaches();
 }
@@ -172,7 +176,7 @@ TerrainMemoStats RoadNavGrid::GetMemoStats() const {
 
 bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
     Clear();
-    if (!data || size < 28) return false;
+    if (!data || size < 30) return false;
     if (std::memcmp(data, "RNAV", 4) != 0) return false;
 
     size_t off = 4;
@@ -254,8 +258,11 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
         edgeHalfScale_[d] = 0.5f * kMult[d] * cellMeters_;
     }
     baseCosts_.resize(totalCells);
+    searchBaseCosts_.resize(totalCells);
     for (size_t i = 0; i < totalCells; ++i) {
-        baseCosts_[i] = cellCostLut_[cells_[i]];
+        const float bc = cellCostLut_[cells_[i]];
+        baseCosts_[i] = bc;
+        searchBaseCosts_[i] = (cells_[i] > 30) ? (bc * kOffroadScale) : bc;
     }
 
     loaded_ = true;
@@ -334,11 +341,14 @@ std::shared_ptr<const RoadNavGrid::TerrainCostLayer> RoadNavGrid::GetOrBuildCost
 
     layerMisses_.fetch_add(1, std::memory_order_relaxed);
 
-    const size_t total = baseCosts_.size();
+    const size_t total = searchBaseCosts_.size();
     auto layer = std::make_shared<TerrainCostLayer>();
     layer->blockerMask = blockerMask;
     layer->blockerIds.assign(total, 0);
-    layer->effectiveCosts = baseCosts_;
+    layer->hardCosts = searchBaseCosts_;
+    layer->softCosts = searchBaseCosts_;
+    layer->effectiveCosts = searchBaseCosts_;
+    std::vector<uint8_t> offroadPadded(total, 0);
 
     const size_t limit = std::min<size_t>(blockers_.size(), 64);
     for (size_t i = 0; i < limit; ++i) {
@@ -347,8 +357,10 @@ std::shared_ptr<const RoadNavGrid::TerrainCostLayer> RoadNavGrid::GetOrBuildCost
         const RoadBlocker& rb = blockers_[i];
         int cx = 0, cz = 0;
         WorldToCell(rb.x, rb.z, cx, cz);
-        const int cr = std::max(2, static_cast<int>(std::ceil(rb.radius * invCellMeters_)));
+        const float padRadius = rb.radius + kBlockerPadMeters;
+        const int cr = std::max(2, static_cast<int>(std::ceil(padRadius * invCellMeters_)));
         const float rSq = rb.radius * rb.radius;
+        const float padSq = padRadius * padRadius;
         const uint8_t tag = static_cast<uint8_t>(std::min<size_t>(254, i + 1));
 
         for (int dz = -cr; dz <= cr; ++dz) {
@@ -361,13 +373,26 @@ std::shared_ptr<const RoadNavGrid::TerrainCostLayer> RoadNavGrid::GetOrBuildCost
                 const Vec2 wp = CellToWorld(nx, nz);
                 const float ex = wp.x - rb.x;
                 const float ez = wp.z - rb.z;
-                if (ex * ex + ez * ez <= rSq) {
-                    const size_t cellIdx = rowBase + static_cast<size_t>(nx);
+                const float dSq = ex * ex + ez * ez;
+                if (dSq > padSq) continue;
+                const size_t cellIdx = rowBase + static_cast<size_t>(nx);
+                if (dSq <= rSq) {
                     if (layer->blockerIds[cellIdx] == 0) {
                         layer->blockerIds[cellIdx] = tag;
-                        if (layer->effectiveCosts[cellIdx] > 0.0f) {
-                            layer->effectiveCosts[cellIdx] += kBlockerPenalty;
-                        }
+                    }
+                    layer->hardCosts[cellIdx] = 0.0f;
+                    if (layer->softCosts[cellIdx] > 0.0f) {
+                        layer->softCosts[cellIdx] += kBlockerCoreSoftPenalty;
+                        layer->effectiveCosts[cellIdx] = layer->softCosts[cellIdx];
+                    }
+                } else if (cells_[cellIdx] > 30 && offroadPadded[cellIdx] == 0) {
+                    offroadPadded[cellIdx] = 1;
+                    if (layer->hardCosts[cellIdx] > 0.0f) {
+                        layer->hardCosts[cellIdx] += kBlockerOffroadPadPenalty;
+                    }
+                    if (layer->softCosts[cellIdx] > 0.0f) {
+                        layer->softCosts[cellIdx] += kBlockerOffroadPadPenalty;
+                        layer->effectiveCosts[cellIdx] = layer->softCosts[cellIdx];
                     }
                 }
             }
@@ -410,16 +435,21 @@ float RoadNavGrid::SampleEffectiveCostAt(float wx, float wz, uint64_t blockerMas
 
 bool RoadNavGrid::SnapToPassable(int& ix, int& iz, const TerrainCostLayer* layer) const {
     const uint8_t* blockerIds = layer ? layer->blockerIds.data() : nullptr;
-    auto passable = [&](int x, int z) -> bool {
+    auto isRoadCell = [&](int x, int z) -> bool {
         if (x < 0 || x >= gridW_ || z < 0 || z >= gridH_) return false;
         const size_t idx = static_cast<size_t>(z) * gridW_ + static_cast<size_t>(x);
-        // Road-only routing: snap to the nearest road/trail cell, never to off-road
-        // terrain. Cells above 30 are offroad (>= 10.0x) and are rejected by the A*.
         if (cells_[idx] == 0 || cells_[idx] > 30) return false;
         if (blockerIds && blockerIds[idx] != 0) return false;
         return true;
     };
-    if (passable(ix, iz)) return true;
+    auto isAnyPassable = [&](int x, int z) -> bool {
+        if (x < 0 || x >= gridW_ || z < 0 || z >= gridH_) return false;
+        const size_t idx = static_cast<size_t>(z) * gridW_ + static_cast<size_t>(x);
+        if (cells_[idx] == 0) return false;
+        if (blockerIds && blockerIds[idx] != 0) return false;
+        return true;
+    };
+    if (isRoadCell(ix, iz)) return true;
 
     const uint32_t rawCell =
         static_cast<uint32_t>(iz) * static_cast<uint32_t>(gridW_) + static_cast<uint32_t>(ix);
@@ -437,6 +467,7 @@ bool RoadNavGrid::SnapToPassable(int& ix, int& iz, const TerrainCostLayer* layer
     snapMisses_.fetch_add(1, std::memory_order_relaxed);
 
     int32_t resolved = -1;
+    // Pass 1: snap to nearest road/trail within 12 cells (48m)
     for (int r = 1; r <= 12; ++r) {
         int bestX = -1, bestZ = -1;
         float bestCost = 1e30f;
@@ -445,7 +476,7 @@ bool RoadNavGrid::SnapToPassable(int& ix, int& iz, const TerrainCostLayer* layer
                 if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
                 const int nx = ix + dx;
                 const int nz = iz + dz;
-                if (!passable(nx, nz)) continue;
+                if (!isRoadCell(nx, nz)) continue;
                 const float c =
                     static_cast<float>(cells_[static_cast<size_t>(nz) * gridW_ + nx]) +
                     std::hypot(static_cast<float>(dx), static_cast<float>(dz));
@@ -461,6 +492,35 @@ bool RoadNavGrid::SnapToPassable(int& ix, int& iz, const TerrainCostLayer* layer
             ix = bestX;
             iz = bestZ;
             break;
+        }
+    }
+    // Pass 2: off-road fallback when endpoint lies beyond 48m from any road
+    if (resolved < 0) {
+        for (int r = 0; r <= 18; ++r) {
+            int bestX = -1, bestZ = -1;
+            float bestCost = 1e30f;
+            for (int dz = -r; dz <= r; ++dz) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                    const int nx = ix + dx;
+                    const int nz = iz + dz;
+                    if (!isAnyPassable(nx, nz)) continue;
+                    const float c =
+                        static_cast<float>(cells_[static_cast<size_t>(nz) * gridW_ + nx]) +
+                        std::hypot(static_cast<float>(dx), static_cast<float>(dz));
+                    if (c < bestCost) {
+                        bestCost = c;
+                        bestX = nx;
+                        bestZ = nz;
+                    }
+                }
+            }
+            if (bestX >= 0) {
+                resolved = bestZ * gridW_ + bestX;
+                ix = bestX;
+                iz = bestZ;
+                break;
+            }
         }
     }
 
@@ -493,16 +553,16 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
 
     thread_local AStarScratch s_scratch;
 
-    auto runAStar = [&](const TerrainCostLayer* activeLayer, std::vector<int32_t>& outCells,
-                        float& outWeighted, uint8_t* hitBlockerId,
-                        const TerrainCostLayer* detectHitLayer,
+    auto runAStar = [&](const float* costGrid, const TerrainCostLayer* snapLayer,
+                        std::vector<int32_t>& outCells, float& outWeighted,
+                        uint8_t* hitBlockerId, const TerrainCostLayer* detectHitLayer,
                         float costCutoff = 1e30f) -> bool {
         outCells.clear();
         outWeighted = 0.0f;
         int sx = 0, sz = 0, gx = 0, gz = 0;
         WorldToCell(startX, startZ, sx, sz);
         WorldToCell(goalX, goalZ, gx, gz);
-        if (!SnapToPassable(sx, sz, activeLayer) || !SnapToPassable(gx, gz, activeLayer)) {
+        if (!SnapToPassable(sx, sz, snapLayer) || !SnapToPassable(gx, gz, snapLayer)) {
             return false;
         }
 
@@ -519,8 +579,6 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
         uint32_t* __restrict seen = s_scratch.seenStamp.data();
         float* __restrict gScore = s_scratch.gScore.data();
         int32_t* __restrict parent = s_scratch.parent.data();
-        const float* __restrict costGrid =
-            activeLayer ? activeLayer->effectiveCosts.data() : baseCosts_.data();
         auto& open = s_scratch.openHeap;
         constexpr AStarNodeGreater kCmp{};
 
@@ -575,10 +633,12 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
                     static_cast<size_t>(nz) * static_cast<size_t>(w) + static_cast<size_t>(nx);
                 const float cNext = costGrid[nIdx];
                 if (cNext <= 0.0f) continue;
-                // The route line is a driving instruction, not a straight-line estimate:
-                // never cut across off-road terrain. .rnav encodes roads/trails at <= 30
-                // (10 = paved, 14 = dirt, 20-26 = trail) and offroad at >= 100.
-                if (cNext > 30.0f) continue;
+                // Prevent diagonal corner cutting across impassable / blocked walls.
+                if (dir >= 4 &&
+                    (costGrid[static_cast<size_t>(cz) * w + static_cast<size_t>(nx)] <= 0.0f ||
+                     costGrid[static_cast<size_t>(nz) * w + static_cast<size_t>(cx)] <= 0.0f)) {
+                    continue;
+                }
 
                 const float candG = gCur + (cCur + cNext) * edgeHalfScale_[dir];
                 if (seen[nIdx] != curStamp || candG < gScore[nIdx]) {
@@ -613,8 +673,13 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
 
     std::vector<int32_t> pathCells;
     float weightedCost = 0.0f;
-    if (!runAStar(costLayer.get(), pathCells, weightedCost, nullptr, nullptr)) {
-        return res;
+    const float* pass1Grid = costLayer ? costLayer->hardCosts.data() : searchBaseCosts_.data();
+    if (!runAStar(pass1Grid, costLayer.get(), pathCells, weightedCost, nullptr, nullptr)) {
+        if (!costLayer ||
+            !runAStar(costLayer->softCosts.data(), costLayer.get(), pathCells, weightedCost,
+                      nullptr, nullptr)) {
+            return res;
+        }
     }
 
     // Triangle-inequality blocker ellipse culling + admissible branch-and-bound cutoff:
@@ -627,7 +692,7 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
             const RoadBlocker& rb = blockers_[static_cast<size_t>(bi)];
             const float minViaBlocker = Dist2D(startX - rb.x, startZ - rb.z) +
                                         Dist2D(goalX - rb.x, goalZ - rb.z) -
-                                        (rb.radius * 2.0f + 24.0f);
+                                        (rb.radius * 2.0f + 120.0f);
             if (minViaBlocker + 35.0f < weightedCost) {
                 blockerInEllipse = true;
                 break;
@@ -640,8 +705,8 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
             float unblockedWeighted = 0.0f;
             uint8_t hitTag = 0;
             const float unblockedCutoff = weightedCost - 35.0f;
-            if (runAStar(nullptr, unblockedCells, unblockedWeighted, &hitTag, costLayer.get(),
-                         unblockedCutoff) &&
+            if (runAStar(searchBaseCosts_.data(), nullptr, unblockedCells, unblockedWeighted,
+                         &hitTag, costLayer.get(), unblockedCutoff) &&
                 hitTag > 0 && weightedCost > unblockedWeighted + 35.0f &&
                 static_cast<size_t>(hitTag - 1) < blockers_.size()) {
                 res.detouredAroundBlocker = true;
@@ -662,11 +727,11 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
         const int ix = idx % gridW_;
         const int iz = idx / gridW_;
         const Vec2 wp = CellToWorld(ix, iz);
-        if (cells_[static_cast<size_t>(idx)] <= 26) ++roadCellHits;
+        if (cells_[static_cast<size_t>(idx)] <= 30) ++roadCellHits;
         if (i > 0) {
             const Vec2& prev = rawPts.back();
             const float seg = Dist2D(wp.x - prev.x, wp.z - prev.z);
-            if (cells_[static_cast<size_t>(idx)] > 26) offroadLen += seg;
+            if (cells_[static_cast<size_t>(idx)] > 30) offroadLen += seg;
         } else {
             offroadLen += Dist2D(wp.x - startX, wp.z - startZ);
         }
@@ -687,7 +752,11 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
     }
 
     res.valid = true;
-    res.usedRoadNetwork = roadCellHits >= 3;
+    res.usedRoadNetwork =
+        (roadCellHits >= 3) &&
+        (static_cast<float>(roadCellHits) /
+             static_cast<float>(std::max<size_t>(1, pathCells.size())) >=
+         0.55f);
     res.roadMeters = std::max(res.straightMeters, polyMeters);
     res.offroadMeters = offroadLen;
     res.weightedCost = weightedCost;
@@ -793,7 +862,11 @@ PolylineProximity EvalPolylineProximity(const std::vector<Vec2>& polyline, float
         const float d = Dist2D(px - qx, pz - qz);
         if (d < out.minDistanceMeters) {
             out.minDistanceMeters = d;
-            out.progressFraction = (accum + t * segLen) / totalLen;
+            const float coveredLen = accum + t * segLen;
+            out.progressFraction = coveredLen / totalLen;
+            out.nearestX = qx;
+            out.nearestZ = qz;
+            out.remainingMeters = std::max(0.0f, totalLen - coveredLen);
         }
         accum += segLen;
     }

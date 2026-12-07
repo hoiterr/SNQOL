@@ -1078,6 +1078,12 @@ void DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save, con
     const bool hasRouteGuide = logi.route.active && logi.route.activeStopIndex >= 0 &&
                                logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size());
     if (hasRouteGuide) {
+        if (logi.route.isOffRoute) {
+            const ImVec2 backP = WorldToMap(logi.route.backToRouteX - camX,
+                                            logi.route.backToRouteZ - camZ, c, s, mpp, mirrorX,
+                                            center);
+            drawStraightRouteLeg(playerScreenPos, backP, kColWarn, 2.2f, true, false);
+        }
         const size_t firstIdx = static_cast<size_t>(logi.route.activeStopIndex);
         ImVec2 prevP = playerScreenPos;
         for (size_t i = firstIdx; i < logi.route.stops.size(); ++i) {
@@ -1121,20 +1127,11 @@ void DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save, con
         }
     } else if (logi.tracked.hasTargetZone) {
         if (const Zone* tz = level.FindZone(logi.tracked.targetZoneId)) {
-            if (level.roadGrid && level.roadGrid->loaded()) {
-                const RoadPathResult rp = level.roadGrid->FindPath(
-                    gs.position.x, gs.position.z, tz->x, tz->z, &save.finished, true);
-                if (rp.valid && rp.points.size() >= 2) {
-                    DrawClippedRoadPolyline(dl, rp.points, camX, camZ, c, s, mpp, mirrorX, center,
-                                            half - 4.0f, useCircle, kColAmber, 2.4f, false, true);
-                }
-            } else {
-                const ImVec2 p =
-                    WorldToMap(tz->x - camX, tz->z - camZ, c, s, mpp, mirrorX, center);
-                if (logi.tracked.targetDist < effZoomMeters * 1.8f) {
-                    drawStraightRouteLeg(playerScreenPos, p, IM_COL32(244, 184, 37, 150), 1.9f,
-                                         false, true);
-                }
+            const ImVec2 p =
+                WorldToMap(tz->x - camX, tz->z - camZ, c, s, mpp, mirrorX, center);
+            if (logi.tracked.targetDist < effZoomMeters * 1.8f) {
+                drawStraightRouteLeg(playerScreenPos, p, IM_COL32(244, 184, 37, 150), 1.9f,
+                                     false, true);
             }
         }
     }
@@ -1688,42 +1685,6 @@ void DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save, con
         stackY = onBottom ? (hmin.y - 5.0f) : (hmax.y + 5.0f);
     }
 
-    // Compact next-step guidance pill above/below minimap capsule when a route is active
-    if (cfg.showMinimapHud && hasRouteGuide) {
-        const RouteStop& next = logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
-        const ImU32 scol = routeStopColor(next.kind);
-        const bool hasSub = !next.detail.empty();
-        const float subSz = std::max(14.0f, szSmall - 3.0f);
-        const float gH = hasSub ? (szSmall + subSz + 10.0f) : (szSmall + 8.0f);
-        const float gW = std::max(size, 260.0f);
-        const float gx0 = std::clamp(center.x - gW * 0.5f, 8.0f,
-                                     std::max(8.0f, io.DisplaySize.x - gW - 8.0f));
-        const float gy0 = onBottom ? (stackY - gH) : stackY;
-        const ImVec2 gmin(gx0, gy0);
-        const ImVec2 gmax(gx0 + gW, gy0 + gH);
-        const float rad = hasSub ? 10.0f : (gH * 0.45f);
-        dl->AddRectFilled(gmin, gmax, IM_COL32(10, 14, 21, 224), rad);
-        dl->AddRect(gmin, gmax, FadeColor(scol, 0.65f), rad, 0, 1.2f);
-
-        const float gty = gmin.y + (hasSub ? 4.0f : (gH - szSmall) * 0.5f);
-        const std::string dStr = FormatDistCompact(next.distFromPlayer, metric);
-        const ImVec2 ds = fSmall->CalcTextSizeA(szSmall, 90.0f, 0.0f, dStr.c_str());
-        dl->AddText(fSmall, szSmall, ImVec2(gmax.x - 11.0f - ds.x, gty), kColTextPrimary,
-                    dStr.c_str());
-        DrawBearingArrow(dl, ImVec2(gmin.x + 13.0f, gty + szSmall * 0.5f), 5.0f,
-                         next.relAngleFromPlayer, scol);
-        const std::string cue = std::to_string(next.stepNumber) + ". " + next.headline;
-        dl->AddText(fSmall, szSmall, ImVec2(gmin.x + 24.0f, gty), scol,
-                    FitText(fSmall, szSmall, cue, (gmax.x - 16.0f - ds.x) - (gmin.x + 24.0f))
-                        .c_str());
-        if (hasSub) {
-            dl->AddText(fSmall, subSz, ImVec2(gmin.x + 24.0f, gty + szSmall + 1.0f),
-                        kColTextSecondary,
-                        FitText(fSmall, subSz, next.detail, gW - 34.0f).c_str());
-        }
-        stackY = onBottom ? (gmin.y - 4.0f) : (gmax.y + 4.0f);
-    }
-
     if (cfg.showPositionCoords && cfg.showMinimapHud) {
         char coordBuf[48];
         std::snprintf(coordBuf, sizeof(coordBuf), "X %.0f   Z %.0f", gs.position.x,
@@ -1812,6 +1773,102 @@ float DrawTelemetryStrip(ImDrawList* dl, float x, float y, float width, const Ga
     return nextY + 7.0f;
 }
 
+float DrawHeroNextStepBar(ImDrawList* dl, float x, float y, float width, const SaveState& save,
+                            const MapLogistics& logi, const UiFonts& fonts) {
+    if (!logi.route.active || logi.route.activeStopIndex < 0 ||
+        logi.route.activeStopIndex >= static_cast<int>(logi.route.stops.size())) {
+        return y;
+    }
+    const RouteStop& st = logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
+    const bool metric = save.metricSystem;
+    ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
+    ImFont* fSmall = fonts.small ? fonts.small : fReg;
+    const float szReg = fReg->FontSize > 0 ? fReg->FontSize : 22.0f;
+    const float szSmall = fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f;
+    const float bsz = std::max(13.0f, szSmall - 3.0f);
+
+    ImU32 scol = kColAmber;
+    if (st.kind == RouteStopKind::Pickup) scol = kColEmerald;
+    else if (st.kind == RouteStopKind::Accept) scol = kColCyan;
+    else if (st.kind == RouteStopKind::Visit) scol = kColSlateBlue;
+
+    // Build concise primary cargo count ("2/2 Metal Beams") for glanceable speed reading.
+    std::string cargoSub;
+    if (!st.items.empty()) {
+        const RouteStopItem& it = st.items[0];
+        if (!it.cargoId.empty() && logi.tracked.hasTracked) {
+            for (const TrackedCargoRow& r : logi.tracked.cargoRows) {
+                if (r.cargoId == it.cargoId && r.aim > 0) {
+                    const int have = std::min(r.aim, r.cur + r.onTruckPacked + r.onTruckLoose);
+                    cargoSub = std::to_string(have) + "/" + std::to_string(r.aim) + " " +
+                               r.cargoName;
+                    break;
+                }
+            }
+        }
+        if (cargoSub.empty()) cargoSub = st.detail;
+    }
+
+    const float lx = x + 6.0f;
+    const float rx = x + width - 6.0f;
+    const float pillH = cargoSub.empty() ? (szReg + 10.0f) : (szReg + szSmall + 12.0f);
+    const ImVec2 pmin(lx, y);
+    const ImVec2 pmax(rx, y + pillH);
+    dl->AddRectFilled(pmin, pmax, IM_COL32(12, 18, 28, 210), 6.0f);
+    dl->AddRect(pmin, pmax, FadeColor(scol, 0.72f), 6.0f, 0, 1.2f);
+    dl->AddRectFilled(ImVec2(lx, y + 3.0f), ImVec2(lx + 3.0f, pmax.y - 3.0f), scol, 1.5f);
+
+    const float ix = lx + 15.0f;
+    const float ty = y + 4.0f;
+    DrawBearingArrow(dl, ImVec2(ix, ty + szReg * 0.5f), 5.6f, st.relAngleFromPlayer, scol);
+
+    const std::string dStr = FormatDistCompact(st.distFromPlayer, metric);
+    const ImVec2 ds = fReg->CalcTextSizeA(szReg, 110.0f, 0.0f, dStr.c_str());
+    float rightEdge = rx - 8.0f - ds.x;
+    dl->AddText(fReg, szReg, ImVec2(rightEdge, ty), kColTextPrimary, dStr.c_str());
+
+    if (logi.route.locked) {
+        const float lw = fSmall->CalcTextSizeA(bsz, 80.0f, 0.0f, "LOCKED").x + 11.0f;
+        rightEdge -= lw + 6.0f;
+        DrawBadge(dl, fSmall, bsz, ImVec2(rightEdge, ty + 2.0f), "LOCKED",
+                  FadeColor(kColWarn, 0.22f), kColWarn, FadeColor(kColWarn, 0.70f));
+    }
+
+    const float headX = ix + 12.0f;
+    DrawShadowText(dl, fReg, szReg, ImVec2(headX, ty), scol,
+                   FitText(fReg, szReg, st.headline, std::max(40.0f, rightEdge - headX - 6.0f))
+                       .c_str());
+    if (!cargoSub.empty()) {
+        DrawShadowText(dl, fSmall, szSmall, ImVec2(headX, ty + szReg + 1.0f), kColTextPrimary,
+                       FitText(fSmall, szSmall, cargoSub, rx - 8.0f - headX).c_str());
+    }
+    return y + pillH + 6.0f;
+}
+
+float DrawOffRouteBanner(ImDrawList* dl, float x, float y, float width, const GameState& gs,
+                         const SaveState& save, const Config& cfg, const MapLogistics& logi,
+                         const UiFonts& fonts) {
+    if (!logi.route.isOffRoute) return y;
+    ImFont* fSmall = fonts.small ? fonts.small : ImGui::GetFont();
+    const float szSmall = fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f;
+    const float lx = x + 6.0f;
+    const float rx = x + width - 6.0f;
+    const float bh = szSmall + 8.0f;
+    const ImVec2 pmin(lx, y);
+    const ImVec2 pmax(rx, y + bh);
+    dl->AddRectFilled(pmin, pmax, FadeColor(kColWarn, 0.18f), 5.0f);
+    dl->AddRect(pmin, pmax, FadeColor(kColWarn, 0.75f), 5.0f, 0, 1.1f);
+    const float backAng = RelativeBearingRad(gs, cfg, logi.route.backToRouteX - gs.position.x,
+                                             logi.route.backToRouteZ - gs.position.z);
+    DrawBearingArrow(dl, ImVec2(lx + 12.0f, y + bh * 0.5f), 5.2f, backAng, kColWarn);
+    const std::string msg =
+        "OFF ROUTE · " + FormatDistCompact(logi.route.offRouteMeters, save.metricSystem) +
+        " back to road";
+    DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 24.0f, y + 4.0f), kColWarn,
+                   FitText(fSmall, szSmall, msg, rx - 8.0f - (lx + 24.0f)).c_str());
+    return y + bh + 6.0f;
+}
+
 float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const SaveState& save,
                          const MapLogistics& logi, const UiFonts& fonts) {
     if (!logi.tracked.hasTracked) return y;
@@ -1828,6 +1885,13 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
     float cy = y;
     const float lx = x + 6.0f;
     const float rx = x + width - 6.0f;
+
+    if (tj.lockedContractMismatch && !tj.lockedContractTitle.empty()) {
+        const std::string mmsg = "LOCKED ON: " + tj.lockedContractTitle + " (Alt+L unlock)";
+        DrawShadowText(dl, fSmall, szSmall, ImVec2(lx, cy), kColWarn,
+                       FitText(fSmall, szSmall, mmsg, rx - lx).c_str());
+        cy += szSmall + 4.0f;
+    }
 
     // Eyebrow: Colored Target Icon + Neutral "TRACKED MISSION" + Neutral Pills + Stage
     char stBuf[64]{};
@@ -1921,29 +1985,89 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
         cy += 7.0f;
     }
 
-    // Cargo rows (monochrome text + neutral progress bar + colored semantic icons)
+    // Collapse completed rows into one compact check line; expand only active requirements.
+    int doneCount = 0;
+    std::string doneSummary;
     for (const TrackedCargoRow& row : tj.cargoRows) {
+        const bool isDone = row.completed || (row.cur >= row.aim && row.aim > 0);
+        if (!isDone) continue;
+        ++doneCount;
+        if (doneSummary.size() < 48) {
+            if (!doneSummary.empty()) doneSummary += ", ";
+            doneSummary += Shorten(row.cargoName, 14) + " " + std::to_string(row.cur) + "/" +
+                           std::to_string(row.aim);
+        }
+    }
+    if (doneCount > 0) {
+        DrawIconCheck(dl, ImVec2(lx + 6.5f, cy + szSmall * 0.5f), 5.6f, kColEmerald);
+        const std::string line = std::to_string(doneCount) + " done: " + doneSummary;
+        DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColTextMuted,
+                       FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
+        cy += szSmall + 5.0f;
+    }
+
+    for (const TrackedCargoRow& row : tj.cargoRows) {
+        const bool done = row.completed || (row.cur >= row.aim && row.aim > 0);
+        if (done) continue;
+
+        if (row.kind != TrackedRowKind::Cargo) {
+            const bool isTrailer = (row.kind == TrackedRowKind::Trailer);
+            const bool isRepair = (row.kind == TrackedRowKind::Repair);
+            const bool hitched = isTrailer && row.onTruckPacked > 0;
+            const char* statusTag = isTrailer ? (hitched ? "HITCHED" : "TOW") : "0/1";
+            const ImU32 statusCol = hitched ? kColEmerald : kColAmber;
+            const ImVec2 cs = fReg->CalcTextSizeA(szReg, 140.0f, 0.0f, statusTag);
+            DrawShadowText(dl, fReg, szReg, ImVec2(rx - cs.x, cy), statusCol, statusTag);
+
+            if (isTrailer || isRepair) {
+                DrawIconTruck(dl, ImVec2(lx + 6.5f, cy + szReg * 0.5f), 6.2f, statusCol);
+            } else {
+                DrawIconTarget(dl, ImVec2(lx + 6.5f, cy + szReg * 0.5f), 6.0f, kColSlateBlue);
+            }
+            std::string label = row.cargoName;
+            if (!row.dropoffZoneName.empty() && label.find(" -> ") == std::string::npos) {
+                label += " -> " + row.dropoffZoneName;
+            }
+            DrawShadowText(dl, fReg, szReg, ImVec2(lx + 18.0f, cy), kColTextPrimary,
+                           FitText(fReg, szReg, label, rx - cs.x - (lx + 18.0f) - 8.0f).c_str());
+            cy += szReg + 2.0f;
+            if (isTrailer && !hitched) {
+                if (row.hasLocalSource) {
+                    const std::string sLine =
+                        row.sourceZoneName + " · " + FormatDistCompact(row.sourceDist, metric);
+                    DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColTextSecondary,
+                                   FitText(fSmall, szSmall, sLine, rx - (lx + 18.0f)).c_str());
+                    cy += szSmall + 4.0f;
+                } else if (!row.remoteMapName.empty()) {
+                    const std::string gLine =
+                        row.hasGateway
+                            ? ("Via " + row.gatewayZoneName + " · " +
+                               FormatDistCompact(row.gatewayDist, metric) + " -> " +
+                               row.remoteMapName)
+                            : ("On " + row.remoteMapName);
+                    DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColWarn,
+                                   FitText(fSmall, szSmall, gLine, rx - (lx + 18.0f)).c_str());
+                    cy += szSmall + 4.0f;
+                }
+            }
+            continue;
+        }
+
         char cntBuf[40];
         const int onTruck = row.onTruckPacked + row.onTruckLoose;
         if (onTruck > 0) {
-            std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d  +%d", row.cur, row.aim, onTruck);
+            std::snprintf(cntBuf, sizeof(cntBuf), "%d/%d  +%d", row.cur, row.aim, onTruck);
         } else if (tj.cargoUnknown) {
-            std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d  +?", row.cur, row.aim);
+            std::snprintf(cntBuf, sizeof(cntBuf), "%d/%d  +?", row.cur, row.aim);
         } else {
-            std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", row.cur, row.aim);
+            std::snprintf(cntBuf, sizeof(cntBuf), "%d/%d", row.cur, row.aim);
         }
-        const bool done = row.cur >= row.aim && row.aim > 0;
         const ImVec2 cs = fReg->CalcTextSizeA(szReg, 160.0f, 0.0f, cntBuf);
         DrawShadowText(dl, fReg, szReg, ImVec2(rx - cs.x, cy),
-                       done ? kColEmerald : (onTruck > 0 ? kColSlateBlue : kColTextSecondary),
-                       cntBuf);
+                       onTruck > 0 ? kColSlateBlue : kColTextSecondary, cntBuf);
 
-        const ImU32 iconCol = (done || row.hasLocalSource) ? kColEmerald : kColWarn;
-        if (done) {
-            DrawIconCheck(dl, ImVec2(lx + 6.5f, cy + szReg * 0.5f), 6.2f, kColEmerald);
-        } else {
-            DrawIconCube(dl, ImVec2(lx + 6.5f, cy + szReg * 0.5f), 6.2f, iconCol);
-        }
+        const ImU32 iconCol = row.hasLocalSource ? kColEmerald : kColWarn;
+        DrawIconCube(dl, ImVec2(lx + 6.5f, cy + szReg * 0.5f), 6.2f, iconCol);
 
         const std::string slotSuffix = FormatUnitSlotTag(row.slots);
         const float nameMaxW = rx - cs.x - (lx + 18.0f) - 8.0f;
@@ -2054,13 +2178,21 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
     if (tj.capacityKnown || tj.trailerAttached || tj.cargoUnknown) {
         std::string cap;
         if (tj.capacityKnown) {
-            cap = std::to_string(tj.totalRemainingSlots) + " SLOTS NEEDED · " +
-                  std::to_string(tj.capacitySlots) + " AVAILABLE";
-            if (tj.overpackSlots > 0) {
-                cap += " · OVERPACK +" + std::to_string(tj.overpackSlots);
+            if (tj.trailerAttached && tj.trailerCapacitySlots > 0) {
+                cap = "Bed " + std::to_string(tj.truckCapacitySlots) + "s + Trl " +
+                      std::to_string(tj.trailerCapacitySlots) + "s = " +
+                      std::to_string(tj.capacitySlots) + "s · " +
+                      std::to_string(tj.occupiedSlots) + " used";
+            } else {
+                cap = "Bed " + std::to_string(tj.capacitySlots) + "s · " +
+                      std::to_string(tj.occupiedSlots) + " used";
             }
-            if (tj.runCount > 1) {
-                cap += " · RUN 1/" + std::to_string(tj.runCount);
+            if (tj.overpackSlots > 0) {
+                cap += " · OVERPACK +" + std::to_string(tj.overpackSlots) + "s";
+            } else if (tj.runCount > 1) {
+                cap += " · Run 1/" + std::to_string(tj.runCount);
+            } else if (tj.totalRemainingSlots > 0) {
+                cap += " · Fits";
             }
         } else if (tj.trailerAttached) {
             cap = "TRAILER ATTACHED · CAPACITY PENDING";
@@ -2074,8 +2206,14 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
                 (tj.overpackSlots > 0 || tj.cargoUnknown) ? kColWarn : kColTextMuted;
             DrawShadowText(dl, fSmall, szSmall, ImVec2(lx, cy), capCol,
                            FitText(fSmall, szSmall, cap, rx - lx).c_str());
-            cy += szSmall + 5.0f;
+            cy += szSmall + 4.0f;
         }
+    }
+    if (!logi.route.capacityNotice.empty()) {
+        DrawShadowText(dl, fSmall, szSmall, ImVec2(lx, cy),
+                       logi.route.capacityShrankWhileLocked ? kColWarn : kColCyan,
+                       FitText(fSmall, szSmall, logi.route.capacityNotice, rx - lx).c_str());
+        cy += szSmall + 4.0f;
     }
 
     if (tj.cargoRows.empty() && !tj.fallbackSummary.empty()) {
@@ -2088,7 +2226,7 @@ float DrawTrackedJobCard(ImDrawList* dl, float x, float y, float width, const Sa
 }
 
 float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const SaveState& save,
-                        const MapLogistics& logi, const UiFonts& fonts) {
+                        const MapLogistics& logi, const UiFonts& fonts, bool tier2Open) {
     const RoutePlan& rp = logi.route;
     // Show whenever user bundled stops OR tracked mission has a multi-step pickup -> dropoff route
     if (!rp.active || (!rp.locked && !rp.hasBundled && rp.stops.size() < 2)) return y;
@@ -2109,22 +2247,34 @@ float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const Sav
         cy += 8.0f;
     }
 
-    // Header: Route icon + "ROUTE PLAN" (or compact "NEXT STEPS") + distance/slots/savings
+    int completedCount = 0;
     int pendingCount = 0;
+    float remainingMeters = 0.0f;
+    bool firstRem = true;
     for (const RouteStop& st : rp.stops) {
-        if (!st.completed) ++pendingCount;
+        if (st.completed) {
+            ++completedCount;
+            continue;
+        }
+        ++pendingCount;
+        if (firstRem) {
+            remainingMeters += st.distFromPlayer;
+            firstRem = false;
+        } else {
+            remainingMeters += st.distFromPrev;
+        }
     }
+    const float hdrMeters = (remainingMeters > 0.5f) ? remainingMeters : rp.totalMeters;
     char metaBuf[48];
     if (rp.hasBundled && rp.slotBudget > 0) {
         std::snprintf(metaBuf, sizeof(metaBuf), "%s · %d/%ds",
-                      FormatDistCompact(rp.totalMeters, metric).c_str(), rp.peakSlots,
-                      rp.slotBudget);
+                      FormatDistCompact(hdrMeters, metric).c_str(), rp.peakSlots, rp.slotBudget);
     } else if (rp.hasBundled) {
         std::snprintf(metaBuf, sizeof(metaBuf), "%s · %ds",
-                      FormatDistCompact(rp.totalMeters, metric).c_str(), rp.peakSlots);
+                      FormatDistCompact(hdrMeters, metric).c_str(), rp.peakSlots);
     } else {
         std::snprintf(metaBuf, sizeof(metaBuf), "%s",
-                      FormatDistCompact(rp.totalMeters, metric).c_str());
+                      FormatDistCompact(hdrMeters, metric).c_str());
     }
     const ImVec2 ms = fSmall->CalcTextSizeA(szSmall, 160.0f, 0.0f, metaBuf);
     DrawShadowText(dl, fSmall, szSmall, ImVec2(rx - ms.x, cy + 1.0f),
@@ -2184,22 +2334,23 @@ float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const Sav
         return kColAmber;
     };
 
-    const size_t maxShown = 5;
+    if (completedCount > 0) {
+        DrawIconCheck(dl, ImVec2(lx + 6.5f, cy + szSmall * 0.5f), 5.4f, kColEmerald);
+        const std::string line =
+            std::to_string(completedCount) +
+            (completedCount == 1 ? " stop completed (Alt+R undo)" : " stops completed (Alt+R undo)");
+        DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColTextMuted,
+                       FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
+        cy += szSmall + 4.0f;
+    }
+
+    const size_t maxShown = (tier2Open && !rp.locked) ? 5 : 2;
     size_t shown = 0;
     for (size_t i = 0; i < rp.stops.size() && shown < maxShown; ++i) {
         const RouteStop& st = rp.stops[i];
+        if (st.completed) continue;
         const bool isActive = (static_cast<int>(i) == rp.activeStopIndex);
-        const ImU32 scol = st.completed ? kColEmerald : stopColor(st.kind);
-
-        if (st.completed) {
-            DrawIconCheck(dl, ImVec2(lx + 6.5f, cy + szSmall * 0.5f), 5.4f, kColEmerald);
-            const std::string line = st.headline + " (loaded · Alt+R undo)";
-            DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColTextMuted,
-                           FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
-            cy += szSmall + 3.0f;
-            ++shown;
-            continue;
-        }
+        const ImU32 scol = stopColor(st.kind);
 
         if (shown > 0) {
             DrawStealthDivider(dl, lx + 18.0f, rx, cy);
@@ -2245,14 +2396,14 @@ float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const Sav
         }
         if (!st.completed && st.legPoints.empty() && st.distFromPrev > 60.0f) {
             DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColWarn,
-                           FitText(fSmall, szSmall, "no road route — off-road segment",
+                           FitText(fSmall, szSmall, "no road route - off-road segment",
                                    rx - (lx + 18.0f))
                                .c_str());
             cy += szSmall + 3.0f;
         }
-        if (st.overpackUnits > 0) {
-            const std::string op = "+" + std::to_string(st.overpackUnits) +
-                                   " overpack (loose on top)";
+        if (st.overpackSlots > 0) {
+            const std::string op = "+" + std::to_string(st.overpackSlots) +
+                                   "s overpack (loose on top)";
             DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColWarn,
                            FitText(fSmall, szSmall, op, rx - (lx + 18.0f)).c_str());
             cy += szSmall + 3.0f;
@@ -2281,10 +2432,10 @@ float DrawRoutePlanCard(ImDrawList* dl, float x, float y, float width, const Sav
         cy += szSmall + 2.0f;
     }
 
-    if (rp.stops.size() > maxShown) {
+    if (static_cast<size_t>(pendingCount) > shown) {
         char moreBuf[32];
-        std::snprintf(moreBuf, sizeof(moreBuf), "+%zu more stop%s", rp.stops.size() - maxShown,
-                      (rp.stops.size() - maxShown) == 1 ? "" : "s");
+        const size_t extra = static_cast<size_t>(pendingCount) - shown;
+        std::snprintf(moreBuf, sizeof(moreBuf), "+%zu more stop%s", extra, extra == 1 ? "" : "s");
         DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, cy), kColTextMuted, moreBuf);
         cy += szSmall + 2.0f;
     }
@@ -2694,6 +2845,7 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
                        size_t begin, size_t end, float x0, float x1, float yTop, float yMax,
                        const SaveState& save, const StringTable& strings, ImFont* fReg,
                        ImFont* fSmall, float szReg, float szSmall, float bsz) {
+    (void)strings;
     float ry = yTop;
     bool haveSection = false;
     int section = -1;
@@ -2713,14 +2865,17 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
 
         const ImU32 lc = LifecycleColor(e.lifecycle);
         float tx = x0;
+        float rowAdvance = szReg + 1.0f;
         const ImVec2 bs = DrawBadge(dl, fSmall, bsz, ImVec2(tx, ry + 1.0f),
                                     LifecycleBadgeText(e.lifecycle, e.discoveredOnMap),
                                     kColBgPill, lc, FadeColor(lc, 0.5f));
+        rowAdvance = std::max(rowAdvance, 1.0f + bs.y + 2.5f);
         tx += bs.x + 5.0f;
         if (!e.infraTag.empty()) {
             const ImU32 ic = InfraColor(e.infraTag);
             const ImVec2 is = DrawBadge(dl, fSmall, bsz, ImVec2(tx, ry + 1.0f),
                                         e.infraTag.c_str(), kColBgPill, ic, FadeColor(ic, 0.45f));
+            rowAdvance = std::max(rowAdvance, 1.0f + is.y + 2.5f);
             tx += is.x + 5.0f;
         }
 
@@ -2741,7 +2896,7 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
         }
         dl->AddText(fReg, szReg, ImVec2(tx, ry), kColTextPrimary,
                     FitText(fReg, szReg, e.title, x1 - rightW - tx).c_str());
-        ry += szReg + 1.0f;
+        ry += rowAdvance;
 
         std::string detail;
         ImU32 dcol = kColTextMuted;
@@ -2816,7 +2971,7 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
         }
         dl->AddText(fReg, szReg, ImVec2(x0 + bs.x + 6.0f, ry), kColTextPrimary,
                     FitText(fReg, szReg, v.displayName, x1 - rightW - (x0 + bs.x + 6.0f)).c_str());
-        ry += szReg + 1.0f;
+        ry += std::max(szReg + 1.0f, 1.0f + bs.y + 2.5f);
         std::string detail;
         if (!v.task.empty()) {
             detail = "Task: " + strings.QuestName(v.task, PrettifyName(v.task));
@@ -2832,7 +2987,7 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
 
 void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& save,
                         const StringTable& strings, const MapLogistics& logi,
-                        const Config& cfg, const UiFonts& fonts) {
+                        const Config& cfg, const UiFonts& fonts, int boardPage) {
     ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
     ImFont* fBold = fonts.bold ? fonts.bold : fReg;
     ImFont* fSmall = fonts.small ? fonts.small : fReg;
@@ -2872,9 +3027,38 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
     dl->AddLine(ImVec2(pmin.x + pad, y), ImVec2(pmax.x - pad, y), kColBorder, 1.0f);
     y += 6.0f;
 
-    // Tab bar: [ / ] cycles Manifest -> Missions -> Vehicles.
+    const float tabSz = std::max(14.0f, szSmall - 2.5f);
+    const float tabBarY = y;
+    const float bodyTopY = tabBarY + tabSz + 10.0f;
+    const float bodyMaxY = pmax.y - 12.0f;
+    const float bodyH = std::max(120.0f, bodyMaxY - bodyTopY);
+
+    int totalPages = 1;
+    int curPage = 0;
+    if (tab == 0) {
+        const size_t leftPerPage = std::max<size_t>(3, static_cast<size_t>(bodyH / (szReg + szSmall + 7.0f)) - 1);
+        const size_t rightPerPage = std::max<size_t>(3, static_cast<size_t>(bodyH / (szReg + szSmall + 7.0f)) - 1);
+        const int leftPages =
+            static_cast<int>(std::max<size_t>(1, (logi.cargoDemand.size() + leftPerPage - 1) / leftPerPage));
+        const int rightPages =
+            static_cast<int>(std::max<size_t>(1, (logi.allOpenQuests.size() + rightPerPage - 1) / rightPerPage));
+        totalPages = std::max(leftPages, rightPages);
+        curPage = std::clamp(boardPage, 0, totalPages - 1);
+    } else if (tab == 1) {
+        const size_t perCol = std::max<size_t>(3, static_cast<size_t>(bodyH / (szReg + szSmall + 20.0f)));
+        const size_t perPage = perCol * 2;
+        totalPages =
+            static_cast<int>(std::max<size_t>(1, (logi.progression.missions.size() + perPage - 1) / perPage));
+        curPage = std::clamp(boardPage, 0, totalPages - 1);
+    } else {
+        const size_t perPage = std::max<size_t>(4, static_cast<size_t>(bodyH / (szReg + szSmall + 16.0f)));
+        totalPages =
+            static_cast<int>(std::max<size_t>(1, (logi.progression.vehicles.size() + perPage - 1) / perPage));
+        curPage = std::clamp(boardPage, 0, totalPages - 1);
+    }
+
+    // Tab bar: [ / ] or / cycles Manifest -> Missions -> Vehicles; PgUp/PgDn pages.
     {
-        const float tabSz = std::max(14.0f, szSmall - 2.5f);
         char tabLabels[3][64];
         std::snprintf(tabLabels[0], sizeof(tabLabels[0]), "MANIFEST");
         std::snprintf(tabLabels[1], sizeof(tabLabels[1]), "MISSIONS %zu",
@@ -2887,15 +3071,18 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             const bool sel = (i == tab);
             const ImU32 accent = kTabAccents[i];
             const ImVec2 tb = DrawBadge(
-                dl, fSmall, tabSz, ImVec2(tx, y), tabLabels[i],
+                dl, fSmall, tabSz, ImVec2(tx, tabBarY), tabLabels[i],
                 sel ? FadeColor(accent, 0.22f) : kColBgPill,
                 sel ? accent : kColTextMuted, sel ? FadeColor(accent, 0.75f) : kColBorder);
             tx += tb.x + 7.0f;
         }
-        const char* hint = "[ ] or / switch tab   F12 close";
-        const ImVec2 hs = fSmall->CalcTextSizeA(tabSz, 400.0f, 0.0f, hint);
-        dl->AddText(fSmall, tabSz, ImVec2(pmax.x - pad - hs.x, y + 2.0f), kColTextMuted, hint);
-        y += tabSz + 10.0f;
+        char hintBuf[96];
+        std::snprintf(hintBuf, sizeof(hintBuf), "Page %d/%d · [ ] or / tab · PgUp/PgDn · F12 close",
+                      curPage + 1, totalPages);
+        const ImVec2 hs = fSmall->CalcTextSizeA(tabSz, 480.0f, 0.0f, hintBuf);
+        dl->AddText(fSmall, tabSz, ImVec2(pmax.x - pad - hs.x, tabBarY + 2.0f), kColTextMuted,
+                    hintBuf);
+        y = bodyTopY;
         dl->AddLine(ImVec2(pmin.x + pad, y - 4.0f), ImVec2(pmax.x - pad, y - 4.0f), kColBorder,
                     1.0f);
     }
@@ -2913,7 +3100,7 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
         dl->AddText(fSmall, szSmall, ImVec2(lx, ly), kColAmber, "CARGO NEEDED (NOW + FUTURE)");
         ly += szSmall + 6.0f;
 
-        if (logi.loadPlan.valid) {
+        if (curPage == 0 && logi.loadPlan.valid) {
             std::string plan = "LOAD @ " + logi.loadPlan.zoneName + " (" +
                                FormatDist(logi.loadPlan.dist, metric) + "): ";
             for (size_t i = 0; i < logi.loadPlan.items.size(); ++i) {
@@ -2963,7 +3150,11 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
                         "No cargo deliveries on this map.");
         } else {
             const float rowH = szReg + szSmall + 5.0f;
-            for (const CargoDemandRow& cr : logi.cargoDemand) {
+            const size_t leftPerPage = std::max<size_t>(3, static_cast<size_t>(bodyH / (rowH + 2.0f)) - 1);
+            const size_t lStart = static_cast<size_t>(curPage) * leftPerPage;
+            const size_t lEnd = std::min(logi.cargoDemand.size(), lStart + leftPerPage);
+            for (size_t ci = lStart; ci < lEnd; ++ci) {
+                const CargoDemandRow& cr = logi.cargoDemand[ci];
                 if (ly + rowH > pmax.y - 12.0f) break;
                 const bool hasTracked = cr.trackedNeeded > 0;
                 const bool futureOnly = (cr.totalNeeded == 0 && cr.futureStageNeeded > 0);
@@ -3044,20 +3235,27 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
         dl->AddText(fSmall, szSmall, ImVec2(rx0, ry), kColCyan, hdr);
         ry += szSmall + 6.0f;
 
-        const float rowH = szReg + szSmall + 6.0f;
-        for (const OpenQuestSummary& oq : logi.allOpenQuests) {
+        const float rowH = std::max(szReg, bsz + 5.0f) + szSmall + 7.0f;
+        const size_t rightPerPage = std::max<size_t>(3, static_cast<size_t>(bodyH / (rowH + 1.0f)) - 1);
+        const size_t rStart = static_cast<size_t>(curPage) * rightPerPage;
+        const size_t rEnd = std::min(logi.allOpenQuests.size(), rStart + rightPerPage);
+        for (size_t qi = rStart; qi < rEnd; ++qi) {
+            const OpenQuestSummary& oq = logi.allOpenQuests[qi];
             if (ry + rowH > pmax.y - 12.0f) break;
             const ImU32 bcol = StatusBadgeColor(oq.status, oq.sharesTrackedCargo, oq.onRoute);
             const char* blbl = StatusBadgeLabel(oq.status, oq.sharesTrackedCargo, oq.onRoute);
             float tx = rx0;
+            float rowAdvance = szReg + 1.0f;
             const ImVec2 bSz = DrawBadge(dl, fSmall, bsz, ImVec2(tx, ry + 1.5f), blbl, kColBgPill,
                                          bcol, FadeColor(bcol, 0.55f));
+            rowAdvance = std::max(rowAdvance, 1.5f + bSz.y + 2.5f);
             tx += bSz.x + 5.0f;
             if (!oq.infraTag.empty()) {
                 const ImU32 icol = InfraColor(oq.infraTag);
                 const ImVec2 iSz =
                     DrawBadge(dl, fSmall, bsz, ImVec2(tx, ry + 1.5f), oq.infraTag.c_str(),
                               kColBgPill, icol, FadeColor(icol, 0.45f));
+                rowAdvance = std::max(rowAdvance, 1.5f + iSz.y + 2.5f);
                 tx += iSz.x + 6.0f;
             }
 
@@ -3068,7 +3266,7 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
 
             dl->AddText(fReg, szReg, ImVec2(tx, ry), kColTextPrimary,
                         FitText(fReg, szReg, oq.title, rx1 - ds.x - tx - 8.0f).c_str());
-            ry += szReg + 1.0f;
+            ry += rowAdvance;
 
             char rew[32]{};
             float rewW = 0.0f;
@@ -3102,9 +3300,13 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             dl->AddText(fReg, szReg, ImVec2(lx, yTop + 4.0f), kColTextMuted,
                         "No open missions on this map.");
         } else {
+            const size_t perCol = std::max<size_t>(3, static_cast<size_t>(bodyH / (szReg + szSmall + 20.0f)));
+            const size_t perPage = perCol * 2;
+            const size_t mStart = std::min(missions.size(), static_cast<size_t>(curPage) * perPage);
+            const size_t mEnd = std::min(missions.size(), mStart + perPage);
             std::vector<const MissionBoardEntry*> items;
-            items.reserve(missions.size());
-            for (const MissionBoardEntry& m : missions) items.push_back(&m);
+            items.reserve(mEnd - mStart);
+            for (size_t mi = mStart; mi < mEnd; ++mi) items.push_back(&missions[mi]);
             const size_t mid = (items.size() + 1) / 2;
             DrawMissionColumn(dl, items, 0, mid, lx, lrx, yTop, yMax, save, strings, fReg,
                               fSmall, szReg, szSmall, bsz);
@@ -3120,7 +3322,10 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             dl->AddText(fReg, szReg, ImVec2(lx, y + 4.0f), kColTextMuted,
                         "No world vehicles indexed for this map.");
         } else {
-            DrawVehicleColumn(dl, vehicles, 0, vehicles.size(), lx, rx1, y + 2.0f,
+            const size_t perPage = std::max<size_t>(4, static_cast<size_t>(bodyH / (szReg + szSmall + 16.0f)));
+            const size_t vStart = std::min(vehicles.size(), static_cast<size_t>(curPage) * perPage);
+            const size_t vEnd = std::min(vehicles.size(), vStart + perPage);
+            DrawVehicleColumn(dl, vehicles, vStart, vEnd, lx, rx1, y + 2.0f,
                               pmax.y - 12.0f, save, strings, fReg, fSmall, szReg, szSmall, bsz);
         }
     }
@@ -3169,7 +3374,7 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
                  const UiFonts& fonts, const std::vector<LevelInfo>& siblings,
                  RoutePlannerState* planner, OverlayFeedback* feedback, const UiToast* toast,
                  const std::vector<WorldVehicleEntry>* worldVehicles,
-                 const MapLogistics* precomputedLogi) {
+                 const MapLogistics* precomputedLogi, int boardPage) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (!dl) return;
 
@@ -3218,7 +3423,8 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
     }
     const MapLogistics& logi = precomputedLogi ? *precomputedLogi : syncLogi;
 
-    // Export visible Quick Win keys + active pickup info for Alt hotkeys
+    // Export visible Quick Win keys + active pickup info for Alt+1..4 / Alt+N manual hotkeys
+    // (no speed/proximity dwell auto-completion: pickups complete on live cargo or Alt+N).
     if (feedback) {
         feedback->quickWinKeys.clear();
         feedback->quickWinTitles.clear();
@@ -3228,36 +3434,13 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
             feedback->quickWinKeys.push_back(qw.key);
             feedback->quickWinTitles.push_back(qw.questTitle);
         }
-    }
-
-    // Speed-aware dwell detection at active Pickup stop (>=1.5s at <=6.5 km/h within 42m)
-    // prevents highway drive-bys from falsely marking a pickup as loaded.
-    if (planner && haveLevel && gs.valid && logi.route.active && logi.route.activeStopIndex >= 0 &&
-        logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {
-        const RouteStop& activeStop =
-            logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
-        if (activeStop.kind == RouteStopKind::Pickup && !activeStop.visitKey.empty()) {
-            if (feedback) {
+        if (logi.route.active && logi.route.activeStopIndex >= 0 &&
+            logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {
+            const RouteStop& activeStop =
+                logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
+            if (activeStop.kind == RouteStopKind::Pickup && !activeStop.visitKey.empty()) {
                 feedback->activePickupKey = activeStop.visitKey;
                 feedback->activePickupZone = activeStop.zoneName;
-            }
-            if (activeStop.distFromPlayer <= 42.0f && gs.speedKmh <= 6.5f) {
-                const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.25f);
-                if (planner->dwellKey != activeStop.visitKey) {
-                    planner->dwellKey = activeStop.visitKey;
-                    planner->dwellSeconds = dt;
-                } else {
-                    planner->dwellSeconds += dt;
-                    if (planner->dwellSeconds >= 1.5f) {
-                        planner->visitedPickupKeys.insert(activeStop.visitKey);
-                        planner->dwellKey.clear();
-                        planner->dwellSeconds = 0.0f;
-                        ++planner->revision;
-                    }
-                }
-            } else if (planner->dwellKey == activeStop.visitKey) {
-                planner->dwellKey.clear();
-                planner->dwellSeconds = 0.0f;
             }
         }
     }
@@ -3268,14 +3451,38 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
     }
 
     const ImGuiIO& io = ImGui::GetIO();
+    const float uiScale = std::clamp(io.DisplaySize.y / 1080.0f, 0.85f, 1.50f);
     const bool minimapLeft = minimapDrawn && (cfg.minimapCorner == 1 || cfg.minimapCorner == 3);
     const float panelX = minimapLeft
-                             ? static_cast<float>(cfg.minimapSize) + cfg.minimapMargin + 14.0f
-                             : 18.0f;
-    const float panelWidth = 362.0f;
-    const float stackTop = std::max(20.0f, cfg.topClearance);
-    const float stackMaxY = std::max(stackTop + 260.0f, io.DisplaySize.y - 36.0f);
+                             ? static_cast<float>(cfg.minimapSize) + cfg.minimapMargin + 14.0f * uiScale
+                             : 18.0f * uiScale;
+    const float panelWidth = 362.0f * uiScale;
+    const float stackTop = std::max(20.0f * uiScale, cfg.topClearance);
+    // Keep clear of SnowRunner's native bottom-left gear/damage/fuel cluster (~250px at 1080p).
+    const float stackMaxY =
+        std::max(stackTop + 260.0f * uiScale, io.DisplaySize.y - 250.0f * uiScale);
     float panelY = stackTop;
+
+    // Tier 2 Stopped/Planning Drawer auto-expands after >=1.5s stationary (<3 km/h) when
+    // unlocked, and collapses above 5 km/h or under Alt+L plan lock.
+    static std::string s_tier2Level;
+    static bool s_stoppedOpen = false;
+    static float s_belowThreshSec = 0.0f;
+    const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
+    if (!haveLevel || level->id != s_tier2Level) {
+        s_tier2Level = haveLevel ? level->id : std::string{};
+        s_stoppedOpen = false;
+        s_belowThreshSec = 0.0f;
+    }
+    if (!gs.valid || logi.route.locked || gs.speedKmh > 5.0f) {
+        s_stoppedOpen = false;
+        s_belowThreshSec = 0.0f;
+    } else if (gs.speedKmh < 3.0f) {
+        s_belowThreshSec += dt;
+        if (s_belowThreshSec >= 1.5f) s_stoppedOpen = true;
+    }
+    const bool tier2Open =
+        showNearby && haveLevel && gs.valid && !logi.route.locked && s_stoppedOpen;
 
     // Render left-hand floating HUD into channel 1 and place the smooth feathered
     // radial scrim dynamically beneath its exact vertical span in channel 0.
@@ -3292,15 +3499,19 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
                                     fonts);
     }
     if (showQuest) {
+        if (haveLevel && gs.valid) {
+            panelY = DrawHeroNextStepBar(dl, panelX, panelY, panelWidth, save, logi, fonts);
+            panelY = DrawOffRouteBanner(dl, panelX, panelY, panelWidth, gs, save, cfg, logi, fonts);
+        }
         panelY = DrawTrackedJobCard(dl, panelX, panelY, panelWidth, save, logi, fonts);
         if (haveLevel && gs.valid) {
-            panelY = DrawRoutePlanCard(dl, panelX, panelY, panelWidth, save, logi, fonts);
+            panelY = DrawRoutePlanCard(dl, panelX, panelY, panelWidth, save, logi, fonts, tier2Open);
         }
     }
-    if (showNearby && haveLevel && gs.valid) {
+    if (tier2Open && panelY + 48.0f < stackMaxY) {
         panelY = DrawNearbyPanel(dl, panelX, panelY, panelWidth, stackMaxY, save, logi, fonts);
-    } else if (showQuest && logi.onboardHold && !logi.onboardSummary.empty()) {
-        // Compact HUD / Nearby-off fallback so carried/nearby cargo is always visible.
+    } else if (showQuest && panelY + 26.0f < stackMaxY &&
+               (logi.onboardHold || logi.hasNearbyUpgrade)) {
         ImFont* fSmall = fonts.small ? fonts.small : (fonts.regular ? fonts.regular : ImGui::GetFont());
         const float szSmall = fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f;
         const float lx = panelX + 6.0f;
@@ -3309,11 +3520,21 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
             DrawStealthDivider(dl, lx, rx, panelY);
             panelY += 8.0f;
         }
-        DrawIconCube(dl, ImVec2(lx + 6.5f, panelY + szSmall * 0.5f), 5.8f, kColEmerald);
-        const std::string line = "CARGO: " + logi.onboardSummary;
-        DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, panelY), kColEmerald,
-                       FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
-        panelY += szSmall + 8.0f;
+        if (logi.onboardHold && !logi.onboardSummary.empty()) {
+            DrawIconCube(dl, ImVec2(lx + 6.5f, panelY + szSmall * 0.5f), 5.8f, kColEmerald);
+            const std::string line = "CARGO: " + logi.onboardSummary;
+            DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, panelY), kColEmerald,
+                           FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
+            panelY += szSmall + 6.0f;
+        } else if (logi.hasNearbyUpgrade) {
+            DrawShape(dl, ImVec2(lx + 6.5f, panelY + szSmall * 0.5f), 5.0f, kColFuelYellow,
+                      MarkerShape::Star);
+            const std::string line =
+                "Upgrade nearby · " + FormatDist(logi.nearbyUpgradeDist, save.metricSystem);
+            DrawShadowText(dl, fSmall, szSmall, ImVec2(lx + 18.0f, panelY), kColTextSecondary,
+                           FitText(fSmall, szSmall, line, rx - (lx + 18.0f)).c_str());
+            panelY += szSmall + 6.0f;
+        }
     }
 
     const float stackH = panelY - stackTop;
@@ -3321,15 +3542,15 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
         splitter.SetCurrentChannel(dl, 0);
         const float scrimX = minimapLeft ? (panelX + panelWidth * 0.42f) : (panelX + 40.0f);
         const float scrimY = stackTop + stackH * 0.44f;
-        const float radX = minimapLeft ? (panelWidth * 0.98f) : (panelWidth + 230.0f);
-        const float radY = std::max(260.0f, stackH * 0.98f);
+        const float radX = minimapLeft ? (panelWidth * 0.98f) : (panelWidth + 230.0f * uiScale);
+        const float radY = std::max(260.0f * uiScale, stackH * 0.98f);
         DrawStealthScrim(dl, ImVec2(scrimX, scrimY), radX, radY,
                          static_cast<int>(218 * std::clamp(cfg.opacity, 0.35f, 1.0f)));
     }
     splitter.Merge(dl);
 
     if (cfg.showLogisticsBoard && haveLevel && gs.valid) {
-        DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts);
+        DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts, boardPage);
     }
 
     if (toast && toast->remainingSec > 0.0f) {

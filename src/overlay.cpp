@@ -62,13 +62,15 @@ std::string g_lastCapturedLevel;
 std::string g_validLevel;
 std::chrono::steady_clock::time_point g_validSince{};
 bool g_haveValidSince = false;
+bool g_initialDataReady = false;
+int g_boardPage = 0;
 
 // Hotkeys and the winch assist must only act while the game owns the
 // foreground window: GetAsyncKeyState is global, so otherwise typing "x" in
 // another application would toggle the minimap and inject QuickWinch presses.
 bool GameFocused() {
     const HWND foreground = GetForegroundWindow();
-    if (!foreground) return true;
+    if (!foreground) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(foreground, &pid);
     return pid == GetCurrentProcessId();
@@ -76,7 +78,10 @@ bool GameFocused() {
 
 bool Pressed(int vk) {
     if (vk <= 0 || vk > 255) return false;
-    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool modHeld = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
+                         ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+    const bool rawDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool down = rawDown && !modHeld;
     const bool pressed = down && !g_keyDown[vk];
     g_keyDown[vk] = down;
     return pressed;
@@ -92,7 +97,11 @@ bool AltPressed(int vk) {
 }
 
 void HandleHotkeys() {
-    if (!GameFocused()) return;
+    if (!GameFocused()) {
+        std::fill(std::begin(g_keyDown), std::end(g_keyDown), false);
+        std::fill(std::begin(g_altKeyDown), std::end(g_altKeyDown), false);
+        return;
+    }
     if (!g_routePlannerInit) {
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
         g_routePlannerInit = true;
@@ -103,40 +112,49 @@ void HandleHotkeys() {
     //   Alt+N mark next pickup loaded, Alt+R reset loaded pickups,
     //   Alt+S cycle slot budget, Alt+C clear route.
     for (int i = 0; i < 4; ++i) {
-        if (AltPressed('1' + i) &&
-            static_cast<size_t>(i) < g_overlayFeedback.quickWinKeys.size()) {
-            const std::string& key = g_overlayFeedback.quickWinKeys[static_cast<size_t>(i)];
-            const std::string title =
-                static_cast<size_t>(i) < g_overlayFeedback.quickWinTitles.size()
-                    ? g_overlayFeedback.quickWinTitles[static_cast<size_t>(i)]
-                    : ("#" + std::to_string(i + 1));
-            if (!key.empty()) {
-                if (g_routePlanner.selectedKeys.count(key)) {
-                    g_routePlanner.selectedKeys.erase(key);
-                    ++g_routePlanner.revision;
-                    PushToast("Route: Removed " + title, IM_COL32(190, 200, 214, 255));
-                    Log("route: removed suggestion #%d (%s)", i + 1, key.c_str());
-                } else {
-                    g_routePlanner.selectedKeys.insert(key);
-                    ++g_routePlanner.revision;
-                    PushToast("Route: Added " + title, IM_COL32(46, 213, 125, 255));
-                    Log("route: added suggestion #%d (%s)", i + 1, key.c_str());
+        if (AltPressed('1' + i)) {
+            if (g_routePlanner.locked) {
+                PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+                continue;
+            }
+            if (static_cast<size_t>(i) < g_overlayFeedback.quickWinKeys.size()) {
+                const std::string& key = g_overlayFeedback.quickWinKeys[static_cast<size_t>(i)];
+                const std::string title =
+                    static_cast<size_t>(i) < g_overlayFeedback.quickWinTitles.size()
+                        ? g_overlayFeedback.quickWinTitles[static_cast<size_t>(i)]
+                        : ("#" + std::to_string(i + 1));
+                if (!key.empty()) {
+                    if (g_routePlanner.selectedKeys.count(key)) {
+                        g_routePlanner.selectedKeys.erase(key);
+                        ++g_routePlanner.revision;
+                        PushToast("Route: Removed " + title, IM_COL32(190, 200, 214, 255));
+                        Log("route: removed suggestion #%d (%s)", i + 1, key.c_str());
+                    } else {
+                        g_routePlanner.selectedKeys.insert(key);
+                        ++g_routePlanner.revision;
+                        PushToast("Route: Added " + title, IM_COL32(46, 213, 125, 255));
+                        Log("route: added suggestion #%d (%s)", i + 1, key.c_str());
+                    }
                 }
             }
         }
     }
     if (AltPressed('A')) {
-        g_routePlanner.autoBundle = !g_routePlanner.autoBundle;
-        ++g_routePlanner.revision;
-        const std::string bStr = g_routePlanner.slotBudget > 0
-                                     ? (std::to_string(g_routePlanner.slotBudget) + "s")
-                                     : "ANY";
-        PushToast(g_routePlanner.autoBundle ? ("Auto-Bundle ON (" + bStr + " budget)")
-                                            : "Auto-Bundle OFF",
-                  g_routePlanner.autoBundle ? IM_COL32(46, 213, 125, 255)
-                                            : IM_COL32(190, 200, 214, 255));
-        Log("route: auto-bundle %s (budget=%d)", g_routePlanner.autoBundle ? "ON" : "OFF",
-            g_routePlanner.slotBudget);
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else {
+            g_routePlanner.autoBundle = !g_routePlanner.autoBundle;
+            ++g_routePlanner.revision;
+            const std::string bStr = g_routePlanner.slotBudget > 0
+                                         ? (std::to_string(g_routePlanner.slotBudget) + "s")
+                                         : "ANY";
+            PushToast(g_routePlanner.autoBundle ? ("Auto-Bundle ON (" + bStr + " budget)")
+                                                : "Auto-Bundle OFF",
+                      g_routePlanner.autoBundle ? IM_COL32(46, 213, 125, 255)
+                                                : IM_COL32(190, 200, 214, 255));
+            Log("route: auto-bundle %s (budget=%d)", g_routePlanner.autoBundle ? "ON" : "OFF",
+                g_routePlanner.slotBudget);
+        }
     }
     if (AltPressed('N')) {
         if (!g_overlayFeedback.activePickupKey.empty()) {
@@ -151,14 +169,18 @@ void HandleHotkeys() {
         }
     }
     if (AltPressed('O')) {
-        g_routePlanner.allowOverpack = !g_routePlanner.allowOverpack;
-        ++g_routePlanner.revision;
-        PushToast(g_routePlanner.allowOverpack
-                      ? "Overpack ON: bundle past the slot budget, excess rides loose"
-                      : "Overpack OFF",
-                  g_routePlanner.allowOverpack ? IM_COL32(244, 184, 37, 255)
-                                               : IM_COL32(190, 200, 214, 255));
-        Log("route: overpack %s", g_routePlanner.allowOverpack ? "ON" : "OFF");
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else {
+            g_routePlanner.allowOverpack = !g_routePlanner.allowOverpack;
+            ++g_routePlanner.revision;
+            PushToast(g_routePlanner.allowOverpack
+                          ? "Overpack ON: bundle past the slot budget, excess rides loose"
+                          : "Overpack OFF",
+                      g_routePlanner.allowOverpack ? IM_COL32(244, 184, 37, 255)
+                                                   : IM_COL32(190, 200, 214, 255));
+            Log("route: overpack %s", g_routePlanner.allowOverpack ? "ON" : "OFF");
+        }
     }
     if (AltPressed('C')) {
         g_routePlanner.selectedKeys.clear();
@@ -179,34 +201,42 @@ void HandleHotkeys() {
         Log("route: reset visited pickup flags");
     }
     if (AltPressed('S')) {
-        static constexpr int kBudgets[] = {2, 4, 6, 8, 0};
-        int next = 4;
-        for (size_t bi = 0; bi < std::size(kBudgets); ++bi) {
-            if (g_routePlanner.slotBudget == kBudgets[bi]) {
-                next = kBudgets[(bi + 1) % std::size(kBudgets)];
-                break;
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else {
+            static constexpr int kBudgets[] = {2, 4, 6, 8, 0};
+            int next = 4;
+            for (size_t bi = 0; bi < std::size(kBudgets); ++bi) {
+                if (g_routePlanner.slotBudget == kBudgets[bi]) {
+                    next = kBudgets[(bi + 1) % std::size(kBudgets)];
+                    break;
+                }
             }
+            g_routePlanner.slotBudget = next;
+            g_config.routeSlotBudget = next;
+            ++g_routePlanner.revision;
+            PushToast(next > 0 ? ("Route Slot Budget: " + std::to_string(next) + " slots")
+                               : "Route Slot Budget: Unlimited",
+                      IM_COL32(64, 198, 255, 255));
+            Log("route: slot budget=%d", next);
         }
-        g_routePlanner.slotBudget = next;
-        g_config.routeSlotBudget = next;
-        ++g_routePlanner.revision;
-        PushToast(next > 0 ? ("Route Slot Budget: " + std::to_string(next) + " slots")
-                           : "Route Slot Budget: Unlimited",
-                  IM_COL32(64, 198, 255, 255));
-        Log("route: slot budget=%d", next);
     }
     if (AltPressed('L')) {
         if (!g_routePlanner.locked) {
-            g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
-            g_routePlanner.locked = true;
-            g_lockedPlanApplied = false;
-            ++g_routePlanner.revision;
-            const size_t stops = g_lockedPlan.route.stops.size();
-            PushToast("Plan LOCKED · " + std::to_string(stops) +
-                          (stops == 1 ? " stop · Alt+L unlock" : " stops · Alt+L unlock"),
-                      IM_COL32(244, 184, 37, 255));
-            Log("route: plan locked (%zu stops, %zu quick wins, %zu load items)", stops,
-                g_lockedPlan.quickWins.size(), g_lockedPlan.loadPlan.items.size());
+            if (!g_frameLogi.route.active || g_frameLogi.route.stops.empty()) {
+                PushToast("No active route to lock", IM_COL32(244, 184, 37, 255));
+            } else {
+                g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
+                g_routePlanner.locked = true;
+                g_lockedPlanApplied = false;
+                ++g_routePlanner.revision;
+                const size_t stops = g_lockedPlan.route.stops.size();
+                PushToast("Plan LOCKED · " + std::to_string(stops) +
+                              (stops == 1 ? " stop · Alt+L unlock" : " stops · Alt+L unlock"),
+                          IM_COL32(244, 184, 37, 255));
+                Log("route: plan locked (%zu stops, %zu quick wins, %zu load items)", stops,
+                    g_lockedPlan.quickWins.size(), g_lockedPlan.loadPlan.items.size());
+            }
         } else {
             g_routePlanner.locked = false;
             g_lockedPlan = LockedPlan{};
@@ -231,19 +261,28 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyToggleBoard)) {
         g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
+        if (!g_config.showLogisticsBoard) g_boardPage = 0;
     }
     if (g_config.showLogisticsBoard) {
         static constexpr const char* kBoardTabNames[3] = {
             "Cargo Manifest", "Mission Progression", "World Vehicles"};
-        if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF)) {
+        if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
             g_config.boardTab = (g_config.boardTab + 1) % 3;
+            g_boardPage = 0;
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
             Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
         }
         if (Pressed(g_config.hotkeyBoardPrevTab)) {
             g_config.boardTab = (g_config.boardTab + 2) % 3;
+            g_boardPage = 0;
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
             Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
+        }
+        if (Pressed(VK_NEXT)) {
+            ++g_boardPage;
+        }
+        if (Pressed(VK_PRIOR)) {
+            g_boardPage = std::max(0, g_boardPage - 1);
         }
     }
     if (Pressed(g_config.hotkeyCyclePreset)) {
@@ -286,11 +325,22 @@ void HandleHotkeys() {
         }
     }
     if (Pressed(g_config.hotkeyZoomOut) || Pressed(VK_SUBTRACT)) {
-        g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
+        if (g_config.minimapZoomStep == 0 && g_config.zoomMeters < 420.0f) {
+            g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
+        } else if (g_config.minimapZoomStep < 2) {
+            ++g_config.minimapZoomStep;
+            static constexpr const char* kZoomNames[3] = {
+                "Cruising", "Regional (520m)", "Full-Map Tactical"};
+            PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
+        } else {
+            g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
+        }
     }
     if (Pressed(g_config.hotkeyReload)) {
         g_config = LoadConfig(g_modDir);
         g_overpackRadiusMeters.store(g_config.overpackRadiusMeters, std::memory_order_relaxed);
+        g_routePlanner.slotBudget = g_config.routeSlotBudget;
+        ++g_routePlanner.revision;
         g_logisticsQueue.Reset();
         g_frameLogiGen = 0;
         g_lockedPlanApplied = false;
@@ -344,8 +394,9 @@ void HandleHotkeys() {
             svPtr = g_savePtr;
         }
         if (gs.buildOk && gs.base && svPtr) {
-            std::thread([base = gs.base, svPtr]() {
-                DumpLiveSslProbe(base, g_modDir, *svPtr);
+            const StringTable* strPtr = &g_data.strings();
+            std::thread([base = gs.base, gs, svPtr, strPtr]() {
+                DumpLiveSslProbe(base, g_modDir, gs, *svPtr, strPtr);
             }).detach();
         }
         Log("dump: base=%p tc=%p vehicle=%p rb=%p addon=%p", reinterpret_cast<void*>(gs.base),
@@ -398,8 +449,10 @@ void DrawFrame() {
     const bool dataNeeded = g_config.minimapEnabled || g_config.showQuestPanel ||
                             g_config.showStatus || g_config.showNearbyNeeds ||
                             g_config.showLogisticsBoard || g_config.captureOnStart;
-    const bool stable = g_haveValidSince &&
-                        (now - g_validSince >= std::chrono::milliseconds(g_config.dataDelayMs));
+    const bool stable =
+        g_initialDataReady ||
+        (g_haveValidSince && (now - g_validSince >= std::chrono::milliseconds(g_config.dataDelayMs)));
+    if (stable && gs.valid && !gs.levelId.empty()) g_initialDataReady = true;
     if (dataNeeded && stable && gs.valid && !gs.levelId.empty()) {
         g_data.EnsureLevel(gs.levelId);
     }
@@ -428,9 +481,10 @@ void DrawFrame() {
     // Gate submission on visible HUD consumers AND skip background scanning while Alt+L
     // plan lock is active; render thread only performs an O(N) spatial bearing/distance refresh.
     const bool hudVisible =
-        (g_config.hudPreset != 3) &&
-        (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
-         g_config.showNearbyNeeds || g_config.showLogisticsBoard || g_capturePending);
+        g_config.showLogisticsBoard ||
+        ((g_config.hudPreset != 3) &&
+         (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
+          g_config.showNearbyNeeds || g_capturePending));
     const MapLogistics* frameLogiPtr = nullptr;
     const auto* worldVehicles = g_data.WorldVehiclesFor(gs.levelId);
     if (level && level->loaded) {
@@ -506,7 +560,8 @@ void DrawFrame() {
                 if (!g_lockedPlanApplied || g_lockedSaveRev != save.revision ||
                     g_lockedPlannerRev != g_routePlanner.revision ||
                     g_frameLogiLevel != level->id) {
-                    ApplyLockedPlan(g_frameLogi, g_lockedPlan, save, &g_routePlanner);
+                    ApplyLockedPlan(g_frameLogi, g_lockedPlan, save, &g_routePlanner, level,
+                                    &g_data.strings());
                     g_lockedPlanApplied = true;
                     g_lockedSaveRev = save.revision;
                     g_lockedPlannerRev = g_routePlanner.revision;
@@ -533,7 +588,8 @@ void DrawFrame() {
             : 0;
     DrawOverlay(gs, save, g_config, level, mapTex, g_data.strings(), g_fonts, g_data.siblings(),
                 &g_routePlanner, &g_overlayFeedback,
-                g_toast.remainingSec > 0.0f ? &g_toast : nullptr, worldVehicles, frameLogiPtr);
+                g_toast.remainingSec > 0.0f ? &g_toast : nullptr, worldVehicles, frameLogiPtr,
+                g_boardPage);
 }
 
 void CreateRenderTarget() {
@@ -646,6 +702,40 @@ bool EnsureDevice(IDXGISwapChain* swapchain) {
     return g_imguiReady && g_rtv != nullptr;
 }
 
+float HalfToFloat(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t fBits = 0;
+    if (exp == 0) {
+        if (mant != 0) {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            fBits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        } else {
+            fBits = sign;
+        }
+    } else if (exp == 31) {
+        fBits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        fBits = sign | (static_cast<uint32_t>(exp + 112) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &fBits, sizeof(out));
+    return out;
+}
+
+uint8_t LinearToSrgbByte(float v) {
+    v = std::clamp(v, 0.0f, 1.0f);
+    const float s = (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s * 255.0f)), 0, 255));
+}
+
 void CaptureBackbuffer() {
     if (!g_swapchain || !g_device || !g_context) return;
     ID3D11Texture2D* back = nullptr;
@@ -657,7 +747,28 @@ void CaptureBackbuffer() {
     }
     D3D11_TEXTURE2D_DESC desc{};
     back->GetDesc(&desc);
+
+    ID3D11Texture2D* srcTex = back;
+    ID3D11Texture2D* resolved = nullptr;
+    if (desc.SampleDesc.Count > 1) {
+        D3D11_TEXTURE2D_DESC resDesc = desc;
+        resDesc.SampleDesc.Count = 1;
+        resDesc.SampleDesc.Quality = 0;
+        resDesc.BindFlags = 0;
+        resDesc.MiscFlags = 0;
+        if (SUCCEEDED(g_device->CreateTexture2D(&resDesc, nullptr, &resolved)) && resolved) {
+            g_context->ResolveSubresource(resolved, 0, back, 0, desc.Format);
+            srcTex = resolved;
+        } else {
+            Log("capture: MSAA resolve texture failed");
+            back->Release();
+            return;
+        }
+    }
+
     D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.SampleDesc.Count = 1;
+    stagingDesc.SampleDesc.Quality = 0;
     stagingDesc.Usage = D3D11_USAGE_STAGING;
     stagingDesc.BindFlags = 0;
     stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -667,23 +778,35 @@ void CaptureBackbuffer() {
     ID3D11Texture2D* staging = nullptr;
     if (FAILED(g_device->CreateTexture2D(&stagingDesc, nullptr, &staging)) || !staging) {
         Log("capture: staging texture failed");
+        if (resolved) resolved->Release();
         back->Release();
         return;
     }
-    g_context->CopyResource(staging, back);
+    g_context->CopyResource(staging, srcTex);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(g_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+        const bool isFp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                           desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         std::vector<uint8_t> rgba(static_cast<size_t>(desc.Width) * desc.Height * 4);
         for (UINT y = 0; y < desc.Height; ++y) {
             const auto* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
             auto* dst = rgba.data() + static_cast<size_t>(y) * desc.Width * 4;
-            for (UINT x = 0; x < desc.Width; ++x) {
-                dst[x * 4 + 0] = bgra ? src[x * 4 + 2] : src[x * 4 + 0];
-                dst[x * 4 + 1] = src[x * 4 + 1];
-                dst[x * 4 + 2] = bgra ? src[x * 4 + 0] : src[x * 4 + 2];
-                dst[x * 4 + 3] = 255;
+            if (isFp16) {
+                const auto* src16 = reinterpret_cast<const uint16_t*>(src);
+                for (UINT x = 0; x < desc.Width; ++x) {
+                    dst[x * 4 + 0] = LinearToSrgbByte(HalfToFloat(src16[x * 4 + 0]));
+                    dst[x * 4 + 1] = LinearToSrgbByte(HalfToFloat(src16[x * 4 + 1]));
+                    dst[x * 4 + 2] = LinearToSrgbByte(HalfToFloat(src16[x * 4 + 2]));
+                    dst[x * 4 + 3] = 255;
+                }
+            } else {
+                for (UINT x = 0; x < desc.Width; ++x) {
+                    dst[x * 4 + 0] = bgra ? src[x * 4 + 2] : src[x * 4 + 0];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = bgra ? src[x * 4 + 0] : src[x * 4 + 2];
+                    dst[x * 4 + 3] = 255;
+                }
             }
         }
         g_context->Unmap(staging, 0);
@@ -697,24 +820,30 @@ void CaptureBackbuffer() {
         }
     }
     staging->Release();
+    if (resolved) resolved->Release();
     back->Release();
 }
 
 HRESULT WINAPI ResizeBuffersHook(IDXGISwapChain* swapchain, UINT count, UINT width, UINT height,
                                   DXGI_FORMAT format, UINT flags) {
-    std::lock_guard<std::mutex> lock(g_renderMutex);
+    std::unique_lock<std::mutex> lock(g_renderMutex);
     if (g_rtv) {
         g_rtv->Release();
         g_rtv = nullptr;
     }
+    lock.unlock();
     const HRESULT hr = g_originalResizeBuffers(swapchain, count, width, height, format, flags);
+    lock.lock();
     if (SUCCEEDED(hr) && swapchain == g_swapchain) CreateRenderTarget();
     return hr;
 }
 
 HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) {
-    std::lock_guard<std::mutex> lock(g_renderMutex);
-    if (!EnsureDevice(swapchain)) return g_originalPresent(swapchain, syncInterval, flags);
+    std::unique_lock<std::mutex> lock(g_renderMutex);
+    if (!EnsureDevice(swapchain)) {
+        lock.unlock();
+        return g_originalPresent(swapchain, syncInterval, flags);
+    }
 
     HandleHotkeys();
     ImGui_ImplDX11_NewFrame();
@@ -729,6 +858,7 @@ HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT fl
         g_capturePending = false;
         if (!g_captureLevel.empty()) g_lastCapturedLevel = g_captureLevel;
     }
+    lock.unlock();
     return g_originalPresent(swapchain, syncInterval, flags);
 }
 

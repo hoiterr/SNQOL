@@ -56,14 +56,19 @@ struct OpenPin {
     int rewardExp = 0;
 };
 
+enum class TrackedRowKind { Cargo, Trailer, Repair, Visit };
+
 struct TrackedCargoRow {
+    TrackedRowKind kind = TrackedRowKind::Cargo;
     std::string cargoId;
+    std::string truckId;
     std::string cargoName;
     std::string dropoffZoneId;
     std::string dropoffZoneName;
     int cur = 0;
     int aim = 0;
     int slots = 1;  // per unit; -1 = log carrier
+    bool completed = false;
     bool hasLocalSource = false;
     bool sourceIsCraft = false;
     std::string craftRecipeHint;
@@ -108,12 +113,17 @@ struct TrackedJobSummary {
     int totalOnTruckUnits = 0;
     int totalOnTruckLoose = 0;
     bool hasLogs = false;
-    int capacitySlots = 0;   // truck + trailer slots known this frame
-    int overpackSlots = 0;   // remaining demand beyond capacity
-    int runCount = 1;        // trips needed when overpack is not allowed
+    int occupiedSlots = 0;         // bed + trailer slots currently occupied by carried cargo
+    int truckCapacitySlots = 0;    // truck bed slot capacity
+    int trailerCapacitySlots = 0;  // attached trailer slot capacity
+    int capacitySlots = 0;         // truck + trailer slots known this frame
+    int overpackSlots = 0;         // occupied + remaining demand beyond capacity
+    int runCount = 1;              // trips needed when overpack is not allowed
     bool capacityKnown = false;
     bool trailerAttached = false;
     bool cargoUnknown = false;
+    bool lockedContractMismatch = false;
+    std::string lockedContractTitle;
     bool readyNow = false;          // every remaining unit of this stage is on the truck
     std::string readyZoneName;      // where to deliver it
     float readyDist = 0.0f;
@@ -321,6 +331,7 @@ struct RouteStopItem {
     std::string cargoId;
     std::string cargoName;
     int count = 0;
+    int baselineCarried = 0;
     int slots = 0;
     bool hasLogs = false;
     std::string questId;
@@ -344,10 +355,11 @@ struct RouteStop {
     float distFromPrev = 0.0f;
     float distFromPlayer = 0.0f;
     float relAngleFromPlayer = 0.0f;
-    int deltaSlots = 0;  // +slots on pickup, -slots on dropoff
-    int overpackUnits = 0;  // units beyond the slot budget carried loose on this leg
+    int deltaSlots = 0;      // +slots on pickup, -slots on dropoff
+    int overpackSlots = 0;   // slots beyond the slot budget carried loose on this leg
     int onTruckUnits = 0;
     int onTruckLooseUnits = 0;
+    bool completedByManual = false;
     std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
     std::vector<RouteStopItem> items;
     std::string headline;  // e.g. "PICK UP @ Lumber Mill"
@@ -381,6 +393,12 @@ struct RoutePlan {
     int overpackCandidates = 0;       // jobs that fit only if the excess rides loose
     float overpackTripMeters = 0.0f;  // separate trips those jobs would otherwise cost
     bool locked = false;              // Alt+L: plan frozen, world scanning suppressed
+    bool isOffRoute = false;
+    float offRouteMeters = 0.0f;
+    float backToRouteX = 0.0f;
+    float backToRouteZ = 0.0f;
+    bool capacityShrankWhileLocked = false;
+    std::string capacityNotice;
 };
 
 // Clamps a dropoff's item counts to the units actually carried (consuming them from
@@ -448,6 +466,11 @@ struct MapLogistics {
 struct LockedPlan {
     bool valid = false;
     std::string levelId;
+    std::string trackedQuestId;
+    std::string trackedTitle;
+    int lockCapacitySlots = 0;
+    bool lockTrailerAttached = false;
+    TrackedJobSummary tracked;
     RoutePlan route;
     LoadPlan loadPlan;
     std::vector<TripSuggestion> quickWins;
@@ -455,10 +478,11 @@ struct LockedPlan {
 };
 
 LockedPlan CaptureLockedPlan(const MapLogistics& logi, const std::string& levelId);
-// Serves the frozen plan but keeps step progress live: a pickup already carried (or marked
-// visited) completes, and activeStopIndex advances to the next unfinished stop.
+// Serves the frozen plan but keeps step progress live: pickups, dropoffs, visits, and
+// accept stops complete monotonically and activeStopIndex advances to the next unfinished stop.
 void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveState& save,
-                     const RoutePlannerState* planner);
+                     const RoutePlannerState* planner, const LevelInfo* level = nullptr,
+                     const StringTable* strings = nullptr);
 
 // Relative bearing from player heading: 0 = straight ahead, +pi/2 = right, -pi/2 = left.
 float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float dz);

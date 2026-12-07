@@ -23,11 +23,13 @@ bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* s
 // Build-specific: callers must check GameState::buildOk first.
 bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings = nullptr,
                   bool forceRescanCtrl = false, bool* hasLiveWaypoints = nullptr,
-                  const GameState* gs = nullptr, float overpackRadiusMeters = 26.0f);
+                  const GameState* gs = nullptr, float overpackRadiusMeters = 26.0f,
+                  bool readOnlyProbe = false);
 
 // Read-only diagnostic dump of cached SSL VM roots and live mission state to
 // VXNQRQoL-probe.txt (triggered via F6).
-bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const SaveState& save);
+bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameState& gsSnapshot,
+                      const SaveState& save, const StringTable* strings = nullptr);
 
 // Newest <slotPrefix>sts_level_<id>.cfg / <slotPrefix>fog_level_<id>.cfg in the save
 // directory for the active save slot (slotIndex 0="", 1="1_", 2="2_", 3="3_", or -1=any).

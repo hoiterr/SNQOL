@@ -12,6 +12,7 @@ export interface ParsedRnavGrid {
   halfMapZ: number;
   cells: Uint8Array;
   baseCosts: Float32Array;
+  searchBaseCosts: Float32Array;
   minCellCost: number;
   roadCells: number;
   offroadCells: number;
@@ -27,12 +28,16 @@ export interface ParsedRnavGrid {
 }
 
 interface TerrainCostLayer {
-  effectiveCosts: Float32Array;
+  hardCosts: Float32Array;
+  softCosts: Float32Array;
   blockerTags: Uint8Array;
   activeBlockers: number[];
 }
 
-const BLOCKER_PENALTY = 45.0;
+const OFFROAD_SCALE = 2.0;
+const BLOCKER_PAD_METERS = 36.0;
+const BLOCKER_CORE_SOFT_PENALTY = 60.0;
+const BLOCKER_OFFROAD_PAD_PENALTY = 400.0;
 const MAX_LAYER_CACHE = 24;
 
 // 8-way neighbor offsets and step multipliers
@@ -41,7 +46,7 @@ const DZ = [0, 0, 1, -1, 1, -1, 1, -1];
 const STEP_MULT = [1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2];
 
 export function parseRnavBuffer(buf: Buffer): ParsedRnavGrid {
-  if (buf.byteLength < 28) {
+  if (buf.byteLength < 30) {
     throw new Error(`RNAV buffer too small (${buf.byteLength} bytes)`);
   }
   const magic = buf.subarray(0, 4).toString('ascii');
@@ -103,6 +108,7 @@ export function parseRnavBuffer(buf: Buffer): ParsedRnavGrid {
   }
 
   const baseCosts = new Float32Array(totalCells);
+  const searchBaseCosts = new Float32Array(totalCells);
   let minCellCost = Infinity;
   let roadCells = 0;
   let offroadCells = 0;
@@ -112,12 +118,14 @@ export function parseRnavBuffer(buf: Buffer): ParsedRnavGrid {
     const v = cells[i];
     if (v === 0) {
       baseCosts[i] = 0;
+      searchBaseCosts[i] = 0;
       impassableCells++;
     } else {
       const cost = v * 0.1;
       baseCosts[i] = cost;
+      searchBaseCosts[i] = v > 30 ? cost * OFFROAD_SCALE : cost;
       if (cost < minCellCost) minCellCost = cost;
-      if (v <= 28) {
+      if (v <= 30) {
         roadCells++;
       } else {
         offroadCells++;
@@ -138,6 +146,7 @@ export function parseRnavBuffer(buf: Buffer): ParsedRnavGrid {
     halfMapZ: mapZ * 0.5,
     cells,
     baseCosts,
+    searchBaseCosts,
     minCellCost,
     roadCells,
     offroadCells,
@@ -160,11 +169,27 @@ export function cellToWorld(grid: ParsedRnavGrid, ix: number, iz: number): Route
   };
 }
 
-function findNearestPassable(grid: ParsedRnavGrid, sx: number, sz: number): [number, number] | null {
-  const startIdx = sz * grid.gridW + sx;
-  if (grid.baseCosts[startIdx] > 0) return [sx, sz];
+function findNearestPassable(
+  grid: ParsedRnavGrid,
+  sx: number,
+  sz: number,
+  blockerTags: Uint8Array | null,
+): [number, number] | null {
+  const isRoad = (x: number, z: number): boolean => {
+    const idx = z * grid.gridW + x;
+    if (grid.cells[idx] === 0 || grid.cells[idx] > 30) return false;
+    if (blockerTags && blockerTags[idx] !== 0) return false;
+    return true;
+  };
+  const isAnyPassable = (x: number, z: number): boolean => {
+    const idx = z * grid.gridW + x;
+    if (grid.cells[idx] === 0) return false;
+    if (blockerTags && blockerTags[idx] !== 0) return false;
+    return true;
+  };
+  if (isRoad(sx, sz)) return [sx, sz];
 
-  for (let r = 1; r <= 18; r++) {
+  for (let r = 1; r <= 12; r++) {
     let bestX = -1;
     let bestZ = -1;
     let bestScore = Infinity;
@@ -175,14 +200,34 @@ function findNearestPassable(grid: ParsedRnavGrid, sx: number, sz: number): [num
         if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
         const nx = sx + dx;
         if (nx < 0 || nx >= grid.gridW) continue;
-        const cost = grid.baseCosts[nz * grid.gridW + nx];
-        if (cost > 0) {
-          const score = Math.hypot(dx, dz) + cost * 0.1;
-          if (score < bestScore) {
-            bestScore = score;
-            bestX = nx;
-            bestZ = nz;
-          }
+        if (!isRoad(nx, nz)) continue;
+        const score = grid.cells[nz * grid.gridW + nx] + Math.hypot(dx, dz);
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = nx;
+          bestZ = nz;
+        }
+      }
+    }
+    if (bestX >= 0) return [bestX, bestZ];
+  }
+  for (let r = 0; r <= 18; r++) {
+    let bestX = -1;
+    let bestZ = -1;
+    let bestScore = Infinity;
+    for (let dz = -r; dz <= r; dz++) {
+      const nz = sz + dz;
+      if (nz < 0 || nz >= grid.gridH) continue;
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
+        const nx = sx + dx;
+        if (nx < 0 || nx >= grid.gridW) continue;
+        if (!isAnyPassable(nx, nz)) continue;
+        const score = grid.cells[nz * grid.gridW + nx] + Math.hypot(dx, dz);
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = nx;
+          bestZ = nz;
         }
       }
     }
@@ -207,16 +252,20 @@ function getOrBuildCostLayer(
     return { layer: cached, cacheHit: true };
   }
 
-  const total = grid.baseCosts.length;
-  const effectiveCosts = new Float32Array(grid.baseCosts);
+  const total = grid.searchBaseCosts.length;
+  const hardCosts = new Float32Array(grid.searchBaseCosts);
+  const softCosts = new Float32Array(grid.searchBaseCosts);
   const blockerTags = new Uint8Array(total);
+  const offroadPadded = new Uint8Array(total);
 
   for (const idx of activeIndices) {
     const rb = grid.blockers[idx];
     if (!rb) continue;
     const [cx, cz] = worldToCell(grid, rb.x, rb.z);
-    const cr = Math.max(2, Math.ceil(rb.radius * grid.invCellMeters));
+    const padRadius = rb.radius + BLOCKER_PAD_METERS;
+    const cr = Math.max(2, Math.ceil(padRadius * grid.invCellMeters));
     const rSq = rb.radius * rb.radius;
+    const padSq = padRadius * padRadius;
     const tag = Math.min(254, idx + 1);
 
     for (let dz = -cr; dz <= cr; dz++) {
@@ -229,21 +278,25 @@ function getOrBuildCostLayer(
         const wp = cellToWorld(grid, nx, nz);
         const ex = wp.x - rb.x;
         const ez = wp.z - rb.z;
-        if (ex * ex + ez * ez <= rSq) {
-          const cellIdx = rowBase + nx;
-          if (blockerTags[cellIdx] === 0) {
-            blockerTags[cellIdx] = tag;
-            if (effectiveCosts[cellIdx] > 0) {
-              effectiveCosts[cellIdx] += BLOCKER_PENALTY;
-            }
-          }
+        const dSq = ex * ex + ez * ez;
+        if (dSq > padSq) continue;
+        const cellIdx = rowBase + nx;
+        if (dSq <= rSq) {
+          if (blockerTags[cellIdx] === 0) blockerTags[cellIdx] = tag;
+          hardCosts[cellIdx] = 0;
+          if (softCosts[cellIdx] > 0) softCosts[cellIdx] += BLOCKER_CORE_SOFT_PENALTY;
+        } else if (grid.cells[cellIdx] > 30 && offroadPadded[cellIdx] === 0) {
+          offroadPadded[cellIdx] = 1;
+          if (hardCosts[cellIdx] > 0) hardCosts[cellIdx] += BLOCKER_OFFROAD_PAD_PENALTY;
+          if (softCosts[cellIdx] > 0) softCosts[cellIdx] += BLOCKER_OFFROAD_PAD_PENALTY;
         }
       }
     }
   }
 
   const layer: TerrainCostLayer = {
-    effectiveCosts,
+    hardCosts,
+    softCosts,
     blockerTags,
     activeBlockers: activeIndices,
   };
@@ -422,8 +475,26 @@ export function computeRoadRoute(
   const [rawSx, rawSz] = worldToCell(grid, opts.startX, opts.startZ);
   const [rawGx, rawGz] = worldToCell(grid, opts.goalX, opts.goalZ);
 
-  const snappedStart = findNearestPassable(grid, rawSx, rawSz);
-  const snappedGoal = findNearestPassable(grid, rawGx, rawGz);
+  // Determine active blockers (skip finished quests and blockers at start/goal)
+  const activeIndices: number[] = [];
+  if (respectRoadblocks) {
+    for (let i = 0; i < grid.blockers.length; i++) {
+      const rb = grid.blockers[i];
+      if (opts.finishedQuests && opts.finishedQuests.has(rb.questId)) continue;
+      const thresh = rb.radius + 14.0;
+      const threshSq = thresh * thresh;
+      const dsSq = (opts.startX - rb.x) ** 2 + (opts.startZ - rb.z) ** 2;
+      const dgSq = (opts.goalX - rb.x) ** 2 + (opts.goalZ - rb.z) ** 2;
+      if (dsSq <= threshSq || dgSq <= threshSq) continue;
+      activeIndices.push(i);
+    }
+  }
+
+  const { layer, cacheHit } = getOrBuildCostLayer(grid, activeIndices);
+  const blockerTags = layer ? layer.blockerTags : null;
+
+  const snappedStart = findNearestPassable(grid, rawSx, rawSz, blockerTags);
+  const snappedGoal = findNearestPassable(grid, rawGx, rawGz, blockerTags);
   if (!snappedStart || !snappedGoal) {
     return {
       valid: false,
@@ -441,102 +512,92 @@ export function computeRoadRoute(
     };
   }
 
-  const [sx, sz] = snappedStart;
-  const [gx, gz] = snappedGoal;
-
-  // Determine active blockers (skip finished quests and blockers at start/goal)
-  const activeIndices: number[] = [];
-  if (respectRoadblocks) {
-    for (let i = 0; i < grid.blockers.length; i++) {
-      const rb = grid.blockers[i];
-      if (opts.finishedQuests && opts.finishedQuests.has(rb.questId)) continue;
-      const thresh = rb.radius + 14.0;
-      const threshSq = thresh * thresh;
-      const dsSq = (opts.startX - rb.x) ** 2 + (opts.startZ - rb.z) ** 2;
-      const dgSq = (opts.goalX - rb.x) ** 2 + (opts.goalZ - rb.z) ** 2;
-      if (dsSq <= threshSq || dgSq <= threshSq) continue;
-      activeIndices.push(i);
-    }
-  }
-
-  const { layer, cacheHit } = getOrBuildCostLayer(grid, activeIndices);
-  const costs = layer ? layer.effectiveCosts : grid.baseCosts;
-  const blockerTags = layer ? layer.blockerTags : null;
-
   const w = grid.gridW;
   const h = grid.gridH;
   const total = w * h;
-  const startIdx = sz * w + sx;
-  const goalIdx = gz * w + gx;
-
-  const gScore = new Float32Array(total);
-  gScore.fill(Infinity);
-  const cameFrom = new Int32Array(total);
-  cameFrom.fill(-1);
-  const closed = new Uint8Array(total);
-
   const edgeHalfScale = new Float32Array(8);
   for (let d = 0; d < 8; d++) {
     edgeHalfScale[d] = 0.5 * STEP_MULT[d] * grid.cellMeters;
   }
 
-  const hScale = grid.minCellCost * grid.cellMeters;
-  const heuristic = (ix: number, iz: number): number => {
-    const adx = Math.abs(ix - gx);
-    const adz = Math.abs(iz - gz);
-    const diag = Math.min(adx, adz);
-    const straight = Math.max(adx, adz) - diag;
-    return (diag * Math.SQRT2 + straight) * hScale;
+  let nodesExpanded = 0;
+  const runAStar = (
+    costs: Float32Array,
+    snapTags: Uint8Array | null,
+    costCutoff = Infinity,
+  ): { found: boolean; goalG: number; startIdx: number; goalIdx: number; cameFrom: Int32Array } => {
+    const ss = findNearestPassable(grid, rawSx, rawSz, snapTags);
+    const sg = findNearestPassable(grid, rawGx, rawGz, snapTags);
+    if (!ss || !sg) {
+      return { found: false, goalG: Infinity, startIdx: -1, goalIdx: -1, cameFrom: new Int32Array(0) };
+    }
+    const [sx, sz] = ss;
+    const [gx, gz] = sg;
+    const startIdx = sz * w + sx;
+    const goalIdx = gz * w + gx;
+    const gScore = new Float32Array(total);
+    gScore.fill(Infinity);
+    const cameFrom = new Int32Array(total);
+    cameFrom.fill(-1);
+    const closed = new Uint8Array(total);
+    const hScale = grid.minCellCost * grid.cellMeters;
+    const heuristic = (ix: number, iz: number): number => {
+      const adx = Math.abs(ix - gx);
+      const adz = Math.abs(iz - gz);
+      const diag = Math.min(adx, adz);
+      const straight = Math.max(adx, adz) - diag;
+      return (diag * Math.SQRT2 + straight) * hScale;
+    };
+    const heap = new BinaryMinHeap(4096);
+    gScore[startIdx] = 0;
+    const hStart = heuristic(sx, sz);
+    if (hStart >= costCutoff) {
+      return { found: false, goalG: Infinity, startIdx, goalIdx, cameFrom };
+    }
+    heap.push(startIdx, hStart);
+    let found = false;
+    while (heap.size > 0) {
+      const cur = heap.pop();
+      if (closed[cur]) continue;
+      if (gScore[cur] + heuristic(cur % w, Math.floor(cur / w)) >= costCutoff) break;
+      closed[cur] = 1;
+      nodesExpanded++;
+      if (cur === goalIdx) {
+        found = true;
+        break;
+      }
+      const cx = cur % w;
+      const cz = (cur - cx) / w;
+      const curG = gScore[cur];
+      const curCost = costs[cur];
+      for (let d = 0; d < 8; d++) {
+        const nx = cx + DX[d];
+        const nz = cz + DZ[d];
+        if (nx < 0 || nx >= w || nz < 0 || nz >= h) continue;
+        const nIdx = nz * w + nx;
+        if (closed[nIdx]) continue;
+        const nCost = costs[nIdx];
+        if (nCost <= 0) continue;
+        if (d >= 4 && (costs[cz * w + nx] <= 0 || costs[nz * w + cx] <= 0)) continue;
+        const nextG = curG + (curCost + nCost) * edgeHalfScale[d];
+        const nextF = nextG + heuristic(nx, nz);
+        if (nextF < costCutoff && nextG < gScore[nIdx]) {
+          gScore[nIdx] = nextG;
+          cameFrom[nIdx] = cur;
+          heap.push(nIdx, nextF);
+        }
+      }
+    }
+    return { found, goalG: gScore[goalIdx], startIdx, goalIdx, cameFrom };
   };
 
-  const heap = new BinaryMinHeap(4096);
-  gScore[startIdx] = 0;
-  heap.push(startIdx, heuristic(sx, sz));
-
-  let found = false;
-  let nodesExpanded = 0;
-
-  while (heap.size > 0) {
-    const cur = heap.pop();
-    if (closed[cur]) continue;
-    closed[cur] = 1;
-    nodesExpanded++;
-
-    if (cur === goalIdx) {
-      found = true;
-      break;
-    }
-
-    const cx = cur % w;
-    const cz = (cur - cx) / w;
-    const curG = gScore[cur];
-    const curCost = costs[cur];
-
-    for (let d = 0; d < 8; d++) {
-      const nx = cx + DX[d];
-      const nz = cz + DZ[d];
-      if (nx < 0 || nx >= w || nz < 0 || nz >= h) continue;
-      const nIdx = nz * w + nx;
-      if (closed[nIdx]) continue;
-      const nCost = costs[nIdx];
-      if (nCost <= 0) continue;
-
-      // Prevent diagonal corner cutting through impassable walls
-      if (d >= 4) {
-        if (costs[cz * w + nx] <= 0 || costs[nz * w + cx] <= 0) continue;
-      }
-
-      const stepCost = (curCost + nCost) * edgeHalfScale[d];
-      const nextG = curG + stepCost;
-      if (nextG < gScore[nIdx]) {
-        gScore[nIdx] = nextG;
-        cameFrom[nIdx] = cur;
-        heap.push(nIdx, nextG + heuristic(nx, nz));
-      }
-    }
+  // Pass 1: hard blocker exclusion; Pass 2: soft core fallback if isolated
+  let runRes = runAStar(layer ? layer.hardCosts : grid.searchBaseCosts, blockerTags);
+  if (!runRes.found && layer) {
+    runRes = runAStar(layer.softCosts, blockerTags);
   }
 
-  if (!found) {
+  if (!runRes.found) {
     return {
       valid: false,
       levelId: opts.levelId,
@@ -556,7 +617,7 @@ export function computeRoadRoute(
   // Reconstruct cell path and detect any crossed blocker tags
   const rawPts: RoutePoint[] = [];
   const crossedSet = new Set<string>();
-  let cur = goalIdx;
+  let cur = runRes.goalIdx;
   while (cur !== -1) {
     if (blockerTags && blockerTags[cur] > 0) {
       const bIdx = blockerTags[cur] - 1;
@@ -565,8 +626,8 @@ export function computeRoadRoute(
     const cx = cur % w;
     const cz = (cur - cx) / w;
     rawPts.push(cellToWorld(grid, cx, cz));
-    if (cur === startIdx) break;
-    cur = cameFrom[cur];
+    if (cur === runRes.startIdx) break;
+    cur = runRes.cameFrom[cur];
   }
   rawPts.reverse();
 
@@ -585,11 +646,37 @@ export function computeRoadRoute(
     );
   }
 
-  // Determine which active blockers were cleanly avoided (active & not crossed)
+  // Blocker-ellipse unblocked check: only report blockers that actually caused a detour
   const avoidedSet = new Set<string>();
-  for (const idx of activeIndices) {
-    const qid = grid.blockers[idx].questId;
-    if (!crossedSet.has(qid)) avoidedSet.add(qid);
+  if (layer && layer.activeBlockers.length > 0 && runRes.goalG > 35.0) {
+    let inEllipse = false;
+    for (const bi of layer.activeBlockers) {
+      const rb = grid.blockers[bi];
+      const minVia =
+        Math.hypot(opts.startX - rb.x, opts.startZ - rb.z) +
+        Math.hypot(opts.goalX - rb.x, opts.goalZ - rb.z) -
+        (rb.radius * 2.0 + 120.0);
+      if (minVia + 35.0 < runRes.goalG) {
+        inEllipse = true;
+        break;
+      }
+    }
+    if (inEllipse) {
+      const unblocked = runAStar(grid.searchBaseCosts, null, runRes.goalG - 35.0);
+      if (unblocked.found && runRes.goalG > unblocked.goalG + 35.0) {
+        let uc = unblocked.goalIdx;
+        while (uc !== -1) {
+          const tag = layer.blockerTags[uc];
+          if (tag > 0) {
+            const bIdx = tag - 1;
+            const qid = grid.blockers[bIdx]?.questId;
+            if (qid && !crossedSet.has(qid)) avoidedSet.add(qid);
+          }
+          if (uc === unblocked.startIdx) break;
+          uc = unblocked.cameFrom[uc];
+        }
+      }
+    }
   }
 
   return {

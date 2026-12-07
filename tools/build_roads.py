@@ -64,6 +64,27 @@ def box_blur(arr: np.ndarray, r: int) -> np.ndarray:
     return ((cs2[k:, :] - cs2[:-k, :]) / k).astype(np.float32)
 
 
+def morph_close_roads(mask: np.ndarray, r: int = 1) -> np.ndarray:
+    if r <= 0:
+        return mask
+    cur = mask.astype(bool, copy=True)
+    for _ in range(r):
+        p = np.pad(cur, 1, mode="edge")
+        cur = (
+            p[:-2, :-2] | p[:-2, 1:-1] | p[:-2, 2:] |
+            p[1:-1, :-2] | p[1:-1, 1:-1] | p[1:-1, 2:] |
+            p[2:, :-2] | p[2:, 1:-1] | p[2:, 2:]
+        )
+    for _ in range(r):
+        p = np.pad(cur, 1, mode="edge")
+        cur = (
+            p[:-2, :-2] & p[:-2, 1:-1] & p[:-2, 2:] &
+            p[1:-1, :-2] & p[1:-1, 1:-1] & p[1:-1, 2:] &
+            p[2:, :-2] & p[2:, 1:-1] & p[2:, 2:]
+        )
+    return cur
+
+
 def decrypt_level_bin(bin_path: Path) -> dict:
     raw = bin_path.read_bytes()
     dec = bytes(b ^ XOR_KEY[i % len(XOR_KEY)] for i, b in enumerate(raw))
@@ -301,8 +322,8 @@ def build_one_level(level: str, pak_dir: Path, cell_meters: float = 4.0) -> tupl
     ys = np.linspace(0, h1 - 1, gh).astype(int)
     xs = np.linspace(0, w1 - 1, gw).astype(int)
 
-    paved_f = box_blur(paved.astype(np.float32), 2)[np.ix_(ys, xs)] > 0.18
-    dirt_f = box_blur((paved | dirt).astype(np.float32), 2)[np.ix_(ys, xs)] > 0.16
+    paved_f = morph_close_roads(box_blur(paved.astype(np.float32), 2)[np.ix_(ys, xs)] > 0.18, r=1)
+    dirt_f = morph_close_roads(box_blur((paved | dirt).astype(np.float32), 2)[np.ix_(ys, xs)] > 0.16, r=1)
     wvis_f = box_blur(water_vis.astype(np.float32), 1)[np.ix_(ys, xs)] > 0.55
 
     if hm is not None:
@@ -346,8 +367,8 @@ def build_one_level(level: str, pak_dir: Path, cell_meters: float = 4.0) -> tupl
     cost = np.full((gh, gw), 10.5, dtype=np.float32)
     cost += np.clip(grade - 0.10, 0.0, 2.0) * 22.0
     cost += np.clip(snow_d / 255.0, 0.0, 1.0) * 2.5
-    cost = np.where(dirt_f, 1.35 + np.clip(grade - 0.15, 0.0, 1.0) * 4.0, cost)
-    cost = np.where(paved_f, 1.00 + np.clip(grade - 0.15, 0.0, 1.0) * 3.0, cost)
+    cost = np.where(dirt_f, np.minimum(1.35 + np.clip(grade - 0.15, 0.0, 1.0) * 4.0, 3.0), cost)
+    cost = np.where(paved_f, np.minimum(1.00 + np.clip(grade - 0.15, 0.0, 1.0) * 3.0, 3.0), cost)
     cost = np.where((wdepth > 0.25) & (~paved_f) & (~dirt_f), cost + wdepth * 8.0, cost)
 
     # Ensure zone centers themselves are passable yard cells so warehouse/dropoff entry is smooth
