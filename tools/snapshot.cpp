@@ -1764,6 +1764,57 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Lost Bags spawn-on-accept routing, 4x1 Cement splits, localized names, & 5s rig\n";
     }
 
+    // 7f. F12 Cargo Manifest regional totals, otherMapsSummary, best bulk source, & spawn/unlock sources
+    {
+        LevelInfo blackRiver, smith, islandLake, drummond;
+        assert(LoadLevelInfo(dataDir, "level_us_01_01", blackRiver, nullptr));
+        assert(LoadLevelInfo(dataDir, "level_us_01_02", smith, nullptr));
+        assert(LoadLevelInfo(dataDir, "level_us_01_03", islandLake, nullptr));
+        assert(LoadLevelInfo(dataDir, "level_us_01_04_new", drummond, nullptr));
+
+        SaveState miSave;
+        miSave.valid = true;
+        miSave.lastLevel = smith.id;
+        miSave.tracked = "US_01_02_FARM_ORDER_OBJ";
+        miSave.trackedMap = smith.id;
+        miSave.trackedMaps.insert(smith.id);
+
+        GameState miGs;
+        miGs.valid = true;
+        miGs.levelId = smith.id;
+        miGs.position = {330.0f, 50.0f, 350.0f};
+        miGs.forward = {1.0f, 0.0f, 0.0f};
+
+        const MapLogistics miLogi = BuildMapLogistics(
+            smith, miGs, miSave, cfg, strings, {blackRiver, islandLake, drummond});
+        auto findRow = [&](const std::string& cid) -> const CargoDemandRow* {
+            for (const CargoDemandRow& r : miLogi.cargoDemand) {
+                if (r.cargoId == cid) return &r;
+            }
+            return nullptr;
+        };
+        const CargoDemandRow* rOil = findRow("CargoBarrelsOil");
+        assert(rOil != nullptr);
+        assert(rOil->localSpawnUnits >= 4 && !rOil->localSpawnSummary.empty());
+
+        const CargoDemandRow* rBags = findRow("CargoBags");
+        assert(rBags != nullptr);
+        assert(rBags->localSpawnUnits == 4 && !rBags->localSpawnSummary.empty());
+        assert(rBags->unlockQuestTitle == "Out With The Old");
+        assert(!rBags->unlockZoneName.empty());
+
+        const CargoDemandRow* rLarge = findRow("CargoContainerLarge");
+        assert(rLarge != nullptr);
+        assert(rLarge->unlockQuestTitle == "Out With The Old");
+        assert(rLarge->unlockZoneName.find("Drummond Island") != std::string::npos);
+
+        const CargoDemandRow* rPlanks = findRow("CargoWoodenPlanks");
+        assert(rPlanks != nullptr);
+        assert(rPlanks->hasLocalSource && rPlanks->sourceStock < 0);
+        assert(rPlanks->regionFutureNeeded > 0 && !rPlanks->otherMapsSummary.empty());
+        std::cout << "[PASS] Manifest regional breakdown (here/other/total), Best Bulk [UNLIM], & spawn/unlock sources\n";
+    }
+
     // Initialize ImGui
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

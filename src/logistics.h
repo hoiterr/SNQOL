@@ -208,6 +208,7 @@ struct CargoDemandRow {
     std::string futureStageZoneName;  // where that later demand is delivered
     int futureStageNumber = 0;        // 1-based stage of the earliest later delivery
     int regionFutureNeeded = 0;  // sibling maps in the same region
+    std::string otherMapsSummary;  // e.g. "Island Lake 6, Drummond 5"
     int slots = 1;
     bool hasLocalSource = false;
     bool sourceIsCraft = false;
@@ -216,9 +217,15 @@ struct CargoDemandRow {
     std::string sourceZoneName;
     float sourceDist = 0.0f;
     int sourceStock = -1;
+    int localSpawnUnits = 0;
+    std::string localSpawnSummary;
     std::string unlockQuestTitle;
+    std::string unlockZoneName;
+    bool unlockBlocked = false;
     std::string remoteMapName;
     std::string remoteZoneName;
+    int remoteStock = -1;
+    bool hasRegionSpawn = false;
     int onTruck = 0;     // units already carried (packed + loose)
     int shortfall = 0;   // now + later demand still missing after onTruck
     bool covered = false;

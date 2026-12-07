@@ -54,8 +54,11 @@ struct EffectiveLevelSources {
     std::unordered_map<std::string, LocalSource> best;
     std::unordered_map<std::string, std::vector<LocalSource>> all;
     std::set<std::string> availableCargos;
-    std::unordered_map<std::string, std::string> unlockableBy;             // cargoId -> questTitle
-    std::unordered_map<std::string, std::string> unlockableQuestIdByCargo; // cargoId -> questId
+    std::unordered_map<std::string, std::string> unlockableBy;                // cargoId -> questTitle
+    std::unordered_map<std::string, std::string> unlockableQuestIdByCargo;    // cargoId -> questId
+    std::unordered_map<std::string, std::string> unlockableZoneByCargo;       // cargoId -> zoneName
+    std::unordered_map<std::string, std::string> blockedUnlockableBy;         // cargoId -> questTitle
+    std::unordered_map<std::string, std::string> blockedUnlockableZoneByCargo;// cargoId -> zoneName
     std::unordered_map<std::string, std::vector<ZoneCargo>> dynamicZoneLoads;
     std::unordered_map<std::string, std::vector<CraftRecipe>> dynamicZoneCrafts;
 };
@@ -63,6 +66,7 @@ struct EffectiveLevelSources {
 struct FutureAccum {
     int total = 0;
     std::set<std::string> jobs;
+    std::map<std::string, int> byMap;  // sibling mapId -> units needed
     std::string nextZone;   // destination of the earliest later stage needing this cargo
     int nextStage = 0;      // 1-based stage number of that delivery
 };
@@ -110,18 +114,34 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
                     auto& dcrafts = res.dynamicZoneCrafts[u.zone];
                     dcrafts.insert(dcrafts.end(), u.crafts.begin(), u.crafts.end());
                 }
-            } else if (!QuestBlocked(q, save)) {
+            } else {
                 const std::string qTitle = strings.QuestName(q.id, q.name);
+                const bool blocked = QuestBlocked(q, save);
                 for (const QuestUnlock& u : q.unlocks) {
                     if (!u.map.empty() && u.map != level.id) continue;
-                    for (const ZoneCargo& ld : u.loads) {
-                        res.unlockableBy.try_emplace(ld.cargo, qTitle);
-                        res.unlockableQuestIdByCargo.try_emplace(ld.cargo, q.id);
+                    std::string zName;
+                    if (!u.zone.empty()) {
+                        if (const Zone* uz = level.FindZone(u.zone)) {
+                            zName = strings.ZoneName(*uz);
+                        } else {
+                            zName = PrettifyName(u.zone);
+                        }
                     }
-                    for (const CraftRecipe& cr : u.crafts) {
-                        res.unlockableBy.try_emplace(cr.output, qTitle);
-                        res.unlockableQuestIdByCargo.try_emplace(cr.output, q.id);
-                    }
+                    auto recordUnlockCargo = [&](const std::string& cid) {
+                        if (cid.empty()) return;
+                        if (!blocked) {
+                            res.unlockableBy.try_emplace(cid, qTitle);
+                            res.unlockableQuestIdByCargo.try_emplace(cid, q.id);
+                            if (!zName.empty()) res.unlockableZoneByCargo.try_emplace(cid, zName);
+                        } else {
+                            res.blockedUnlockableBy.try_emplace(cid, qTitle);
+                            if (!zName.empty()) {
+                                res.blockedUnlockableZoneByCargo.try_emplace(cid, zName);
+                            }
+                        }
+                    };
+                    for (const ZoneCargo& ld : u.loads) recordUnlockCargo(ld.cargo);
+                    for (const CraftRecipe& cr : u.crafts) recordUnlockCargo(cr.output);
                 }
             }
         }
@@ -264,6 +284,9 @@ struct RemoteCandidate {
     std::string mapId;
     std::string mapName;
     std::string zoneName;
+    int stock = -1;
+    std::string unlockQuestTitle;
+    bool unlockBlocked = false;
     bool directGateway = false;
     std::string gatewayZoneName;
     float gatewayX = 0.0f;
@@ -811,7 +834,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         s_regionalMemo.siblingSources.clear();
         for (const LevelInfo& sib : siblings) {
             s_regionalMemo.siblingSources.emplace(
-                sib.id, IndexLevelSources(sib, gs, save, cfg, strings, false));
+                sib.id, IndexLevelSources(sib, gs, save, cfg, strings, false, nullptr, &siblings));
         }
 
         s_regionalMemo.futureMapDemand.clear();
@@ -861,6 +884,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         auto& fa = s_regionalMemo.regionFutureDemand[cn.cargo];
                         fa.total += rem;
                         fa.jobs.insert(q.id);
+                        fa.byMap[sib.id] += rem;
                     }
                     const int curIdx = MatchStage(q, aIt->second->zones, aIt->second);
                     for (size_t si = static_cast<size_t>(std::max(0, curIdx) + 1);
@@ -871,6 +895,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                             auto& fa = s_regionalMemo.regionFutureDemand[sd.cargo];
                             fa.total += sd.count;
                             fa.jobs.insert(q.id);
+                            fa.byMap[sib.id] += sd.count;
                         }
                     }
                 } else if (q.kind != "contest") {
@@ -881,6 +906,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                             auto& fa = s_regionalMemo.regionFutureDemand[sd.cargo];
                             fa.total += sd.count;
                             fa.jobs.insert(q.id);
+                            fa.byMap[sib.id] += sd.count;
                         }
                     }
                 }
@@ -893,17 +919,56 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
 
     auto findRemoteSource = [&](const std::string& cargoId) -> RemoteCandidate {
         RemoteCandidate best;
+        auto pickBulkOnSibling = [&](const std::vector<LocalSource>& vec) -> const LocalSource* {
+            const LocalSource* b = nullptr;
+            for (const LocalSource& src : vec) {
+                if (!b) {
+                    b = &src;
+                    continue;
+                }
+                if (src.isCraft != b->isCraft) {
+                    if (!src.isCraft) b = &src;
+                    continue;
+                }
+                const bool srcUnl = (src.stock < 0);
+                const bool bUnl = (b->stock < 0);
+                if (srcUnl != bUnl) {
+                    if (srcUnl) b = &src;
+                    continue;
+                }
+                if (!srcUnl && src.stock != b->stock) {
+                    if (src.stock > b->stock) b = &src;
+                    continue;
+                }
+                if (src.dist < b->dist) b = &src;
+            }
+            return b;
+        };
+
         for (const LevelInfo& sib : siblings) {
+            if (sib.id == level.id) continue;
             const auto sit = siblingSources.find(sib.id);
             if (sit == siblingSources.end()) continue;
-            const auto cit = sit->second.best.find(cargoId);
-            if (cit == sit->second.best.end()) continue;
+            const auto allIt = sit->second.all.find(cargoId);
+            const LocalSource* bulk =
+                (allIt != sit->second.all.end() && !allIt->second.empty())
+                    ? pickBulkOnSibling(allIt->second)
+                    : nullptr;
+            if (!bulk) {
+                const auto cit = sit->second.best.find(cargoId);
+                if (cit == sit->second.best.end()) continue;
+                bulk = &cit->second;
+            }
             const auto gwIt = gatewaysByDest.find(sib.id);
             const bool direct = gwIt != gatewaysByDest.end();
             if (!best.mapId.empty()) {
                 if (best.directGateway && !direct) continue;
                 if (best.directGateway == direct) {
-                    if (direct) {
+                    const bool bUnl = (best.stock < 0);
+                    const bool cUnl = (bulk->stock < 0);
+                    if (bUnl != cUnl) {
+                        if (bUnl) continue;
+                    } else if (direct) {
                         if (gwIt->second.dist > best.gatewayDist + 1e-3f) continue;
                         if (std::fabs(gwIt->second.dist - best.gatewayDist) <= 1e-3f &&
                             sib.id >= best.mapId) {
@@ -916,7 +981,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             }
             best.mapId = sib.id;
             best.mapName = strings.LevelName(sib.id);
-            best.zoneName = cit->second.zoneDisplayName;
+            best.zoneName = bulk->zoneDisplayName;
+            best.stock = bulk->stock;
             best.directGateway = direct;
             if (direct) {
                 best.gatewayZoneName = strings.ZoneName(*gwIt->second.zone);
@@ -930,6 +996,30 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 best.gatewayZ = nearestAnyGateway->z;
                 best.gatewayDist = nearestAnyGwDist;
                 best.gatewayAngle = nearestAnyGwAngle;
+            }
+        }
+        if (!best.mapId.empty()) return best;
+
+        // Second pass: if no sibling currently stocks this cargo, report an unlockable remote source.
+        for (int pass = 0; pass < 2 && best.mapId.empty(); ++pass) {
+            const bool allowBlocked = (pass == 1);
+            for (const LevelInfo& sib : siblings) {
+                if (sib.id == level.id) continue;
+                const auto sit = siblingSources.find(sib.id);
+                if (sit == siblingSources.end()) continue;
+                const auto& uMap =
+                    allowBlocked ? sit->second.blockedUnlockableBy : sit->second.unlockableBy;
+                const auto& zMap = allowBlocked ? sit->second.blockedUnlockableZoneByCargo
+                                                : sit->second.unlockableZoneByCargo;
+                const auto uit = uMap.find(cargoId);
+                if (uit == uMap.end()) continue;
+                best.mapId = sib.id;
+                best.mapName = strings.LevelName(sib.id);
+                const auto zit = zMap.find(cargoId);
+                best.zoneName = (zit != zMap.end()) ? zit->second : std::string("Warehouse");
+                best.unlockQuestTitle = uit->second;
+                best.unlockBlocked = allowBlocked;
+                break;
             }
         }
         return best;
@@ -1248,7 +1338,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     }
                 }
                 const RemoteCandidate rc = findRemoteSource(row.cargoId);
-                if (!rc.mapId.empty()) {
+                if (!rc.mapId.empty() && rc.unlockQuestTitle.empty()) {
                     row.remoteMapName = rc.mapName;
                     row.remoteZoneName = rc.zoneName;
                     if (!rc.gatewayZoneName.empty()) {
@@ -3234,10 +3324,58 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     }
 
     // Build cargoDemand table (current open demand + future stages/locked/region demand)
+    // Index unfinished mission-spawned cargos on this map & across sibling maps so cargos like
+    // Oil Barrels or Lost Bags Cement show where they spawn instead of falsely saying "Off-map".
+    struct SpawnSourceAccum {
+        int units = 0;
+        std::string firstTitle;
+        int extraQuests = 0;
+        std::set<std::string> quests;
+    };
+    std::unordered_map<std::string, SpawnSourceAccum> localSpawnIndex;
+    {
+        std::set<std::string> seenSpQ;
+        for (const Quest& q : level.quests) {
+            if (!seenSpQ.insert(q.id).second) continue;
+            if (save.finished.count(q.id)) continue;
+            if (q.kind == "contest" && !activeById.count(q.id)) continue;
+            const std::string qTitle = strings.QuestName(q.id, q.name);
+            for (const QuestStage& st : q.stages) {
+                for (const StageDelivery& sp : st.spawns) {
+                    if (!sp.map.empty() && sp.map != level.id) continue;
+                    auto& acc = localSpawnIndex[sp.cargo];
+                    acc.units += std::max(1, sp.count);
+                    if (acc.quests.insert(q.id).second) {
+                        if (acc.firstTitle.empty()) acc.firstTitle = qTitle;
+                        else ++acc.extraQuests;
+                    }
+                }
+            }
+        }
+    }
+    std::set<std::string> regionSpawnCargos;
+    for (const LevelInfo& sib : siblings) {
+        if (sib.id == level.id) continue;
+        std::set<std::string> seenSibSpQ;
+        for (const Quest& q : sib.quests) {
+            if (!seenSibSpQ.insert(q.id).second) continue;
+            if (save.finished.count(q.id)) continue;
+            for (const QuestStage& st : q.stages) {
+                for (const StageDelivery& sp : st.spawns) {
+                    if (!sp.map.empty() && sp.map != sib.id) continue;
+                    regionSpawnCargos.insert(sp.cargo);
+                }
+            }
+        }
+    }
+
     std::set<std::string> allDemandCargos;
     for (const auto& [cid, _] : demandMap) allDemandCargos.insert(cid);
     for (const auto& [cid, fa] : futureMapDemand) {
         if (fa.total > 0) allDemandCargos.insert(cid);
+    }
+    for (const auto& [cid, ra] : regionFutureDemand) {
+        if (ra.total > 0) allDemandCargos.insert(cid);
     }
     for (const std::string& cid : allDemandCargos) {
         CargoDemandRow row;
@@ -3262,38 +3400,124 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         }
         if (auto rit = regionFutureDemand.find(cid); rit != regionFutureDemand.end()) {
             row.regionFutureNeeded = rit->second.total;
+            if (!rit->second.byMap.empty()) {
+                std::vector<std::pair<std::string, int>> perMap;
+                for (const auto& [mid, cnt] : rit->second.byMap) {
+                    if (cnt > 0) perMap.emplace_back(strings.LevelName(mid), cnt);
+                }
+                std::sort(perMap.begin(), perMap.end(), [](const auto& a, const auto& b) {
+                    if (a.second != b.second) return a.second > b.second;
+                    return a.first < b.first;
+                });
+                const size_t showN = std::min<size_t>(perMap.size(), 2);
+                for (size_t i = 0; i < showN; ++i) {
+                    if (i > 0) row.otherMapsSummary += ", ";
+                    row.otherMapsSummary +=
+                        perMap[i].first + " " + std::to_string(perMap[i].second);
+                }
+                if (perMap.size() > showN) {
+                    row.otherMapsSummary +=
+                        ", +" + std::to_string(perMap.size() - showN) + " map";
+                }
+            }
         }
+        if (auto lspIt = localSpawnIndex.find(cid); lspIt != localSpawnIndex.end()) {
+            row.localSpawnUnits = lspIt->second.units;
+            row.localSpawnSummary = lspIt->second.firstTitle;
+            if (lspIt->second.extraQuests > 0) {
+                row.localSpawnSummary +=
+                    " (+" + std::to_string(lspIt->second.extraQuests) + ")";
+            }
+        }
+        row.hasRegionSpawn = regionSpawnCargos.count(cid) != 0;
         row.slots = strings.CargoSlots(cid);
         row.onTruck = getEffCarried(cid);
         row.shortfall =
             std::max(0, row.totalNeeded + row.futureStageNeeded - row.onTruck);
         row.covered = row.shortfall == 0;
-        if (auto sit = sources.best.find(cid); sit != sources.best.end()) {
+
+        const LocalSource* bulkLocal = nullptr;
+        const int hereTotalNeed = row.totalNeeded + row.futureStageNeeded;
+        if (auto ait = sources.all.find(cid); ait != sources.all.end() && !ait->second.empty()) {
+            for (const LocalSource& src : ait->second) {
+                if (!bulkLocal) {
+                    bulkLocal = &src;
+                    continue;
+                }
+                if (src.isCraft != bulkLocal->isCraft) {
+                    if (!src.isCraft) bulkLocal = &src;
+                    continue;
+                }
+                const bool sCovers = (src.stock < 0) || (src.stock >= std::max(1, hereTotalNeed));
+                const bool bCovers =
+                    (bulkLocal->stock < 0) || (bulkLocal->stock >= std::max(1, hereTotalNeed));
+                if (sCovers != bCovers) {
+                    if (sCovers) bulkLocal = &src;
+                    continue;
+                }
+                const bool sUnl = (src.stock < 0);
+                const bool bUnl = (bulkLocal->stock < 0);
+                if (sUnl != bUnl) {
+                    if (sUnl) bulkLocal = &src;
+                    continue;
+                }
+                if (!sUnl && src.stock != bulkLocal->stock) {
+                    if (src.stock > bulkLocal->stock) bulkLocal = &src;
+                    continue;
+                }
+                if (src.dist < bulkLocal->dist) bulkLocal = &src;
+            }
+        }
+        if (bulkLocal && bulkLocal->zone) {
             row.hasLocalSource = true;
-            row.sourceIsCraft = sit->second.isCraft;
-            row.craftRecipeHint = sit->second.craftHint;
-            row.sourceZoneId = sit->second.zone->name;
-            row.sourceZoneName = strings.ZoneName(*sit->second.zone);
-            row.sourceDist = sit->second.dist;
-            row.sourceStock = sit->second.stock;
+            row.sourceIsCraft = bulkLocal->isCraft;
+            row.craftRecipeHint = bulkLocal->craftHint;
+            row.sourceZoneId = bulkLocal->zone->name;
+            row.sourceZoneName = bulkLocal->zoneDisplayName;
+            row.sourceDist = bulkLocal->dist;
+            row.sourceStock = bulkLocal->stock;
         } else {
             if (auto uit = sources.unlockableBy.find(cid); uit != sources.unlockableBy.end()) {
                 row.unlockQuestTitle = uit->second;
+                if (auto zit = sources.unlockableZoneByCargo.find(cid);
+                    zit != sources.unlockableZoneByCargo.end()) {
+                    row.unlockZoneName = zit->second;
+                }
+            } else if (auto bit = sources.blockedUnlockableBy.find(cid);
+                       bit != sources.blockedUnlockableBy.end()) {
+                row.unlockQuestTitle = bit->second;
+                row.unlockBlocked = true;
+                if (auto zit = sources.blockedUnlockableZoneByCargo.find(cid);
+                    zit != sources.blockedUnlockableZoneByCargo.end()) {
+                    row.unlockZoneName = zit->second;
+                }
             }
             const RemoteCandidate rc = findRemoteSource(cid);
             if (!rc.mapId.empty()) {
-                row.remoteMapName = rc.mapName;
-                row.remoteZoneName = rc.zoneName;
+                if (rc.unlockQuestTitle.empty()) {
+                    row.remoteMapName = rc.mapName;
+                    row.remoteZoneName = rc.zoneName;
+                    row.remoteStock = rc.stock;
+                } else if (row.unlockQuestTitle.empty()) {
+                    row.unlockQuestTitle = rc.unlockQuestTitle;
+                    row.unlockZoneName = rc.mapName + " (" + rc.zoneName + ")";
+                    row.unlockBlocked = rc.unlockBlocked;
+                }
             }
         }
         out.cargoDemand.push_back(std::move(row));
     }
     std::sort(out.cargoDemand.begin(), out.cargoDemand.end(),
               [](const CargoDemandRow& a, const CargoDemandRow& b) {
+                  const bool aHere = (a.totalNeeded + a.futureStageNeeded) > 0;
+                  const bool bHere = (b.totalNeeded + b.futureStageNeeded) > 0;
+                  if (aHere != bHere) return aHere;
                   if (a.trackedNeeded != b.trackedNeeded) return a.trackedNeeded > b.trackedNeeded;
                   if (a.totalNeeded != b.totalNeeded) return a.totalNeeded > b.totalNeeded;
                   if (a.futureStageNeeded != b.futureStageNeeded)
                       return a.futureStageNeeded > b.futureStageNeeded;
+                  if (a.regionFutureNeeded != b.regionFutureNeeded)
+                      return a.regionFutureNeeded > b.regionFutureNeeded;
                   return a.cargoName < b.cargoName;
               });
 
