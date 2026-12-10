@@ -28,6 +28,7 @@ FocusTrackedJob=1
 
 # Minimap & HUD layout.
 CircularMinimap=1
+FrostedGlass=1
 ShowMinimapHud=1
 # Placement: 0=top-right, 1=top-left, 2=bottom-right, 3=bottom-left.
 MinimapCorner=2

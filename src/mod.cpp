@@ -168,6 +168,31 @@ uint64_t ComputeSaveFingerprint(const SaveState& s) {
         carriedSum += ch;
     }
     h = HashU64(HashU64(h, carriedXor), carriedSum);
+    h = HashU64(h, s.worldCargoPositionsValid ? 1ULL : 0ULL);
+    uint64_t wcpXor = 0, wcpSum = 0;
+    for (const auto& [cid, pts] : s.worldCargoPositions) {
+        const uint64_t baseH = HashU64(HashStr(1469598103934665603ULL, cid), pts.size());
+        wcpXor ^= baseH;
+        wcpSum += baseH;
+        for (const Vec3& p : pts) {
+            const int64_t bx = static_cast<int64_t>(std::floor(p.x / 16.0f));
+            const int64_t bz = static_cast<int64_t>(std::floor(p.z / 16.0f));
+            uint64_t ph = HashU64(HashStr(1469598103934665603ULL, cid), static_cast<uint64_t>(bx));
+            ph = HashU64(ph, static_cast<uint64_t>(bz));
+            wcpXor ^= ph;
+            wcpSum += ph;
+        }
+    }
+    h = HashU64(HashU64(h, wcpXor), wcpSum);
+    h = HashU64(h, s.liveObjectiveTruckLevels.size());
+    uint64_t ltlXor = 0, ltlSum = 0;
+    for (const auto& [tid, lvl] : s.liveObjectiveTruckLevels) {
+        uint64_t th = HashStr(1469598103934665603ULL, tid);
+        th = HashStr(th, lvl);
+        ltlXor ^= th;
+        ltlSum += th;
+    }
+    h = HashU64(HashU64(h, ltlXor), ltlSum);
     return h;
 }
 
@@ -190,7 +215,9 @@ void WorkerThread() {
     bool stampOk = false;
     bool pendingCtrlRescan = false;
     bool lastHadLiveWaypoints = false;
-    std::vector<Waypoint> diskWaypoints;
+    SaveState diskCached;
+    bool hasDiskCached = false;
+    std::unordered_map<std::string, std::vector<Waypoint>> diskWaypointsByLevel;
     auto lastLivePoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     auto lastDiskPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 
@@ -234,11 +261,14 @@ void WorkerThread() {
                 saveOk = true;
                 activeSlot = fresh.slotIndex;
                 if (fresh.lastLevel != saveLevel) {
-                    diskWaypoints.clear();
                     saveLevel = fresh.lastLevel;
                 }
-                if (hasLiveWaypoints && !diskWaypoints.empty()) {
-                    fresh.waypoints = diskWaypoints;
+                if (hasLiveWaypoints) {
+                    const std::string& wpLvl = !gs.levelId.empty() ? gs.levelId : fresh.lastLevel;
+                    if (const auto wit = diskWaypointsByLevel.find(wpLvl);
+                        wit != diskWaypointsByLevel.end()) {
+                        fresh.waypoints = wit->second;
+                    }
                 }
                 if (!gs.levelId.empty() && fresh.trackedMaps.count(gs.levelId)) {
                     fresh.trackedMap = gs.levelId;
@@ -296,34 +326,40 @@ void WorkerThread() {
         if (now - lastDiskPoll >= diskInterval) {
             lastDiskPoll = now;
             if (!wasLive || lastHadLiveWaypoints) {
-                SaveState diskFresh;
-                if (ReadSaveIfChanged(diskFresh, saveStamp, &g_data.strings())) {
-                    diskWaypoints = diskFresh.waypoints;
-                    if (!wasLive && !liveOk) {
-                        saveOk = true;
-                        activeSlot = diskFresh.slotIndex;
-                        saveLevel = diskFresh.lastLevel;
-                        if (!gs.levelId.empty() && diskFresh.trackedMaps.count(gs.levelId)) {
-                            diskFresh.trackedMap = gs.levelId;
-                        }
-                        const uint64_t fp = ComputeSaveFingerprint(diskFresh);
-                        if (fp != lastFingerprint) {
-                            lastFingerprint = fp;
-                            ++saveRevision;
-                        }
-                        diskFresh.revision = saveRevision;
-                        auto diskPtr = std::make_shared<const SaveState>(std::move(diskFresh));
-                        {
-                            std::lock_guard<std::mutex> lock(g_saveMutex);
-                            g_savePtr = diskPtr;
-                        }
-                        const SaveState& saved = *diskPtr;
-                        if (saved.tracked != lastTracked) {
-                            lastTracked = saved.tracked;
-                            Log("save[disk slot %d]: tracked=%s map=%s zones=%zu",
-                                saved.slotIndex, saved.tracked.c_str(), saved.trackedMap.c_str(),
-                                saved.trackedZones.size());
-                        }
+                const bool diskUpdated =
+                    ReadSaveIfChanged(diskCached, saveStamp, &g_data.strings(), activeSlot);
+                if (diskUpdated) {
+                    hasDiskCached = true;
+                    diskWaypointsByLevel.clear();
+                    for (const auto& wp : diskCached.waypoints) {
+                        diskWaypointsByLevel[wp.map].push_back(wp);
+                    }
+                }
+                if (!wasLive && !liveOk && hasDiskCached && (diskUpdated || !saveOk)) {
+                    SaveState diskFresh = diskCached;
+                    saveOk = true;
+                    activeSlot = diskFresh.slotIndex;
+                    saveLevel = diskFresh.lastLevel;
+                    if (!gs.levelId.empty() && diskFresh.trackedMaps.count(gs.levelId)) {
+                        diskFresh.trackedMap = gs.levelId;
+                    }
+                    const uint64_t fp = ComputeSaveFingerprint(diskFresh);
+                    if (fp != lastFingerprint) {
+                        lastFingerprint = fp;
+                        ++saveRevision;
+                    }
+                    diskFresh.revision = saveRevision;
+                    auto diskPtr = std::make_shared<const SaveState>(std::move(diskFresh));
+                    {
+                        std::lock_guard<std::mutex> lock(g_saveMutex);
+                        g_savePtr = diskPtr;
+                    }
+                    const SaveState& saved = *diskPtr;
+                    if (saved.tracked != lastTracked) {
+                        lastTracked = saved.tracked;
+                        Log("save[disk slot %d]: tracked=%s map=%s zones=%zu",
+                            saved.slotIndex, saved.tracked.c_str(), saved.trackedMap.c_str(),
+                            saved.trackedZones.size());
                     }
                 }
             }
@@ -384,6 +420,7 @@ void WorkerThread() {
     }
 }
 
+std::mutex g_workerMutex;
 std::thread g_workerThread;
 
 DWORD WINAPI InitThread(LPVOID self) {
@@ -413,7 +450,12 @@ DWORD WINAPI InitThread(LPVOID self) {
         Log("overlay: installation failed; the mod will not draw");
     }
 
-    g_workerThread = std::thread(WorkerThread);
+    {
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        if (g_running.load(std::memory_order_relaxed)) {
+            g_workerThread = std::thread(WorkerThread);
+        }
+    }
     return 0;
 }
 
@@ -426,9 +468,16 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false, std::memory_order_relaxed);
+        if (reserved != nullptr) {
+            g_processExiting.store(true, std::memory_order_relaxed);
+        }
+        std::lock_guard<std::mutex> lock(g_workerMutex);
         if (g_workerThread.joinable()) {
             if (reserved == nullptr) g_workerThread.join();
             else g_workerThread.detach();
+        }
+        if (reserved == nullptr) {
+            g_data.Shutdown();
         }
     }
     return TRUE;

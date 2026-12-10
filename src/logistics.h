@@ -94,6 +94,7 @@ struct TrackedCargoRow {
     int regionFutureNeeded = 0;  // additional units needed on sibling maps in this region
     int onTruckPacked = 0;       // units snapped into truck/trailer bed slots
     int onTruckLoose = 0;        // unpacked / overpacked / crane-held units near truck
+    int actionId = 0;
 };
 
 struct TrackedJobSummary {
@@ -296,6 +297,10 @@ struct TripSuggestion {
     bool hasPickup = false;
     bool pickupSpawnsOnAccept = false;
     bool isVehicleRecovery = false;
+    bool isOnboardTopUp = false;    // carrying partial cargo; collect remaining units (up to capacity/overpack) before dropoff
+    bool isSpawnPickup = false;     // pickup came from mission spawn/dropped spots (do not overwrite with warehouse)
+    bool couldOverpackFull = false; // truncated by slotBudget without overpack; Alt+O would collect the full mission in 1 run
+    int additionalSlots = 0;        // extra slots beyond already-carried cargo needed for this leg (for autoBundle budget)
     int stopCount = 1;  // total legs/stops including giver detour, pickups, and multi-visit chain
     std::string giverZoneId;
     std::string cargoId;
@@ -354,6 +359,8 @@ struct RouteStopItem {
     std::string questTitle;
     bool isTracked = false;
     std::string note;  // e.g. "Accept task" or "Deliver truck"
+    int stageIndex = -1;
+    int actionId = 0;
 };
 
 struct RouteStop {
@@ -672,6 +679,7 @@ private:
     uint64_t lastSubmittedHash_ = 0;
     std::string lastSubmittedLevel_;
     uint64_t generation_ = 0;
+    uint64_t resetEpoch_ = 0;
     std::shared_ptr<const AsyncLogisticsResult> latest_;
     AsyncLogisticsStats stats_{};
 };

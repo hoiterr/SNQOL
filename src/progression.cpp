@@ -31,6 +31,9 @@ bool QuestRelevantToLevel(const Quest& q, const LevelInfo& level) {
         for (const StageTruck& t : st.trucks) {
             if (t.map.empty() || t.map == level.id) return true;
         }
+        for (const StageTruck& r : st.repairs) {
+            if (r.map.empty() || r.map == level.id) return true;
+        }
         for (const StageZoneRef& v : st.visits) {
             if (v.map.empty() || v.map == level.id) return true;
         }
@@ -278,6 +281,7 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 // Pick the first stage that touches this map so multi-map contracts whose
                 // Stage 1 is on another map still show meaningful needs & anchors here.
                 size_t pickStageIdx = 0;
+                bool foundLocalStage = false;
                 for (size_t si = 0; si < q.stages.size(); ++si) {
                     const QuestStage& cand = q.stages[si];
                     bool localHit = false;
@@ -299,70 +303,99 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                             if (ar.map.empty() || ar.map == level.id) { localHit = true; break; }
                         }
                     }
+                    if (!localHit) {
+                        for (const StageTruck& rp : cand.repairs) {
+                            if (rp.map.empty() || rp.map == level.id) { localHit = true; break; }
+                        }
+                    }
                     if (localHit) {
                         pickStageIdx = si;
+                        foundLocalStage = true;
                         break;
                     }
                 }
-                const QuestStage& st = q.stages[pickStageIdx];
-                std::string summary;
-                for (const StageDelivery& sd : st.deliveries) {
-                    if (!sd.map.empty() && sd.map != level.id) continue;
-                    e.unitsRequired += sd.count;
-                    const int sl = strings.CargoSlots(sd.cargo);
-                    if (sl < 0) e.hasLogs = true;
-                    else e.totalRemainingSlots += sd.count * sl;
-                    if (!summary.empty()) summary += ", ";
-                    summary += strings.CargoName(sd.cargo) + " x" + std::to_string(sd.count);
-                    if (const Zone* z = level.FindZone(sd.zone)) {
-                        ma.points.emplace_back(z->x, z->z);
+                if (foundLocalStage) {
+                    const QuestStage& st = q.stages[pickStageIdx];
+                    std::string summary;
+                    std::string firstLocalTruckId;
+                    std::string firstLocalRepairId;
+                    int localVisitCount = 0;
+                    std::string firstLocalActionZone;
+                    for (const StageDelivery& sd : st.deliveries) {
+                        if (!sd.map.empty() && sd.map != level.id) continue;
+                        e.unitsRequired += sd.count;
+                        const int sl = strings.CargoSlots(sd.cargo);
+                        if (sl < 0) e.hasLogs = true;
+                        else e.totalRemainingSlots += sd.count * sl;
+                        if (!summary.empty()) summary += ", ";
+                        summary += strings.CargoName(sd.cargo) + " x" + std::to_string(sd.count);
+                        if (const Zone* z = level.FindZone(sd.zone)) {
+                            ma.points.emplace_back(z->x, z->z);
+                        }
                     }
-                }
-                for (const StageTruck& tr : st.trucks) {
-                    if (!tr.map.empty() && tr.map != level.id) continue;
-                    if (const WorldVehicleEntry* v = findVehicleById(tr.truckId)) {
-                        ma.points.emplace_back(v->x, v->z);
+                    for (const StageTruck& tr : st.trucks) {
+                        if (!tr.map.empty() && tr.map != level.id) continue;
+                        if (firstLocalTruckId.empty()) firstLocalTruckId = tr.truckId;
+                        if (const WorldVehicleEntry* v = findVehicleById(tr.truckId)) {
+                            ma.points.emplace_back(v->x, v->z);
+                        }
+                        if (const Zone* z = level.FindZone(tr.zone)) {
+                            ma.points.emplace_back(z->x, z->z);
+                        }
                     }
-                    if (const Zone* z = level.FindZone(tr.zone)) {
-                        ma.points.emplace_back(z->x, z->z);
+                    for (const StageTruck& rp : st.repairs) {
+                        if (!rp.map.empty() && rp.map != level.id) continue;
+                        if (firstLocalRepairId.empty()) firstLocalRepairId = rp.truckId;
+                        if (const WorldVehicleEntry* v = findVehicleById(rp.truckId)) {
+                            ma.points.emplace_back(v->x, v->z);
+                        }
                     }
-                }
-                for (const StageZoneRef& vr : st.visits) {
-                    if (!vr.map.empty() && vr.map != level.id) continue;
-                    if (const Zone* z = level.FindZone(vr.zone)) {
-                        ma.points.emplace_back(z->x, z->z);
+                    for (const StageZoneRef& vr : st.visits) {
+                        if (!vr.map.empty() && vr.map != level.id) continue;
+                        ++localVisitCount;
+                        if (const Zone* z = level.FindZone(vr.zone)) {
+                            ma.points.emplace_back(z->x, z->z);
+                        }
                     }
-                }
-                for (const StageZoneRef& ar : st.actions) {
-                    if (!ar.map.empty() && ar.map != level.id) continue;
-                    if (const Zone* z = level.FindZone(ar.zone)) {
-                        ma.points.emplace_back(z->x, z->z);
+                    for (const StageZoneRef& ar : st.actions) {
+                        if (!ar.map.empty() && ar.map != level.id) continue;
+                        if (firstLocalActionZone.empty()) firstLocalActionZone = ar.zone;
+                        if (const Zone* z = level.FindZone(ar.zone)) {
+                            ma.points.emplace_back(z->x, z->z);
+                        }
                     }
+                    if (summary.empty() && !firstLocalTruckId.empty()) {
+                        const WorldVehicleEntry* v = findVehicleById(firstLocalTruckId);
+                        const std::string vn =
+                            (v && !v->displayName.empty())
+                                ? v->displayName
+                                : PrettifyName(firstLocalTruckId);
+                        summary = (pickStageIdx > 0 && q.stages[0].deliveries.empty() &&
+                                   q.stages[0].trucks.empty() && q.stages[0].visits.empty() &&
+                                   q.stages[0].actions.empty())
+                                      ? ("Repair/Refuel & Tow " + vn)
+                                      : ("Rescue/Tow " + vn);
+                    } else if (summary.empty() && !firstLocalRepairId.empty()) {
+                        const WorldVehicleEntry* v = findVehicleById(firstLocalRepairId);
+                        const std::string vn =
+                            (v && !v->displayName.empty())
+                                ? v->displayName
+                                : PrettifyName(firstLocalRepairId);
+                        summary = "Repair/Refuel " + vn;
+                    } else if (summary.empty() && localVisitCount > 0) {
+                        summary = "Visit " + std::to_string(localVisitCount) +
+                                  (localVisitCount == 1 ? " zone" : " zones");
+                    } else if (summary.empty() && !firstLocalActionZone.empty()) {
+                        const Zone* az = level.FindZone(firstLocalActionZone);
+                        summary = "Action at " + (az ? strings.ZoneName(*az)
+                                                     : strings.ZoneIdName(firstLocalActionZone));
+                    }
+                    if (!summary.empty() && pickStageIdx > 0 &&
+                        summary.rfind("Repair/Refuel", 0) != 0) {
+                        summary = "Stage " + std::to_string(pickStageIdx + 1) + ": " + summary;
+                    }
+                    e.progressSummary = std::move(summary);
                 }
-                if (summary.empty() && !st.trucks.empty()) {
-                    const WorldVehicleEntry* v = findVehicleById(st.trucks.front().truckId);
-                    const std::string vn =
-                        (v && !v->displayName.empty())
-                            ? v->displayName
-                            : PrettifyName(st.trucks.front().truckId);
-                    summary = (pickStageIdx > 0 && q.stages[0].deliveries.empty() &&
-                               q.stages[0].trucks.empty() && q.stages[0].visits.empty() &&
-                               q.stages[0].actions.empty())
-                                  ? ("Repair/Refuel & Tow " + vn)
-                                  : ("Rescue/Tow " + vn);
-                } else if (summary.empty() && !st.visits.empty()) {
-                    summary = "Visit " + std::to_string(st.visits.size()) +
-                              (st.visits.size() == 1 ? " zone" : " zones");
-                } else if (summary.empty() && !st.actions.empty()) {
-                    const Zone* az = level.FindZone(st.actions.front().zone);
-                    summary = "Action at " + (az ? strings.ZoneName(*az)
-                                                 : strings.ZoneIdName(st.actions.front().zone));
-                }
-                if (!summary.empty() && pickStageIdx > 0 &&
-                    summary.rfind("Repair/Refuel", 0) != 0) {
-                    summary = "Stage " + std::to_string(pickStageIdx + 1) + ": " + summary;
-                }
-                e.progressSummary = std::move(summary);
             }
 
             // Reverse unlock value: quests & map facilities unlocked by completing `q`

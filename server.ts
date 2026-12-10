@@ -199,7 +199,17 @@ function normalizeMission(
     giverName: zoneNameById.get(giver) || stringsCatalog.zones[giver] || giver,
     stages,
     blockers: Array.isArray(raw.blockers) ? raw.blockers.map(String) : [],
-    unlocks: Array.isArray(raw.unlocks) ? raw.unlocks.map(String) : [],
+    unlocks: Array.isArray(raw.unlocks)
+      ? raw.unlocks.map((u) => {
+          if (u && typeof u === 'object') {
+            const uo = u as Record<string, unknown>;
+            const kind = String(uo.kind ?? 'unlock');
+            const zone = String(uo.z ?? '');
+            return zone ? `${kind}:${zone}` : kind;
+          }
+          return String(u);
+        })
+      : [],
     infra: Boolean(raw.infra),
     money: Number(raw.money ?? 0),
     exp: Number(raw.exp ?? 0),

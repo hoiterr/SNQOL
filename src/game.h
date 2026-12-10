@@ -15,7 +15,8 @@ void RefreshGame(GameState& gs);
 bool ReadSave(SaveState& out, const StringTable* strings = nullptr);
 
 // Fast-path save check: returns true only when save files changed and the active slot parsed.
-bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* strings = nullptr);
+bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* strings = nullptr,
+                       int preferredSlot = -1);
 
 // Live in-memory mission/save state read directly from the SSL VM
 // (SaveSystem -> saves[currentSaveNum] SaveObject + TrackedObjectivesController ->

@@ -39,6 +39,14 @@ export interface ZoneEntry {
 }
 
 export interface QuestStage {
+  zones?: string[];
+  desc?: string;
+  deliveries?: Array<{ m: string; z: string; c: string; n: number }>;
+  spawns?: Array<{ m: string; z: string; c: string; n: number }>;
+  trucks?: Array<{ m: string; z: string; t: string }>;
+  repairs?: Array<{ m: string; z: string; t: string }>;
+  visits?: Array<{ m: string; z: string }>;
+  actions?: Array<{ m: string; z: string }>;
   cargo?: string;
   count?: number;
   cargoName?: string;

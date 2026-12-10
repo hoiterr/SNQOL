@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "shared.h"
+#include "blur_dx11.h"
 #include "ui.h"
 
 #include <algorithm>
@@ -39,6 +40,8 @@ bool g_routePlannerInit = false;
 OverlayFeedback g_overlayFeedback{};
 UiToast g_toast{};
 AsyncLogisticsQueue g_logisticsQueue;
+HudBlurDX11 g_hudBlur;
+ImTextureID g_blurTex = 0;
 MapLogistics g_frameLogi{};
 std::shared_ptr<const std::vector<WorldVehicleEntry>> g_regionVehicles;
 std::string g_regionVehiclesKey;
@@ -81,18 +84,18 @@ bool Pressed(int vk) {
     const bool modHeld = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ||
                          ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
     const bool rawDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    const bool down = rawDown && !modHeld;
-    const bool pressed = down && !g_keyDown[vk];
-    g_keyDown[vk] = down;
+    const bool pressed = !modHeld && rawDown && !g_keyDown[vk];
+    g_keyDown[vk] = rawDown;
     return pressed;
 }
 
 bool AltPressed(int vk) {
     if (vk <= 0 || vk > 255) return false;
-    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    const bool down = alt && ((GetAsyncKeyState(vk) & 0x8000) != 0);
-    const bool pressed = down && !g_altKeyDown[vk];
-    g_altKeyDown[vk] = down;
+    const bool altOnly = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) &&
+                         ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0);
+    const bool rawDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool pressed = altOnly && rawDown && !g_altKeyDown[vk];
+    g_altKeyDown[vk] = rawDown;
     return pressed;
 }
 
@@ -185,14 +188,18 @@ void HandleHotkeys() {
         }
     }
     if (AltPressed('C')) {
-        g_routePlanner.selectedKeys.clear();
-        g_routePlanner.visitedPickupKeys.clear();
-        g_routePlanner.dwellKey.clear();
-        g_routePlanner.dwellSeconds = 0.0f;
-        g_routePlanner.autoBundle = false;
-        ++g_routePlanner.revision;
-        PushToast("Route: Cleared bundled stops", IM_COL32(244, 184, 37, 255));
-        Log("route: cleared bundled stops");
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else {
+            g_routePlanner.selectedKeys.clear();
+            g_routePlanner.visitedPickupKeys.clear();
+            g_routePlanner.dwellKey.clear();
+            g_routePlanner.dwellSeconds = 0.0f;
+            g_routePlanner.autoBundle = false;
+            ++g_routePlanner.revision;
+            PushToast("Route: Cleared bundled stops", IM_COL32(244, 184, 37, 255));
+            Log("route: cleared bundled stops");
+        }
     }
     if (AltPressed('R')) {
         g_routePlanner.visitedPickupKeys.clear();
@@ -224,6 +231,8 @@ void HandleHotkeys() {
                 }
                 if (idx >= 0 && static_cast<size_t>(idx + 1) >= std::size(kBudgets)) {
                     g_routePlanner.slotBudgetManual = false;
+                    g_routePlanner.slotBudget = 4;
+                    g_config.routeSlotBudget = 4;
                     ++g_routePlanner.revision;
                     PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
                     Log("route: slot budget=auto");
@@ -281,7 +290,7 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyToggleBoard)) {
         g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
-        if (!g_config.showLogisticsBoard) g_boardPage = 0;
+        g_boardPage = 0;
     }
     if (g_config.showLogisticsBoard) {
         static constexpr const char* kBoardTabNames[3] = {
@@ -304,6 +313,7 @@ void HandleHotkeys() {
         if (Pressed(VK_PRIOR)) {
             g_boardPage = std::max(0, g_boardPage - 1);
         }
+        g_boardPage = std::clamp(g_boardPage, 0, g_overlayFeedback.maxBoardPage);
     }
     if (Pressed(g_config.hotkeyCyclePreset)) {
         g_config.hudPreset = (g_config.hudPreset + 1) % 4;
@@ -352,8 +362,6 @@ void HandleHotkeys() {
             static constexpr const char* kZoomNames[3] = {
                 "Cruising", "Regional (520m)", "Full-Map Tactical"};
             PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
-        } else {
-            g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
         }
     }
     if (Pressed(g_config.hotkeyReload)) {
@@ -606,10 +614,14 @@ void DrawFrame() {
         (level && level->mapSrv)
             ? static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(level->mapSrv))
             : 0;
+    const ImTextureID hudAtlasTex =
+        g_data.hudAtlasSrv()
+            ? static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_data.hudAtlasSrv()))
+            : 0;
     DrawOverlay(gs, save, g_config, level, mapTex, g_data.strings(), g_fonts, g_data.siblings(),
                 &g_routePlanner, &g_overlayFeedback,
                 g_toast.remainingSec > 0.0f ? &g_toast : nullptr, worldVehicles, frameLogiPtr,
-                g_boardPage);
+                g_boardPage, g_blurTex, hudAtlasTex);
 }
 
 void CreateRenderTarget() {
@@ -628,6 +640,8 @@ void CreateRenderTarget() {
 
 void ShutdownImGui() {
     g_logisticsQueue.Stop();
+    g_hudBlur.Shutdown();
+    g_blurTex = 0;
     g_data.SetDevice(nullptr);
     g_frameLogiGen = 0;
     g_frameLogiLevel.clear();
@@ -847,7 +861,10 @@ void CaptureBackbuffer() {
 HRESULT WINAPI ResizeBuffersHook(IDXGISwapChain* swapchain, UINT count, UINT width, UINT height,
                                   DXGI_FORMAT format, UINT flags) {
     std::unique_lock<std::mutex> lock(g_renderMutex);
-    if (g_rtv) {
+    if (swapchain == g_swapchain && g_rtv) {
+        g_hudBlur.ReleaseTargets();
+        g_blurTex = 0;
+        if (g_context) g_context->OMSetRenderTargets(0, nullptr, nullptr);
         g_rtv->Release();
         g_rtv = nullptr;
     }
@@ -866,13 +883,27 @@ HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT fl
     }
 
     HandleHotkeys();
+    const bool needBlur =
+        g_config.frostedGlass &&
+        (g_config.showLogisticsBoard ||
+         ((g_config.hudPreset != 3) &&
+          (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
+           g_config.showNearbyNeeds)));
+    g_blurTex =
+        needBlur ? g_hudBlur.CaptureAndBlur(g_device, g_context, g_swapchain) : static_cast<ImTextureID>(0);
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     DrawFrame();
     ImGui::Render();
+    ID3D11RenderTargetView* prevRtv = nullptr;
+    ID3D11DepthStencilView* prevDsv = nullptr;
+    g_context->OMGetRenderTargets(1, &prevRtv, &prevDsv);
     g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    g_context->OMSetRenderTargets(1, &prevRtv, prevDsv);
+    if (prevRtv) prevRtv->Release();
+    if (prevDsv) prevDsv->Release();
     if (g_capturePending) {
         CaptureBackbuffer();
         g_capturePending = false;

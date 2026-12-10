@@ -631,20 +631,27 @@ export function computeRoadRoute(
   }
   rawPts.reverse();
 
-  // Anchor exact endpoints
-  rawPts[0] = { x: opts.startX, z: opts.startZ };
-  rawPts[rawPts.length - 1] = { x: opts.goalX, z: opts.goalZ };
+  // Anchor exact endpoints (if startIdx === goalIdx, keep both start and goal instead of
+  // overwriting rawPts[0] so roadMeters & polyline remain valid 2+ point routes).
+  if (rawPts.length <= 1) {
+    rawPts.length = 0;
+    rawPts.push({ x: opts.startX, z: opts.startZ }, { x: opts.goalX, z: opts.goalZ });
+  } else {
+    rawPts[0] = { x: opts.startX, z: opts.startZ };
+    rawPts[rawPts.length - 1] = { x: opts.goalX, z: opts.goalZ };
+  }
 
   const smoothed = chaikinSmooth(rawPts);
   const simplified = rdpSimplify(smoothed, 4.5);
 
-  let roadMeters = 0;
+  let polyMeters = 0;
   for (let i = 1; i < simplified.length; i++) {
-    roadMeters += Math.hypot(
+    polyMeters += Math.hypot(
       simplified[i].x - simplified[i - 1].x,
       simplified[i].z - simplified[i - 1].z,
     );
   }
+  const roadMeters = Math.max(straightMeters, polyMeters);
 
   // Blocker-ellipse unblocked check: only report blockers that actually caused a detour
   const avoidedSet = new Set<string>();

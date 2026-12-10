@@ -30,6 +30,7 @@ public:
     bool SetDevice(ID3D11Device* device);
     void Shutdown();
     bool EnsureLevel(const std::string& id);
+    ID3D11ShaderResourceView* hudAtlasSrv() const { return hudAtlasSrv_; }
     LevelData* level() { return level_.get(); }
     std::shared_ptr<const LevelData> levelShared() const { return level_; }
     const std::vector<LevelInfo>& siblings() const {
@@ -69,6 +70,7 @@ private:
     std::string loadedId_;
     std::string failedId_;  // do not retry a level whose data failed to load
     ID3D11Device* device_ = nullptr;
+    ID3D11ShaderResourceView* hudAtlasSrv_ = nullptr;
 
     std::mutex loadMu_;
     std::condition_variable loadCv_;

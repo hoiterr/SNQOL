@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string_view>
 
 namespace {
 
@@ -191,7 +193,8 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
         return false;
     }
     if (!ReadPod(data, size, off, blockerCount) || !ReadPod(data, size, off, rleLen)) return false;
-    if (gw < 8 || gh < 8 || gw > 4096 || gh > 4096 || cellM <= 0.1f || mx <= 0.0f || mz <= 0.0f) {
+    if (gw < 8 || gh < 8 || gw > 4096 || gh > 4096 || !std::isfinite(cellM) ||
+        !std::isfinite(mx) || !std::isfinite(mz) || cellM <= 0.1f || mx <= 0.0f || mz <= 0.0f) {
         return false;
     }
 
@@ -204,7 +207,8 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
             Clear();
             return false;
         }
-        if (off + qlen > size || qlen > 256) {
+        if (off + qlen > size || qlen > 256 || !std::isfinite(bx) || !std::isfinite(bz) ||
+            !std::isfinite(brad) || brad < 0.0f || brad > 5000.0f) {
             Clear();
             return false;
         }
@@ -270,7 +274,9 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
 }
 
 bool RoadNavGrid::LoadFromFile(const std::string& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::filesystem::path fspath(
+        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+    std::ifstream in(fspath, std::ios::binary | std::ios::ate);
     if (!in.is_open()) return false;
     const std::streamsize sz = in.tellg();
     if (sz <= 0 || sz > (16 << 20)) return false;
@@ -673,20 +679,23 @@ RoadPathResult RoadNavGrid::FindPath(float startX, float startZ, float goalX, fl
 
     std::vector<int32_t> pathCells;
     float weightedCost = 0.0f;
+    bool usedSoftFallback = false;
     const float* pass1Grid = costLayer ? costLayer->hardCosts.data() : searchBaseCosts_.data();
     if (!runAStar(pass1Grid, costLayer.get(), pathCells, weightedCost, nullptr, nullptr)) {
         if (!costLayer ||
-            !runAStar(costLayer->softCosts.data(), costLayer.get(), pathCells, weightedCost,
+            !runAStar(costLayer->softCosts.data(), nullptr, pathCells, weightedCost,
                       nullptr, nullptr)) {
             return res;
         }
+        usedSoftFallback = true;
     }
 
     // Triangle-inequality blocker ellipse culling + admissible branch-and-bound cutoff:
     // Only run the secondary unblocked comparison A* if at least one active blocker actually
     // sits inside the admissible cost ellipse where a shortcut through that blocker is possible,
     // and prune any search branch whose f-score cannot beat (weightedCost - 35.0f).
-    if (costLayer != nullptr && !costLayer->activeBlockers.empty() && weightedCost > 35.0f) {
+    if (!usedSoftFallback && costLayer != nullptr && !costLayer->activeBlockers.empty() &&
+        weightedCost > 35.0f) {
         bool blockerInEllipse = false;
         for (int32_t bi : costLayer->activeBlockers) {
             const RoadBlocker& rb = blockers_[static_cast<size_t>(bi)];

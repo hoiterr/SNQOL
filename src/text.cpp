@@ -135,6 +135,10 @@ bool StringTable::LoadStringsJsonText(const std::string& jsonText) {
     return true;
 }
 
+bool StringTable::HasCargoSlotEntry(const std::string& cargoId) const {
+    return cargoSlots.find(cargoId) != cargoSlots.end();
+}
+
 int StringTable::CargoSlots(const std::string& cargoId) const {
     if (const auto it = cargoSlots.find(cargoId); it != cargoSlots.end()) {
         return it->second;

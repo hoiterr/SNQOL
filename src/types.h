@@ -57,6 +57,7 @@ struct Config {
     bool focusTrackedJob = true;
 
     bool circularMinimap = true;
+    bool frostedGlass = true;
     bool showMinimapHud = true;
     int minimapCorner = 2;       // 0=top-right, 1=top-left, 2=bottom-right, 3=bottom-left
     float minimapMargin = 18.0f;
@@ -151,6 +152,27 @@ struct Zone {
     std::vector<CraftRecipe> crafts;
 };
 
+inline uint32_t ComputeZoneTypeMask(const std::vector<std::string>& types) {
+    uint32_t mask = 0;
+    for (const std::string& t : types) {
+        if (t == "pickup") mask |= kZoneBitPickup;
+        else if (t == "pickup_manual") mask |= kZoneBitPickupManual;
+        else if (t == "dropoff") mask |= kZoneBitDropoff;
+        else if (t == "objective") mask |= kZoneBitObjective;
+        else if (t == "objective_cargo") mask |= kZoneBitObjectiveCargo;
+        else if (t == "garage") mask |= kZoneBitGarage;
+        else if (t == "garage_exit") mask |= kZoneBitGarageExit;
+        else if (t == "fuel") mask |= kZoneBitFuel;
+        else if (t == "refuel") mask |= kZoneBitRefuel;
+        else if (t == "trailer") mask |= kZoneBitTrailer;
+        else if (t == "watchpoint") mask |= kZoneBitWatchpoint;
+        else if (t == "upgrade") mask |= kZoneBitUpgrade;
+        else if (t == "gateway") mask |= kZoneBitGateway;
+        else if (t == "gateway_winch") mask |= kZoneBitGatewayWinch;
+    }
+    return mask;
+}
+
 struct StageDelivery {
     std::string map;
     std::string zone;
@@ -175,6 +197,7 @@ struct QuestStage {
     std::vector<StageDelivery> deliveries;
     std::vector<StageDelivery> spawns;
     std::vector<StageTruck> trucks;
+    std::vector<StageTruck> repairs;
     std::vector<StageZoneRef> visits;
     std::vector<StageZoneRef> actions;
 };
@@ -341,6 +364,8 @@ struct SaveState {
     std::vector<ObjectiveState> active;
     std::vector<Waypoint> waypoints;
     std::unordered_map<std::string, CarriedCargo> carriedCargos;  // cargoId -> packed + overpacked near truck
+    bool worldCargoPositionsValid = false;
+    std::unordered_map<std::string, std::vector<Vec3>> worldCargoPositions;  // live unpacked world cargo positions
     int totalCarriedUnits = 0;
     int totalLooseUnits = 0;
     // Live packed-slot capacity. 0 = unknown; trailerAttached means the trailer adds slots
@@ -408,6 +433,7 @@ struct StringTable {
     bool LoadNamesJsonText(const std::string& jsonText);
 
     std::string CargoName(const std::string& cargoId) const;
+    bool HasCargoSlotEntry(const std::string& cargoId) const;
     int CargoSlots(const std::string& cargoId) const;
     std::string QuestName(const std::string& questId, const std::string& fallbackName = {}) const;
     std::string ZoneName(const Zone& z) const;

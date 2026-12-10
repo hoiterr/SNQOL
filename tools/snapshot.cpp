@@ -5,6 +5,7 @@
 #include "logistics.h"
 #include "types.h"
 #include "ui.h"
+#include "ui_art.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -15,12 +16,14 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -147,6 +150,14 @@ Quest ParseQuest(const json& j) {
             tr.truckId = GetString(t, "t");
             if (!tr.zone.empty() || !tr.truckId.empty()) st.trucks.push_back(std::move(tr));
         }
+        for (const auto& rp : GetArray(s, "repairs")) {
+            if (!rp.is_object()) continue;
+            StageTruck tr;
+            tr.map = GetString(rp, "m");
+            tr.zone = GetString(rp, "z");
+            tr.truckId = GetString(rp, "t");
+            if (!tr.zone.empty() || !tr.truckId.empty()) st.repairs.push_back(std::move(tr));
+        }
         for (const auto& v : GetArray(s, "visits")) {
             if (!v.is_object()) continue;
             StageZoneRef ref;
@@ -196,6 +207,7 @@ bool LoadLevelInfo(const fs::path& dataDir, const std::string& levelId, LevelInf
         zone.sz = GetFloat(z, "sz", 0.0f);
         zone.show = GetInt(z, "show", 0);
         zone.types = Strings(GetArray(z, "types"));
+        zone.typeMask = ComputeZoneTypeMask(zone.types);
         zone.props = Strings(GetArray(z, "props"));
         zone.task = GetString(z, "task");
         zone.contract = GetString(z, "contract");
@@ -1822,12 +1834,31 @@ int main(int argc, char** argv) {
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.DeltaTime = 1.0f / 60.0f;
     UiFonts fonts;
-    const char* medFontPath = "/tmp/sr/fonts/TTLakesCompressed-Medium.ttf";
-    const char* boldFontPath = "/tmp/sr/fonts/TTLakesCompressed-DemiBold.ttf";
-    if (fs::exists(medFontPath) && fs::exists(boldFontPath)) {
-        fonts.regular = io.Fonts->AddFontFromFileTTF(medFontPath, 22.0f);
-        fonts.small = io.Fonts->AddFontFromFileTTF(medFontPath, 19.0f);
-        fonts.bold = io.Fonts->AddFontFromFileTTF(boldFontPath, 26.0f);
+    std::string medFontPath;
+    std::string boldFontPath;
+    const char* homeEnv = std::getenv("HOME");
+    const std::string steamBin =
+        homeEnv ? (std::string(homeEnv) + "/.steam/steam/steamapps/common/SnowRunner/Sources/Bin")
+                : std::string{};
+    const std::pair<std::string, std::string> fontCandidates[] = {
+        {"/tmp/sr/fonts/TTLakesCompressed-Medium.ttf",
+         "/tmp/sr/fonts/TTLakesCompressed-DemiBold.ttf"},
+        {steamBin.empty() ? std::string{} : (steamBin + "/TTLakesCompressed-Medium.ttf"),
+         steamBin.empty() ? std::string{} : (steamBin + "/TTLakesCompressed-DemiBold.ttf")},
+        {"/usr/share/fonts/TTF/DejaVuSansCondensed.ttf",
+         "/usr/share/fonts/TTF/DejaVuSansCondensed-Bold.ttf"},
+    };
+    for (const auto& [m, b] : fontCandidates) {
+        if (!m.empty() && !b.empty() && fs::exists(m) && fs::exists(b)) {
+            medFontPath = m;
+            boldFontPath = b;
+            break;
+        }
+    }
+    if (!medFontPath.empty() && !boldFontPath.empty()) {
+        fonts.regular = io.Fonts->AddFontFromFileTTF(medFontPath.c_str(), 22.0f);
+        fonts.small = io.Fonts->AddFontFromFileTTF(medFontPath.c_str(), 19.0f);
+        fonts.bold = io.Fonts->AddFontFromFileTTF(boldFontPath.c_str(), 26.0f);
     } else {
         ImFont* def = io.Fonts->AddFontDefault();
         fonts.regular = def;
@@ -1843,8 +1874,21 @@ int main(int argc, char** argv) {
                        std::vector<uint8_t>(atlasPx, atlasPx + static_cast<size_t>(atlasW) * atlasH * 4)};
     constexpr ImTextureID kFontTexId = 1;
     constexpr ImTextureID kMapTexId = 2;
+    constexpr ImTextureID kAtlasTexId = 3;
     io.Fonts->SetTexID(kFontTexId);
     ApplyUiTheme();
+
+    ImageRGBA hudAtlasImg;
+    {
+        int aw = 0, ah = 0, ach = 0;
+        const fs::path atlasPath = dataDir / "hud_atlas.png";
+        unsigned char* apx = stbi_load(atlasPath.c_str(), &aw, &ah, &ach, 4);
+        assert(apx && aw == 1024 && ah == 1024);
+        hudAtlasImg.w = aw;
+        hudAtlasImg.h = ah;
+        hudAtlasImg.pixels.assign(apx, apx + static_cast<size_t>(aw) * ah * 4);
+        stbi_image_free(apx);
+    }
 
     const ImageRGBA snowBg = MakeSnowBackdrop("/tmp/sr/frames2/full_12.png");
     const ImageRGBA nightBg = MakeNightBackdrop();
@@ -1908,14 +1952,15 @@ int main(int argc, char** argv) {
                            const std::vector<WorldVehicleEntry>* vehicles = nullptr) -> ImageRGBA {
         ImGui::NewFrame();
         DrawOverlay(sceneGs, sceneSave, sceneCfg, &lv, kMapTexId, strings, fonts, sibs, nullptr,
-                    nullptr, nullptr, vehicles);
+                    nullptr, nullptr, vehicles, nullptr, 0, 0, kAtlasTexId);
         ImGui::Render();
         ImDrawData* dd = ImGui::GetDrawData();
         if (checkUvs) verifyMapUVs(dd, lv, sceneGs, sceneCfg);
 
         ImageRGBA fb = bgImg;
         std::unordered_map<ImTextureID, const ImageRGBA*> texMap{{kFontTexId, &fontTex},
-                                                                 {kMapTexId, &mapImg}};
+                                                                 {kMapTexId, &mapImg},
+                                                                 {kAtlasTexId, &hudAtlasImg}};
         RasterizeImDrawData(dd, fb, texMap);
         if (!outPng.empty()) {
             stbi_write_png(outPng.c_str(), fb.w, fb.h, 4, fb.pixels.data(), fb.w * 4);
@@ -1937,9 +1982,10 @@ int main(int argc, char** argv) {
         GameState stepGs = gs;
         stepGs.position.x = gs.position.x - static_cast<float>(step) * 14.0f;
         stepGs.position.z = gs.position.z + static_cast<float>(step) * 20.0f;
-        ImGui::NewFrame();
-        DrawOverlay(stepGs, pedroSave, cfg, &pedro, kMapTexId, strings, fonts, alaskaSiblings);
-        ImGui::Render();
+            ImGui::NewFrame();
+            DrawOverlay(stepGs, pedroSave, cfg, &pedro, kMapTexId, strings, fonts, alaskaSiblings,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, kAtlasTexId);
+            ImGui::Render();
     }
 
     // 1. Pedro Bay driving with Instruments, Breadcrumbs, Slots, Unlock + Gateway sourcing
@@ -2145,7 +2191,8 @@ int main(int argc, char** argv) {
         for (int f = 0; f < 7; ++f) {
             ImGui::NewFrame();
             DrawOverlay(gsStop, pedroSave, cfgTier, &pedro, kMapTexId, strings, fonts,
-                        alaskaSiblings, nullptr, nullptr, nullptr, &pedroVehicles);
+                        alaskaSiblings, nullptr, nullptr, nullptr, &pedroVehicles, nullptr, 0, 0,
+                        kAtlasTexId);
             ImGui::Render();
         }
         renderScene(gsStop, pedroSave, cfgTier, pedro, pedroMap, alaskaSiblings, snowBg,
@@ -2162,6 +2209,495 @@ int main(int argc, char** argv) {
         io.DisplaySize = ImVec2(1920.0f, 1080.0f);
         io.DeltaTime = 1.0f / 60.0f;
         std::cout << "[PASS] Tier 1 driving (1080p), Tier 2 stopped (1080p), & 1440p PNG captures\n";
+    }
+
+    // 7g. Regression tests for deep audit Blockers + Should-Fix fixes
+    {
+        // (1) Untracked rig capacity still populates capacitySlots & capacityKnown
+        {
+            SaveState untrackedSave = pedroSave;
+            untrackedSave.tracked.clear();
+            untrackedSave.truckCargoCapacity = 2;
+            untrackedSave.trailerCargoCapacity = 4;
+            untrackedSave.cargoCapacityValid = true;
+            untrackedSave.trailerAttached = true;
+            MapLogistics uLogi = BuildMapLogistics(pedro, gs, untrackedSave, cfg, strings,
+                                                   alaskaSiblings, nullptr, &pedroVehicles);
+            assert(uLogi.tracked.capacityKnown);
+            assert(uLogi.tracked.capacitySlots == 6);
+            assert(uLogi.tracked.trailerAttached);
+        }
+
+        // (2) QuestStage::repairs + foreign Stage 0 filtering in progression & logistics
+        {
+            LevelInfo modLevel = whiteValley;
+            Quest qRep;
+            qRep.id = "TEST_REPAIR_ONLY";
+            qRep.name = "Repair Test Scout";
+            qRep.kind = "task";
+            QuestStage st0;
+            st0.repairs.push_back(StageTruck{"level_us_02_03_new", "", "OUT_SCOUT"});
+            qRep.stages.push_back(std::move(st0));
+
+            Quest qForeign;
+            qForeign.id = "TEST_FOREIGN_STAGE0";
+            qForeign.name = "Foreign Stage 0 Task";
+            qForeign.kind = "task";
+            QuestStage fst0;
+            fst0.trucks.push_back(StageTruck{"level_us_02_01", "FOREIGN_DROP", "FOREIGN_TRK"});
+            qForeign.stages.push_back(std::move(fst0));
+            modLevel.quests.push_back(qRep);
+            modLevel.questIndex[qRep.id] = modLevel.quests.size() - 1;
+            modLevel.quests.push_back(qForeign);
+            modLevel.questIndex[qForeign.id] = modLevel.quests.size() - 1;
+
+            SaveState repSave = wvSave;
+            repSave.revision = 9001;
+            repSave.tracked = "TEST_REPAIR_ONLY";
+            MapProgressionSummary progRep = BuildMapProgression(
+                modLevel, gsCement, repSave, strings, wvSibs, nullptr);
+            bool sawRep = false, sawForeign = false;
+            for (const auto& m : progRep.missions) {
+                if (m.questId == "TEST_REPAIR_ONLY") {
+                    sawRep = true;
+                    assert(m.progressSummary.rfind("Repair/Refuel", 0) == 0);
+                }
+                if (m.questId == "TEST_FOREIGN_STAGE0") {
+                    sawForeign = true;
+                    assert(m.progressSummary.empty());
+                    assert(m.unitsRequired == 0);
+                }
+            }
+            assert(sawRep && sawForeign);
+
+            MapLogistics rLogi = BuildMapLogistics(modLevel, gsCement, repSave, cfg, strings,
+                                                   wvSibs);
+            bool hasRepairRow = false;
+            for (const auto& r : rLogi.tracked.cargoRows) {
+                if (r.kind == TrackedRowKind::Repair && r.truckId == "OUT_SCOUT") {
+                    hasRepairRow = true;
+                }
+            }
+            assert(hasRepairRow);
+        }
+
+        // (3) Multi-zone distinct-action deliveries preserve both destinations while wv_v2_full
+        // shared actionId alternative-zone dedup remains 1.
+        {
+            SaveState multiZoneSave = wvSave;
+            multiZoneSave.tracked.clear();
+            ObjectiveState opMulti;
+            opMulti.id = "US_02_03_PIPELINE_OBJ";
+            opMulti.map = "level_us_02_03_new";
+            opMulti.zones = {"US_02_03_PIPELINE", "US_02_03_PIPELINE_01"};
+            opMulti.cargos = {
+                {"level_us_02_03_new", "US_02_03_PIPELINE", "CargoMetalPlanks", 0, 1, 10},
+                {"level_us_02_03_new", "US_02_03_PIPELINE_01", "CargoMetalPlanks", 0, 1, 11},
+            };
+            multiZoneSave.active.clear();
+            multiZoneSave.active.push_back(opMulti);
+            MapLogistics mLogi = BuildMapLogistics(whiteValley, gsCement, multiZoneSave, cfg,
+                                                   strings, wvSibs);
+            int distinctMatches = 0;
+            for (const auto& m : mLogi.warehouseAlert.matches) {
+                if (m.questId == "US_02_03_PIPELINE_OBJ" && m.cargoId == "CargoMetalPlanks") {
+                    ++distinctMatches;
+                }
+            }
+            assert(distinctMatches == 2);
+        }
+
+        // (4) ClampDropoffToCarried erases zeroed cargo items while keeping non-cargo drops
+        {
+            std::vector<RouteStopItem> items;
+            RouteStopItem a;
+            a.cargoId = "CargoBricks";
+            a.cargoName = "Bricks";
+            a.count = 2;
+            a.slots = 2;
+            RouteStopItem b;
+            b.cargoId = "CargoWoodenPlanks";
+            b.cargoName = "Planks";
+            b.count = 1;
+            b.slots = 1;
+            RouteStopItem veh;
+            veh.questId = "TOW_TASK";
+            veh.note = "Tow Trailer";
+            items = {a, b, veh};
+            std::unordered_map<std::string, int> carried{{"CargoWoodenPlanks", 1}};
+            std::unordered_map<std::string, int> shortfall;
+            const bool any = ClampDropoffToCarried(items, carried, &shortfall);
+            assert(any);
+            assert(shortfall["CargoBricks"] == 2);
+            assert(items.size() == 2);
+            assert(items[0].cargoId == "CargoWoodenPlanks" && items[0].count == 1);
+            assert(items[1].cargoId.empty() && items[1].note == "Tow Trailer");
+        }
+
+        // (5) ApplyLockedPlan: baselineCarried reservation + Alt+R manual pickup undo
+        {
+            LockedPlan lp;
+            lp.valid = true;
+            lp.levelId = pedro.id;
+            lp.trackedQuestId = pedroSave.tracked;
+            RouteStop p1;
+            p1.stepNumber = 1;
+            p1.kind = RouteStopKind::Pickup;
+            p1.visitKey = "vk_p1";
+            RouteStopItem i1;
+            i1.cargoId = "CargoBricks";
+            i1.count = 1;
+            i1.baselineCarried = 1;
+            i1.questId = pedroSave.tracked;
+            p1.items.push_back(i1);
+            RouteStop p2;
+            p2.stepNumber = 2;
+            p2.kind = RouteStopKind::Pickup;
+            p2.visitKey = "vk_p2";
+            RouteStopItem i2;
+            i2.cargoId = "CargoBricks";
+            i2.count = 1;
+            i2.questId = pedroSave.tracked;
+            p2.items.push_back(i2);
+            lp.route.active = true;
+            lp.route.stops = {p1, p2};
+
+            SaveState lockSave = pedroSave;
+            lockSave.cargoTelemetryValid = true;
+            lockSave.carriedCargos["CargoBricks"] = CarriedCargo{"CargoBricks", 1, 0, 0.0f};
+            RoutePlannerState rp;
+            rp.locked = true;
+            MapLogistics outL;
+            // With 1 Brick carried and P1 reserving baselineCarried=1, P2 must NOT auto-complete!
+            ApplyLockedPlan(outL, lp, lockSave, &rp, &pedro, &strings);
+            assert(!outL.route.stops[0].completed);
+            assert(!outL.route.stops[1].completed);
+
+            // Manually mark P1 loaded, verify it completes, then Alt+R clears it -> reverts!
+            rp.visitedPickupKeys.insert("vk_p1");
+            ApplyLockedPlan(outL, lp, lockSave, &rp, &pedro, &strings);
+            assert(outL.route.stops[0].completed && outL.route.stops[0].completedByManual);
+            rp.visitedPickupKeys.clear();
+            ApplyLockedPlan(outL, lp, lockSave, &rp, &pedro, &strings);
+            assert(!outL.route.stops[0].completed && !outL.route.stops[0].completedByManual);
+        }
+
+        // (6) RoadNavGrid NaN rejection + soft-fallback Pass 2 skips detouredAroundBlocker
+        {
+            std::vector<uint8_t> rnav;
+            auto appendPod = [&](const void* p, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                rnav.insert(rnav.end(), b, b + n);
+            };
+            const char magic[4] = {'R', 'N', 'A', 'V'};
+            appendPod(magic, 4);
+            uint32_t ver = 1;
+            uint16_t gw = 16, gh = 16, bc = 1;
+            float cellM = 10.0f, mx = 160.0f, mz = 160.0f;
+            std::string qid = "BLK_1";
+            uint16_t qlen = static_cast<uint16_t>(qid.size());
+            std::vector<uint8_t> rle;
+            // 256 cells of terrain cost 10 (road), encoded as 2 runs of 128
+            rle.push_back(128);
+            rle.push_back(10);
+            rle.push_back(128);
+            rle.push_back(10);
+            uint32_t rleLen = static_cast<uint32_t>(rle.size());
+            appendPod(&ver, 4);
+            appendPod(&gw, 2);
+            appendPod(&gh, 2);
+            appendPod(&cellM, 4);
+            appendPod(&mx, 4);
+            appendPod(&mz, 4);
+            appendPod(&bc, 2);
+            appendPod(&rleLen, 4);
+            // Make a vertical wall blocker across x=0 with huge radius=95m so hard Pass 1 fails
+            float bx = 0.0f, bz = 0.0f, brad = 95.0f;
+            appendPod(&bx, 4);
+            appendPod(&bz, 4);
+            appendPod(&brad, 4);
+            appendPod(&qlen, 2);
+            appendPod(qid.data(), qlen);
+            rnav.insert(rnav.end(), rle.begin(), rle.end());
+
+            RoadNavGrid gTest;
+            assert(gTest.LoadFromMemory(rnav.data(), rnav.size()));
+            std::set<std::string> fin;
+            const RoadPathResult rr =
+                gTest.FindPath(-60.0f, 0.0f, 60.0f, 0.0f, &fin, true);
+            assert(rr.valid);
+            assert(!rr.detouredAroundBlocker);
+
+            // Corrupt blocker radius -> NaN/out-of-bounds must be rejected cleanly
+            float badRad = 99999.0f;
+            std::vector<uint8_t> badRnav = rnav;
+            // Blockers start at byte 30: bx@30, bz@34, radius@38. The old offset (36)
+            // corrupted bz, which is legitimately any finite value, so the loader accepted it.
+            std::memcpy(badRnav.data() + 30 + 8, &badRad, 4);
+            assert(!gTest.LoadFromMemory(badRnav.data(), badRnav.size()));
+        }
+
+        // (7) AsyncLogisticsQueue Reset() epoch discards stale completion
+        {
+            AsyncLogisticsQueue q;
+            AsyncLogisticsRequest req;
+            req.level = std::make_shared<LevelInfo>(pedro);
+            req.gs = gs;
+            req.save = std::make_shared<SaveState>(pedroSave);
+            req.cfg = cfg;
+            req.strings = &strings;
+            q.Start();
+            assert(q.Submit(req, true));
+            q.Reset();
+            q.WaitIdle();
+            assert(!q.GetLatest(pedro.id));
+            q.Stop();
+        }
+        std::cout << "[PASS] 7g audit regression checks (capacity/repairs/zones/clamp/locked/rnav/async)\n";
+    }
+
+    // 7h. Next-Gen HUD v2 visual classifier & rally turn geometry checks
+    {
+        using ui_art::CargoVisualKind;
+        using ui_art::ClassifyCargoVisual;
+        using ui_art::ComputeUpcomingTurn;
+        using ui_art::RallyTurnKind;
+        using ui_art::UpcomingTurn;
+
+        assert(ClassifyCargoVisual("CargoMetalPlanks", "Metal Beams") == CargoVisualKind::Beams);
+        assert(ClassifyCargoVisual("CargoWoodenPlanks", "Wooden Planks") == CargoVisualKind::Planks);
+        assert(ClassifyCargoVisual("CargoPipesMedium", "Medium Pipes") == CargoVisualKind::Pipes);
+        assert(ClassifyCargoVisual("CargoConsumableRepairs", "Service Spare Parts") == CargoVisualKind::Parts);
+        assert(ClassifyCargoVisual("CargoBarrels", "Fuel") == CargoVisualKind::Fuel);
+        assert(ClassifyCargoVisual("CargoLogsMedium", "Medium Logs") == CargoVisualKind::Logs);
+        assert(ClassifyCargoVisual("CargoConcreteSlab", "Concrete Slab") == CargoVisualKind::Concrete);
+        assert(ClassifyCargoVisual("CargoBricks", "Bricks") == CargoVisualKind::Bricks);
+        assert(ClassifyCargoVisual("CargoBags", "Cement") == CargoVisualKind::Bags);
+
+        GameState turnGs;
+        turnGs.valid = true;
+        turnGs.position = {0.0f, 0.0f, 0.0f};
+        turnGs.forward = {0.0f, 0.0f, 1.0f};  // heading North (+Z)
+        Config turnCfg;
+        turnCfg.mirrorMapX = true;
+
+        // Straight road North
+        RouteStop straightStop;
+        straightStop.distFromPlayer = 180.0f;
+        straightStop.legPoints = {{0.0f, 0.0f}, {0.0f, 90.0f}, {0.0f, 180.0f}};
+        UpcomingTurn tStraight = ComputeUpcomingTurn(turnGs, turnCfg, straightStop);
+        assert(tStraight.valid && tStraight.kind == RallyTurnKind::Straight);
+
+        // Right turn East (+X with mirrorMapX=true, let's check both mirrorMapX=true and false!)
+        // When heading North (+Z) with mirrorMapX=true:
+        // WorldToMap(ang=PI): sx = -1 * (-dx) = +dx, sy = +dz? Wait: RelativeBearingRad(dx=+100, dz=0) with forward=(0,0,1):
+        // ang = atan2(0, -1) = PI, c = -1, s = 0 -> sx = -1*(-100) = +100, sy = 0 -> atan2(+100, 0) = +PI/2 (Right!).
+        RouteStop rightStop;
+        rightStop.distFromPlayer = 200.0f;
+        rightStop.legPoints = {{0.0f, 0.0f}, {0.0f, 80.0f}, {100.0f, 80.0f}};
+        UpcomingTurn tRight = ComputeUpcomingTurn(turnGs, turnCfg, rightStop);
+        assert(tRight.valid &&
+               (tRight.kind == RallyTurnKind::Right || tRight.kind == RallyTurnKind::SharpRight));
+
+        RouteStop leftStop;
+        leftStop.distFromPlayer = 200.0f;
+        leftStop.legPoints = {{0.0f, 0.0f}, {0.0f, 80.0f}, {-100.0f, 80.0f}};
+        UpcomingTurn tLeft = ComputeUpcomingTurn(turnGs, turnCfg, leftStop);
+        assert(tLeft.valid &&
+               (tLeft.kind == RallyTurnKind::Left || tLeft.kind == RallyTurnKind::SharpLeft));
+        std::cout << "[PASS] 7h Next-Gen HUD v2 cargo classifier & rally turn geometry\n";
+    }
+
+    // 7i. Capacity- and overpack-aware multi-item pickup batching (Lost Bags):
+    // carrying 1 of 4 scattered bags must finish remaining pickups up to capacity/overpack
+    // BEFORE routing to dropoff, using live worldCargoPositions (or near-player fallback).
+    {
+        LevelInfo smith;
+        assert(LoadLevelInfo(dataDir, "level_us_01_02", smith, nullptr));
+        const Zone* spotA = smith.FindZone("US_01_02_DROPPED_BUG_A");
+        const Zone* spotB = smith.FindZone("US_01_02_DROPPED_BUG_B");
+        const Zone* spotC = smith.FindZone("US_01_02_DROPPED_BUG_C");
+        const Zone* spotD = smith.FindZone("US_01_02_DROPPED_BUG_D");
+        assert(spotA && spotB && spotC && spotD);
+
+        auto makeLostBagsSave = [&](int truckCap, bool trackedLost, int carriedBags,
+                                    const std::vector<const Zone*>& remainingSpots) {
+            SaveState sv;
+            sv.valid = true;
+            sv.lastLevel = smith.id;
+            ObjectiveState lbObj;
+            lbObj.id = "US_01_02_LOST_BAGS_TSK";
+            lbObj.map = smith.id;
+            lbObj.zones = {"US_01_02_TIM_HOUSE"};
+            lbObj.cargos.push_back(
+                CargoNeed{smith.id, "US_01_02_TIM_HOUSE", "CargoBags", 0, 4, 1});
+            if (trackedLost) {
+                sv.tracked = "US_01_02_LOST_BAGS_TSK";
+                sv.trackedMap = smith.id;
+                sv.trackedMaps.insert(smith.id);
+                sv.active = {lbObj};
+            } else {
+                // No tracked quest: Lost Bags is active and auto-bundled via onboard cargo.
+                sv.active = {lbObj};
+            }
+            sv.cargoTelemetryRead = true;
+            sv.cargoTelemetryValid = true;
+            sv.cargoCapacityValid = true;
+            sv.truckCargoCapacity = truckCap;
+            sv.trailerCargoCapacity = 0;
+            sv.trailerAttached = (truckCap >= 5);
+            if (carriedBags > 0) {
+                sv.carriedCargos["CargoBags"] = CarriedCargo{"CargoBags", carriedBags, 0, 1.0f};
+                sv.totalCarriedUnits = carriedBags;
+            }
+            if (!remainingSpots.empty()) {
+                sv.worldCargoPositionsValid = true;
+                for (const Zone* z : remainingSpots) {
+                    sv.worldCargoPositions["CargoBags"].push_back(Vec3{z->x, 0.0f, z->z});
+                }
+            }
+            return sv;
+        };
+
+        GameState gsAtA;
+        gsAtA.valid = true;
+        gsAtA.levelId = smith.id;
+        gsAtA.position = {spotA->x, 50.0f, spotA->z};
+        gsAtA.forward = {0.0f, 0.0f, 1.0f};
+        gsAtA.speedKmh = 12.0f;
+
+        auto collectRouteStopIds = [](const MapLogistics& logi) {
+            std::vector<std::string> pkZones;
+            int dropIdx = -1;
+            int dropCount = 0;
+            int maxPkIdx = -1;
+            for (int i = 0; i < static_cast<int>(logi.route.stops.size()); ++i) {
+                const RouteStop& st = logi.route.stops[static_cast<size_t>(i)];
+                if (st.kind == RouteStopKind::Pickup && !st.completed) {
+                    pkZones.push_back(st.zoneId);
+                    maxPkIdx = i;
+                } else if (st.kind == RouteStopKind::Dropoff &&
+                           st.zoneId == "US_01_02_TIM_HOUSE") {
+                    dropIdx = i;
+                    for (const RouteStopItem& it : st.items) {
+                        if (it.cargoId == "CargoBags") dropCount += it.count;
+                    }
+                }
+            }
+            return std::tuple{pkZones, maxPkIdx, dropIdx, dropCount};
+        };
+
+        // 7i-1: Auto-bundled Lost Bags, 5-slot semi, carrying 1/4 (B, C, D left)
+        {
+            RoutePlannerState pl;
+            pl.autoBundle = true;
+            pl.allowOverpack = false;
+            const SaveState sv = makeLostBagsSave(5, false, 1, {spotB, spotC, spotD});
+            const MapLogistics l = BuildMapLogistics(smith, gsAtA, sv, cfg, strings, {}, &pl);
+            auto [pks, maxPk, dpIdx, dpCnt] = collectRouteStopIds(l);
+            assert(pks.size() == 3);
+            assert(std::find(pks.begin(), pks.end(), spotA->name) == pks.end());
+            assert(dpIdx >= 0 && maxPk < dpIdx);
+            assert(dpCnt == 4);
+            assert(l.route.activeStopIndex >= 0 &&
+                   l.route.stops[static_cast<size_t>(l.route.activeStopIndex)].kind ==
+                       RouteStopKind::Pickup);
+        }
+
+        // 7i-2: Auto-bundled Lost Bags, 2-slot flatbed, !allowOverpack
+        {
+            RoutePlannerState pl;
+            pl.autoBundle = true;
+            pl.allowOverpack = false;
+            // Carrying 1/4: pick up 1 more first (not A), then drop 2, and hint overpack!
+            const SaveState sv1 = makeLostBagsSave(2, false, 1, {spotB, spotC, spotD});
+            const MapLogistics l1 = BuildMapLogistics(smith, gsAtA, sv1, cfg, strings, {}, &pl);
+            auto [pks1, maxPk1, dpIdx1, dpCnt1] = collectRouteStopIds(l1);
+            assert(pks1.size() == 1 && pks1[0] != spotA->name);
+            assert(dpIdx1 >= 0 && maxPk1 < dpIdx1);
+            assert(dpCnt1 == 2);
+            assert(l1.route.overpackCandidates > 0);
+
+            // Carrying 2/4: bed full -> 0 pickups, drop 2 now, still hint overpack!
+            const SaveState sv2 = makeLostBagsSave(2, false, 2, {spotC, spotD});
+            const MapLogistics l2 = BuildMapLogistics(smith, gsAtA, sv2, cfg, strings, {}, &pl);
+            auto [pks2, maxPk2, dpIdx2, dpCnt2] = collectRouteStopIds(l2);
+            (void)maxPk2;
+            assert(pks2.empty());
+            assert(dpIdx2 >= 0 && dpCnt2 == 2);
+            assert(l2.route.overpackCandidates > 0);
+        }
+
+        // 7i-3: Auto-bundled Lost Bags, 2-slot flatbed, allowOverpack = true
+        {
+            RoutePlannerState pl;
+            pl.autoBundle = true;
+            pl.allowOverpack = true;
+            const SaveState sv1 = makeLostBagsSave(2, false, 1, {spotB, spotC, spotD});
+            const MapLogistics l1 = BuildMapLogistics(smith, gsAtA, sv1, cfg, strings, {}, &pl);
+            auto [pks1, maxPk1, dpIdx1, dpCnt1] = collectRouteStopIds(l1);
+            assert(pks1.size() == 3);
+            assert(std::find(pks1.begin(), pks1.end(), spotA->name) == pks1.end());
+            assert(dpIdx1 >= 0 && maxPk1 < dpIdx1 && dpCnt1 == 4);
+            assert(l1.route.peakSlots == 4);
+            bool anyOver = false;
+            for (const RouteStop& rs : l1.route.stops) {
+                if (rs.overpackSlots > 0) anyOver = true;
+            }
+            assert(anyOver);
+
+            const SaveState sv2 = makeLostBagsSave(2, false, 2, {spotC, spotD});
+            const MapLogistics l2 = BuildMapLogistics(smith, gsAtA, sv2, cfg, strings, {}, &pl);
+            auto [pks2, maxPk2, dpIdx2, dpCnt2] = collectRouteStopIds(l2);
+            assert(pks2.size() == 2);
+            assert(dpIdx2 >= 0 && maxPk2 < dpIdx2 && dpCnt2 == 4);
+            assert(l2.route.peakSlots == 4);
+        }
+
+        // 7i-4: Tracked Lost Bags, 2-slot flatbed (!allowOverpack vs allowOverpack)
+        {
+            RoutePlannerState plStrict;
+            plStrict.allowOverpack = false;
+            const SaveState sv0 = makeLostBagsSave(2, true, 0, {spotA, spotB, spotC, spotD});
+            const MapLogistics l0 = BuildMapLogistics(smith, gsAtA, sv0, cfg, strings, {}, &plStrict);
+            auto [pks0, maxPk0, dpIdx0, dpCnt0] = collectRouteStopIds(l0);
+            assert(pks0.size() == 2 && dpIdx0 >= 0 && maxPk0 < dpIdx0 && dpCnt0 == 2);
+
+            const SaveState sv1 = makeLostBagsSave(2, true, 1, {spotB, spotC, spotD});
+            const MapLogistics l1 = BuildMapLogistics(smith, gsAtA, sv1, cfg, strings, {}, &plStrict);
+            auto [pks1, maxPk1, dpIdx1, dpCnt1] = collectRouteStopIds(l1);
+            assert(pks1.size() == 1 && pks1[0] != spotA->name);
+            assert(dpIdx1 >= 0 && maxPk1 < dpIdx1 && dpCnt1 == 2);
+
+            const SaveState sv2 = makeLostBagsSave(2, true, 2, {spotC, spotD});
+            const MapLogistics l2 = BuildMapLogistics(smith, gsAtA, sv2, cfg, strings, {}, &plStrict);
+            auto [pks2, maxPk2, dpIdx2, dpCnt2] = collectRouteStopIds(l2);
+            (void)maxPk2;
+            assert(pks2.empty() && dpIdx2 >= 0 && dpCnt2 == 2);
+
+            RoutePlannerState plOver;
+            plOver.allowOverpack = true;
+            const MapLogistics lo = BuildMapLogistics(smith, gsAtA, sv1, cfg, strings, {}, &plOver);
+            auto [pko, maxPko, dpIdxo, dpCnto] = collectRouteStopIds(lo);
+            assert(pko.size() == 3);
+            assert(std::find(pko.begin(), pko.end(), spotA->name) == pko.end());
+            assert(dpIdxo >= 0 && maxPko < dpIdxo && dpCnto == 4);
+        }
+
+        // 7i-5: Fallback without worldCargoPositionsValid: standing at spotA carrying 1/4
+        // on 5-slot rig skips spotA and routes to remaining B, C, D before dropoff.
+        {
+            RoutePlannerState pl;
+            pl.autoBundle = true;
+            pl.allowOverpack = false;
+            const SaveState svFb = makeLostBagsSave(5, false, 1, {});  // worldCargoPositionsValid=false
+            const MapLogistics lFb = BuildMapLogistics(smith, gsAtA, svFb, cfg, strings, {}, &pl);
+            auto [pks, maxPk, dpIdx, dpCnt] = collectRouteStopIds(lFb);
+            assert(pks.size() == 3);
+            assert(std::find(pks.begin(), pks.end(), spotA->name) == pks.end());
+            assert(dpIdx >= 0 && maxPk < dpIdx && dpCnt == 4);
+        }
+        std::cout << "[PASS] 7i Multi-item pickup batching (capacity, overpack, live world filter, & fallback)\n";
     }
 
     ImGui::DestroyContext();

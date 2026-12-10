@@ -196,9 +196,14 @@ def collect_blockers(level: str, level_data_path: Path, contracts_dir: Path) -> 
         if not isinstance(q, dict):
             continue
         infra = q.get("infra") or ""
-        if infra not in ("BRIDGE", "ROADBLOCK"):
-            continue
         qid = str(q.get("id") or "")
+        qname = str(q.get("name") or "")
+        is_tunnel_block = (infra == "UNLOCKS GATEWAY") and any(
+            k in (qid + " " + qname).upper()
+            for k in ("BLOCKED_TUNNEL", "BLOCKED_GATE", "TUNNELBLOCK")
+        )
+        if infra not in ("BRIDGE", "ROADBLOCK") and not is_tunnel_block:
+            continue
         if not qid:
             continue
         # Delivery/action zones on this map represent the actual bridge/roadblock span

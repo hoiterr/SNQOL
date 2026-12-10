@@ -1,5 +1,0 @@
-{
-  "name": "VXNQR SnowRunner QoL — Tactical Map & Route Inspector",
-  "description": "Interactive companion workspace for VXNQR SnowRunner QoL: inspect all 66 SnowRunner maps, compute real .rnav road-following routes with bridge/roadblock detours, audit mission cargo demands, and diagnose VXNQRQoL-probe.txt memory dumps.",
-  "requestFramePermissions": []
-}

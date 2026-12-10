@@ -67,11 +67,17 @@ export function parseProbeText(raw: string): ParsedProbeReport {
     const lvlMatch = line.match(/\b(level_(?:us|ru|trial)_[a-z0-9_]+)\b/i);
     if (lvlMatch && !levelId) levelId = lvlMatch[1];
 
-    // Tracked quest
+    // Tracked quest (do not cross whitespace past '=' or capture empty/keyword tokens)
     const questMatch = line.match(
-      /(?:tracked[_\s]?quest\s*[:=]\s*|\btracked\s*=\s*|\bTracked Objective Detail\s*\()([A-Za-z0-9_]+)/i,
+      /(?:tracked[_\s]?quest\s*[:=]\s*|\btracked=|\bTracked Objective Detail\s*\()([A-Za-z0-9_]+)/i,
     );
-    if (questMatch && questMatch[1].length > 1) trackedQuest = questMatch[1];
+    if (
+      questMatch &&
+      questMatch[1].length > 1 &&
+      !/^(?:map|active|none|null)$/i.test(questMatch[1])
+    ) {
+      trackedQuest = questMatch[1];
+    }
 
     // Truck / Player coordinates (ignore SpawnedCargoData world object coords)
     const posMatch = /^truck:/i.test(line)
@@ -117,44 +123,51 @@ export function parseProbeText(raw: string): ParsedProbeReport {
       }
     }
 
-    // MrNetEntityManager slot diagnostics: e.g., slot[8] container=0x... entries=14 cargos=3
-    const slotMatch = line.match(
-      /slot\[(\d+)\].*?(0x[0-9a-fA-F]+).*?entries\s*=\s*(\d+)(?:.*?cargos?\s*=\s*(\d+))?(.*)/i,
-    );
+    // MrNetEntityManager slot diagnostics: supports SAMPLE_PROBE_TEXT + live containerClass=... lines
+    const slotMatch =
+      line.match(/slot\[(\d+)\].*?(0x[0-9a-fA-F]+).*?entries\s*=\s*(\d+)(?:.*?cargos?\s*=\s*(\d+))?(.*)/i) ||
+      line.match(
+        /containerClass=([^\s]+).*?ok=(\d+).*?entries\s*=\s*(\d+)(?:.*?matched(?:Entities|Spawned)\s*=\s*(\d+))?(.*)/i,
+      );
     if (slotMatch) {
+      const isLiveDiag = /^containerClass=/i.test(slotMatch[0]);
       netManagerSlots.push({
-        slotIndex: Number(slotMatch[1]),
+        slotIndex: isLiveDiag ? netManagerSlots.length : Number(slotMatch[1]),
         containerPtr: slotMatch[2],
         entries: Number(slotMatch[3]),
         cargosFound: slotMatch[4] ? Number(slotMatch[4]) : 0,
-        sample: (slotMatch[5] || '').trim(),
+        sample: isLiveDiag ? `${slotMatch[1]} ${(slotMatch[5] || '').trim()}`.trim() : (slotMatch[5] || '').trim(),
       });
     }
 
-    // combine::TRUCK_CARGOES entries
-    if (/TRUCK_CARGOES/i.test(line)) {
-      const cargoMatches = line.match(/Cargo[A-Za-z0-9_]+/g);
+    // combine::TRUCK_CARGOES entries (supports both SAMPLE_PROBE_TEXT & live DumpLiveSslProbe)
+    if (/TRUCK_CARGOES/i.test(line) || /\bhudCargoSlots=/i.test(line)) {
+      const cargoMatches = line.match(/\bCargo[A-Z][A-Za-z0-9_]+\b/g);
       if (cargoMatches) {
         for (const c of cargoMatches) combineTruckCargoes.push(c);
       }
     }
 
     // Cargo rows: supports both SAMPLE_PROBE_TEXT and live SpawnedCargoData / Carried lines
+    const isDiagNoise =
+      /TRUCK_CARGOES|^\+[0-9a-fA-F]+\s*->|\bhudCargoSlots=|\bslot\[\d+\]:|\bonTruck inferred:|\bheld inferred:/i.test(
+        line,
+      );
     const isRealCargoLine =
-      /cls=SpawnedCargoData/i.test(line) || /\bminDist=/i.test(line) || !line.startsWith('[');
-    const cargoMatch =
-      isRealCargoLine && !/TRUCK_CARGOES/i.test(line)
-        ? line.match(/\b(Cargo[A-Z][A-Za-z0-9_]+)\b/)
-        : null;
+      !isDiagNoise &&
+      (/^\[\d+\]\s*(?:obj=|cls=)/i.test(line) || /\bminDist=/i.test(line) || !line.startsWith('['));
+    const cargoMatch = isRealCargoLine ? line.match(/\b(Cargo[A-Z][A-Za-z0-9_]+)\b/) : null;
     if (cargoMatch) {
       const cargoId = cargoMatch[1];
       const packedNum = line.match(/\bpacked\s*=\s*(\d+)/i);
       const looseNum = line.match(/\bloose\s*=\s*(\d+)/i);
+      const hasNonLooseSlot = /\bslot=(?!\(loose\))[^\s]+/i.test(line);
       const packed = packedNum
         ? Number(packedNum[1]) > 0
-        : /\bpacked\b|\bon[_\s]?truck\b|\battached\b/i.test(line) &&
-          !/\bloose\b|\bunpacked\b|\bslot=\(loose\)/i.test(line);
-      const distMatch = line.match(/(?:minDist|dist|d)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*m?/i);
+        : hasNonLooseSlot ||
+          (/\bpacked\b|\bon[_\s]?truck\b|\battached\b/i.test(line) &&
+            !/\bloose\b|\bunpacked\b|\bslot=\(loose\)/i.test(line));
+      const distMatch = line.match(/\b(?:minDist|dist|d)\s*[:=]\s*([-+]?\d+(?:\.\d+)?)\s*m?/i);
       const distanceM = distMatch ? Number(distMatch[1]) : null;
       const coordMatch = line.match(
         /\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)/,
@@ -166,7 +179,7 @@ export function parseProbeText(raw: string): ParsedProbeReport {
         packed ||
         (looseNum && Number(looseNum[1]) > 0) ||
         (distanceM !== null ? distanceM <= 25 : /\bnear\b/i.test(line));
-      const source = /net|slot\[8\]/i.test(line)
+      const source = /net|slot\[8\]|^\[\d+\]\s*cls=/i.test(line)
         ? 'MrNetEntityManager[8]'
         : /SpawnedCargoData|TruckCollision/i.test(line)
           ? 'TruckCollisionController[30]'

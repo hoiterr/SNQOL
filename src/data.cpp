@@ -62,27 +62,6 @@ std::vector<std::string> Strings(const json& j) {
     return out;
 }
 
-uint32_t ComputeZoneTypeMask(const std::vector<std::string>& types) {
-    uint32_t mask = 0;
-    for (const std::string& t : types) {
-        if (t == "pickup") mask |= kZoneBitPickup;
-        else if (t == "pickup_manual") mask |= kZoneBitPickupManual;
-        else if (t == "dropoff") mask |= kZoneBitDropoff;
-        else if (t == "objective") mask |= kZoneBitObjective;
-        else if (t == "objective_cargo") mask |= kZoneBitObjectiveCargo;
-        else if (t == "garage") mask |= kZoneBitGarage;
-        else if (t == "garage_exit") mask |= kZoneBitGarageExit;
-        else if (t == "fuel") mask |= kZoneBitFuel;
-        else if (t == "refuel") mask |= kZoneBitRefuel;
-        else if (t == "trailer") mask |= kZoneBitTrailer;
-        else if (t == "watchpoint") mask |= kZoneBitWatchpoint;
-        else if (t == "upgrade") mask |= kZoneBitUpgrade;
-        else if (t == "gateway") mask |= kZoneBitGateway;
-        else if (t == "gateway_winch") mask |= kZoneBitGatewayWinch;
-    }
-    return mask;
-}
-
 void ParseLoadsCrafts(const json& j, std::vector<ZoneCargo>& loads,
                       std::vector<CraftRecipe>& crafts) {
     for (const auto& ld : GetArray(j, "loads")) {
@@ -160,6 +139,14 @@ Quest ParseQuest(const json& j) {
             tr.zone = GetString(t, "z");
             tr.truckId = GetString(t, "t");
             if (!tr.zone.empty() || !tr.truckId.empty()) st.trucks.push_back(std::move(tr));
+        }
+        for (const auto& rp : GetArray(s, "repairs")) {
+            if (!rp.is_object()) continue;
+            StageTruck tr;
+            tr.map = GetString(rp, "m");
+            tr.zone = GetString(rp, "z");
+            tr.truckId = GetString(rp, "t");
+            if (!tr.zone.empty() || !tr.truckId.empty()) st.repairs.push_back(std::move(tr));
         }
         for (const auto& v : GetArray(s, "visits")) {
             if (!v.is_object()) continue;
@@ -265,12 +252,12 @@ bool LoadLevelJsonInfo(LevelInfo& self, const std::string& levelId, const std::w
     return true;
 }
 
-void UploadMapTexture(LevelData& self, const unsigned char* pixels, int w, int h,
-                      ID3D11Device* device, const std::string& imageLabel) {
-    if (!pixels || w <= 0 || h <= 0 || !device) return;
-    // Prefer mipmapped GPU texture so zooming out to Regional (520m) or Full-Map
-    // Tactical stays crisp and shimmer-free; fall back to 1-mip immutable if rejected.
-    bool createdMipSrv = false;
+ID3D11ShaderResourceView* UploadRgbaTextureSrv(const unsigned char* pixels, int w, int h,
+                                               ID3D11Device* device, const std::string& imageLabel) {
+    if (!pixels || w <= 0 || h <= 0 || !device) return nullptr;
+    // Prefer mipmapped GPU texture so zooming/scaling stays crisp and shimmer-free;
+    // fall back to 1-mip immutable if rejected.
+    ID3D11ShaderResourceView* srv = nullptr;
     {
         D3D11_TEXTURE2D_DESC mipDesc{};
         mipDesc.Width = static_cast<UINT>(w);
@@ -291,20 +278,17 @@ void UploadMapTexture(LevelData& self, const unsigned char* pixels, int w, int h
             srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srvDesc.Texture2D.MostDetailedMip = 0;
             srvDesc.Texture2D.MipLevels = static_cast<UINT>(-1);
-            if (SUCCEEDED(device->CreateShaderResourceView(mipTex, &srvDesc, &self.mapSrv))) {
+            if (SUCCEEDED(device->CreateShaderResourceView(mipTex, &srvDesc, &srv))) {
                 ctx->UpdateSubresource(mipTex, 0, nullptr, pixels,
                                        static_cast<UINT>(w * 4), 0);
-                ctx->GenerateMips(self.mapSrv);
-                self.texW = w;
-                self.texH = h;
-                createdMipSrv = true;
+                ctx->GenerateMips(srv);
             }
             mipTex->Release();
         }
         if (ctx) ctx->Release();
     }
 
-    if (!createdMipSrv) {
+    if (!srv) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(w);
         desc.Height = static_cast<UINT>(h);
@@ -323,16 +307,47 @@ void UploadMapTexture(LevelData& self, const unsigned char* pixels, int w, int h
             srvDesc.Format = desc.Format;
             srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             srvDesc.Texture2D.MipLevels = 1;
-            if (SUCCEEDED(
-                    device->CreateShaderResourceView(texture, &srvDesc, &self.mapSrv))) {
-                self.texW = w;
-                self.texH = h;
-            }
+            device->CreateShaderResourceView(texture, &srvDesc, &srv);
             texture->Release();
         } else {
             Log("data: CreateTexture2D failed for %s", imageLabel.c_str());
         }
     }
+    return srv;
+}
+
+void UploadMapTexture(LevelData& self, const unsigned char* pixels, int w, int h,
+                      ID3D11Device* device, const std::string& imageLabel) {
+    if (self.mapSrv) {
+        self.mapSrv->Release();
+        self.mapSrv = nullptr;
+    }
+    self.mapSrv = UploadRgbaTextureSrv(pixels, w, h, device, imageLabel);
+    if (self.mapSrv) {
+        self.texW = w;
+        self.texH = h;
+    }
+}
+
+unsigned char* DecodeMapImageWide(const std::wstring& imagePath, int& w, int& h) {
+    w = 0;
+    h = 0;
+    FILE* fp = _wfopen(imagePath.c_str(), L"rb");
+    if (!fp) return nullptr;
+    std::vector<unsigned char> bytes;
+    if (std::fseek(fp, 0, SEEK_END) == 0) {
+        const long sz = std::ftell(fp);
+        if (sz > 0 && sz < (64L << 20)) {
+            std::rewind(fp);
+            bytes.resize(static_cast<size_t>(sz));
+            const size_t got = std::fread(bytes.data(), 1, static_cast<size_t>(sz), fp);
+            bytes.resize(got);
+        }
+    }
+    std::fclose(fp);
+    if (bytes.empty()) return nullptr;
+    int channels = 0;
+    return stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
 }
 
 bool LoadLevel(LevelData& self, const std::string& levelId, const std::wstring& dataDir,
@@ -345,8 +360,8 @@ bool LoadLevel(LevelData& self, const std::string& levelId, const std::wstring& 
 
     if (!self.image.empty() && device) {
         const std::wstring imagePath = PathJoin(dataDir, Widen(self.image));
-        int w = 0, h = 0, channels = 0;
-        unsigned char* pixels = stbi_load(Narrow(imagePath).c_str(), &w, &h, &channels, 4);
+        int w = 0, h = 0;
+        unsigned char* pixels = DecodeMapImageWide(imagePath, w, h);
         if (!pixels) {
             Log("data: map image not readable: %s", Narrow(imagePath).c_str());
         } else {
@@ -475,6 +490,11 @@ void DataManager::FreePending(PendingLevelLoad& p) {
 }
 
 void DataManager::StopLoader() {
+    if (g_processExiting.load(std::memory_order_relaxed)) {
+        if (loaderThread_.joinable()) loaderThread_.detach();
+        loaderRunning_ = false;
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(loadMu_);
         if (loaderRunning_) {
@@ -497,9 +517,20 @@ void DataManager::StopLoader() {
 
 void DataManager::Shutdown() {
     StopLoader();
+    if (g_processExiting.load(std::memory_order_relaxed)) {
+        level_.reset();
+        siblings_.reset();
+        hudAtlasSrv_ = nullptr;
+        device_ = nullptr;
+        return;
+    }
     if (level_ && level_->mapSrv) {
         level_->mapSrv->Release();
         level_->mapSrv = nullptr;
+    }
+    if (hudAtlasSrv_) {
+        hudAtlasSrv_->Release();
+        hudAtlasSrv_ = nullptr;
     }
     level_.reset();
     siblings_.reset();
@@ -527,8 +558,8 @@ void DataManager::LoaderLoop() {
             if (LoadLevelJsonInfo(*next, levelId, dataDir_, true)) {
                 if (!next->image.empty()) {
                     const std::wstring imagePath = PathJoin(dataDir_, Widen(next->image));
-                    int w = 0, h = 0, channels = 0;
-                    res.rgbaPixels = stbi_load(Narrow(imagePath).c_str(), &w, &h, &channels, 4);
+                    int w = 0, h = 0;
+                    res.rgbaPixels = DecodeMapImageWide(imagePath, w, h);
                     if (!res.rgbaPixels) {
                         Log("data: map image not readable: %s", Narrow(imagePath).c_str());
                     } else {
@@ -588,6 +619,10 @@ bool DataManager::SetDevice(ID3D11Device* device) {
         level_->mapSrv->Release();
         level_->mapSrv = nullptr;
     }
+    if (hudAtlasSrv_) {
+        hudAtlasSrv_->Release();
+        hudAtlasSrv_ = nullptr;
+    }
     level_.reset();
     siblings_.reset();
     loadedId_.clear();
@@ -602,6 +637,20 @@ bool DataManager::SetDevice(ID3D11Device* device) {
         }
     }
     device_ = device;
+    if (device_ && !dataDir_.empty()) {
+        const std::wstring atlasPath = PathJoin(dataDir_, L"hud_atlas.png");
+        int w = 0, h = 0;
+        if (unsigned char* px = DecodeMapImageWide(atlasPath, w, h)) {
+            hudAtlasSrv_ = UploadRgbaTextureSrv(px, w, h, device_, "hud_atlas.png");
+            stbi_image_free(px);
+            if (hudAtlasSrv_) {
+                Log("data: hud_atlas.png loaded %dx%d", w, h);
+            }
+        } else {
+            Log("data: hud_atlas.png not found at %s (using vector fallback)",
+                Narrow(atlasPath).c_str());
+        }
+    }
     return device_ != nullptr;
 }
 

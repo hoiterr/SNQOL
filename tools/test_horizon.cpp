@@ -77,6 +77,7 @@ Quest ParseQuestJson(const json& j) {
     q.employer = GetStr(j, "employer");
     q.region = GetStr(j, "region");
     q.infraTag = GetStr(j, "infra");
+    q.recommendedTruck = GetStr(j, "recommendedTruck");
     q.money = GetInt(j, "money");
     q.exp = GetInt(j, "exp");
     q.blockers = GetStrs(GetArr(j, "blockers"));
@@ -86,12 +87,18 @@ Quest ParseQuestJson(const json& j) {
         qu.map = GetStr(u, "m");
         qu.zone = GetStr(u, "z");
         qu.kind = GetStr(u, "kind");
+        if (u.contains("loads") && u["loads"].is_array()) {
+            for (const auto& l : u["loads"]) {
+                if (l.is_object()) qu.loads.push_back(ZoneCargo{GetStr(l, "c"), GetInt(l, "n", -1)});
+            }
+        }
         q.unlocks.push_back(std::move(qu));
     }
     for (const auto& s : GetArr(j, "stages")) {
         if (!s.is_object()) continue;
         QuestStage st;
         st.zones = GetStrs(GetArr(s, "zones"));
+        st.desc = GetStr(s, "desc");
         for (const auto& d : GetArr(s, "deliveries")) {
             if (!d.is_object()) continue;
             st.deliveries.push_back(
@@ -106,9 +113,17 @@ Quest ParseQuestJson(const json& j) {
             if (!t.is_object()) continue;
             st.trucks.push_back(StageTruck{GetStr(t, "m"), GetStr(t, "z"), GetStr(t, "t")});
         }
+        for (const auto& rp : GetArr(s, "repairs")) {
+            if (!rp.is_object()) continue;
+            st.repairs.push_back(StageTruck{GetStr(rp, "m"), GetStr(rp, "z"), GetStr(rp, "t")});
+        }
         for (const auto& v : GetArr(s, "visits")) {
             if (!v.is_object()) continue;
             st.visits.push_back(StageZoneRef{GetStr(v, "m"), GetStr(v, "z")});
+        }
+        for (const auto& a : GetArr(s, "actions")) {
+            if (!a.is_object()) continue;
+            st.actions.push_back(StageZoneRef{GetStr(a, "m"), GetStr(a, "z")});
         }
         q.stages.push_back(std::move(st));
     }

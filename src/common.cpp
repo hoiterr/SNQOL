@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+
+std::atomic<bool> g_processExiting{false};
 
 namespace {
 
@@ -122,7 +126,11 @@ int ParseInt(const std::string& s, int fallback) {
 
 float ParseFloat(const std::string& s, float fallback) {
     try {
-        return std::stof(Trim(s));
+        const std::string t = Trim(s);
+        if (t.empty()) return fallback;
+        size_t pos = 0;
+        const float v = std::stof(t, &pos);
+        return (pos == t.size() && std::isfinite(v)) ? v : fallback;
     } catch (...) {
         return fallback;
     }
@@ -130,13 +138,15 @@ float ParseFloat(const std::string& s, float fallback) {
 
 namespace {
 
-std::string ConfigPath(const std::wstring& dir) { return Narrow(PathJoin(dir, L"VXNQRQoL.ini")); }
+std::filesystem::path ConfigPath(const std::wstring& dir) {
+    return std::filesystem::path(PathJoin(dir, L"VXNQRQoL.ini"));
+}
 
 }  // namespace
 
 Config LoadConfig(const std::wstring& dir) {
     Config cfg;
-    const std::string path = ConfigPath(dir);
+    const auto path = ConfigPath(dir);
     std::ifstream in(path);
     if (!in.is_open()) {
         SaveConfig(dir, cfg);
@@ -171,6 +181,7 @@ Config LoadConfig(const std::wstring& dir) {
         else if (key == "showquestzones") cfg.showQuestZones = ParseBool(value, cfg.showQuestZones);
         else if (key == "focustrackedjob") cfg.focusTrackedJob = ParseBool(value, cfg.focusTrackedJob);
         else if (key == "circularminimap") cfg.circularMinimap = ParseBool(value, cfg.circularMinimap);
+        else if (key == "frostedglass") cfg.frostedGlass = ParseBool(value, cfg.frostedGlass);
         else if (key == "showminimaphud") cfg.showMinimapHud = ParseBool(value, cfg.showMinimapHud);
         else if (key == "minimapcorner") cfg.minimapCorner = std::clamp(ParseInt(value, cfg.minimapCorner), 0, 3);
         else if (key == "minimapmargin") cfg.minimapMargin = std::clamp(ParseFloat(value, cfg.minimapMargin), 0.0f, 400.0f);
@@ -231,7 +242,7 @@ Config LoadConfig(const std::wstring& dir) {
 }
 
 void SaveConfig(const std::wstring& dir, const Config& cfg) {
-    const std::string path = ConfigPath(dir);
+    const auto path = ConfigPath(dir);
     std::ofstream out(path, std::ios::out | std::ios::trunc);
     if (!out.is_open()) return;
     out << "# VXNQR SnowRunner QoL mod\n"
@@ -255,6 +266,7 @@ void SaveConfig(const std::wstring& dir, const Config& cfg) {
         << "ShowQuestZones=" << (cfg.showQuestZones ? 1 : 0) << '\n'
         << "FocusTrackedJob=" << (cfg.focusTrackedJob ? 1 : 0) << '\n'
         << "CircularMinimap=" << (cfg.circularMinimap ? 1 : 0) << '\n'
+        << "FrostedGlass=" << (cfg.frostedGlass ? 1 : 0) << '\n'
         << "ShowMinimapHud=" << (cfg.showMinimapHud ? 1 : 0) << '\n'
         << "MinimapCorner=" << cfg.minimapCorner << '\n'
         << "MinimapMargin=" << cfg.minimapMargin << '\n'

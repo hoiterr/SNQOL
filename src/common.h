@@ -48,3 +48,5 @@ Config LoadConfig(const std::wstring& dir);
 void SaveConfig(const std::wstring& dir, const Config& cfg);
 
 bool Sha256File(const std::wstring& path, std::string& outHex);
+
+extern std::atomic<bool> g_processExiting;

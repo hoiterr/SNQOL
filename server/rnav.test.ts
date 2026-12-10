@@ -107,4 +107,39 @@ WARN: slot[8] empty
   assert.equal(broken.valid, true);
   assert.equal(broken.roots[0].status, 'null');
   assert.ok(broken.warnings.length >= 2);
+
+  // startIdx === goalIdx regression test on real Black River grid
+  const brGrid = parseRnavBuffer(fs.readFileSync(path.join(DATA_ROADS_DIR, 'level_us_01_01.rnav')));
+  const shortRoute = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: -400,
+    startZ: 160,
+    goalX: -384,
+    goalZ: 160,
+  });
+  assert.equal(shortRoute.valid, true);
+  assert.ok(shortRoute.points.length >= 2);
+  assert.ok(shortRoute.roadMeters >= shortRoute.straightMeters);
+
+  // Real DumpLiveSslProbe formatting regression test
+  const realDump = parseProbeText(`
+Level: level_us_01_02
+tracked= active=4 finished=123
+tracked= map=level_us_01_02
+truck: valid=1 id=gmc_mh9500 level=level_us_01_02 pos=(814.7, 115.8, 777.2) speed=0.0
+--- Carried / Overpacked Cargo Near Truck ---
+  CargoMetalPlanks: packed=0 loose=2 minDist=19.4m
+--- Spawned Cargo Diagnostics (GameSession[69]->TruckCollisionController[30]) ---
+  containerClass=TruckCollisionController ok=1 entries=6 matchedSpawned=1
+  [0] obj=0x11223344 cls=SpawnedCargoData cargo=CargoWoodenPlanks slot=slot_0 havePos=1 pos=(815.0,116.0,777.0) dist=1.2m
+  +0040 -> CargoMetalPlanks
+  hudCargoSlots=ok [5/5] truckCap=5 trlCap=0 CargoMetalPlanks=1p
+  onTruck inferred: CargoBricks=1 level=level_us_01_02
+  `);
+  assert.equal(realDump.trackedQuest, null);
+  assert.equal(realDump.cargos.length, 2);
+  assert.equal(realDump.cargos[0].distanceM, 19.4);
+  assert.equal(realDump.cargos[1].packed, true);
+  assert.equal(realDump.netManagerSlots.length, 1);
+  assert.deepEqual(realDump.combineTruckCargoes, ['CargoMetalPlanks']);
 });

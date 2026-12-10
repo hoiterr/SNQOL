@@ -496,32 +496,32 @@ def quest_summary(qid: str, q: dict, kind: str, default_level: str = "") -> dict
                 m, zn = split_gid(gid, default_level)
                 if not zn:
                     continue
-                cargos_dict = zf.get("cargos")
-                if isinstance(cargos_dict, dict) and len(cargos_dict) > 0:
-                    for cname, cv in cargos_dict.items():
-                        if not cname:
-                            continue
-                        cnt = cv.get("count") if isinstance(cv, dict) else 1
-                        deliveries.append(
-                            {
-                                "m": m,
-                                "z": zn,
-                                "c": str(cname),
-                                "n": int(cnt) if cnt is not None else 1,
-                            }
-                        )
+                cg = zf.get("cargo")
+                if isinstance(cg, dict) and cg.get("name"):
+                    cnt = cg.get("count")
+                    deliveries.append(
+                        {
+                            "m": m,
+                            "z": zn,
+                            "c": str(cg["name"]),
+                            "n": int(cnt) if cnt is not None else 1,
+                        }
+                    )
                 else:
-                    cg = zf.get("cargo")
-                    if isinstance(cg, dict) and cg.get("name"):
-                        cnt = cg.get("count")
-                        deliveries.append(
-                            {
-                                "m": m,
-                                "z": zn,
-                                "c": str(cg["name"]),
-                                "n": int(cnt) if cnt is not None else 1,
-                            }
-                        )
+                    cargos_dict = zf.get("cargos")
+                    if isinstance(cargos_dict, dict) and len(cargos_dict) > 0:
+                        for cname, cv in cargos_dict.items():
+                            if not cname:
+                                continue
+                            cnt = cv.get("count") if isinstance(cv, dict) else 1
+                            deliveries.append(
+                                {
+                                    "m": m,
+                                    "z": zn,
+                                    "c": str(cname),
+                                    "n": int(cnt) if cnt is not None else 1,
+                                }
+                            )
 
         trucks = []
         for td in st.get("truckDelivery") or []:
@@ -633,7 +633,10 @@ def quest_summary(qid: str, q: dict, kind: str, default_level: str = "") -> dict
     blockers = [b for b in (q.get("blockerObjectives") or []) if isinstance(b, str)]
 
     unlocks = []
-    for u in rewards.get("ArrayObjectiveRewardOpenZoneProperties") or []:
+    raw_unlocks = list(rewards.get("ArrayObjectiveRewardOpenZoneProperties") or []) + list(
+        rewards.get("arrayUpdateZoneSettings") or []
+    )
+    for u in raw_unlocks:
         if not isinstance(u, dict):
             continue
         uprops = u.get("props") or {}
@@ -868,8 +871,12 @@ def build_strings_json(
     for rec in level_records:
         for z in rec.get("zones") or []:
             for key in (z.get("label") or "", z.get("n") or ""):
-                if key and key in tbl and key not in zones:
+                if not key or key in zones:
+                    continue
+                if key in tbl:
                     zones[key] = tbl[key]
+                elif key.lower() in tbl_ci:
+                    zones[key] = tbl_ci[key.lower()]
             for ld in z.get("loads") or []:
                 c = ld.get("c") or ""
                 if c and c not in cargos and c in CARGO_ENGLISH_FALLBACK:

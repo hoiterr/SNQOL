@@ -289,11 +289,11 @@ bool AddStage(const json& stage, ObjectiveState& o, std::set<std::string>& seen,
             if (seen.insert(zLocal).second) o.zones.push_back(std::move(zLocal));
         }
     }
-    if (stage.contains("visitAllZonesState") && stage["visitAllZonesState"].is_object()) {
-        const auto& v = stage["visitAllZonesState"];
+    auto addVisitJson = [&](const json& v, bool allowZonesFallback) {
         const std::string visitMap = JsonString(v, "map");
         if (fallbackMap.empty() && !visitMap.empty()) fallbackMap = visitMap;
-        for (const auto& z : JsonArray(v, "zoneStates")) {
+        const auto& zStates = JsonArray(v, "zoneStates");
+        for (const auto& z : zStates) {
             if (!z.is_object()) continue;
             const bool visited = JsonBool(z, "isVisited");
             if (JsonBool(z, "hideZone")) continue;
@@ -313,26 +313,27 @@ bool AddStage(const json& stage, ObjectiveState& o, std::set<std::string>& seen,
                 if (seen.insert(s).second) o.zones.push_back(std::move(s));
             }
         }
-    }
-    if (stage.contains("makeActionInZone") && stage["makeActionInZone"].is_object()) {
-        for (const auto& z : JsonArray(stage["makeActionInZone"], "zones")) {
+        if (!allowZonesFallback || !zStates.empty()) return;
+        for (const auto& z : JsonArray(v, "zones")) {
             if (z.is_string()) {
                 std::string m;
                 std::string s = SplitGlobalZone(z.get<std::string>(), &m);
+                const std::string effMap = !visitMap.empty() ? visitMap : m;
                 if (!s.empty()) {
                     hasUnfinished = true;
-                    recordMap(m, true);
+                    recordMap(effMap, true);
                     if (seen.insert(s).second) o.zones.push_back(std::move(s));
                 }
             } else if (z.is_object()) {
                 if (JsonBool(z, "hideZone")) continue;
                 std::string m;
                 std::string s = SplitGlobalZone(JsonString(z, "globalZoneId"), &m);
+                const std::string effMap = !visitMap.empty() ? visitMap : m;
                 if (!s.empty()) {
                     hasUnfinished = true;
-                    recordMap(m, true);
+                    recordMap(effMap, true);
                     VisitNeed vn;
-                    vn.map = m;
+                    vn.map = effMap;
                     vn.zone = s;
                     vn.visited = false;
                     o.visits.push_back(std::move(vn));
@@ -340,6 +341,12 @@ bool AddStage(const json& stage, ObjectiveState& o, std::set<std::string>& seen,
                 }
             }
         }
+    };
+    if (stage.contains("visitAllZonesState") && stage["visitAllZonesState"].is_object()) {
+        addVisitJson(stage["visitAllZonesState"], false);
+    }
+    if (stage.contains("makeActionInZone") && stage["makeActionInZone"].is_object()) {
+        addVisitJson(stage["makeActionInZone"], true);
     }
     if (o.zones.empty() && !fallbackZones.empty()) o.zones = std::move(fallbackZones);
     if (o.map.empty() && !fallbackMap.empty()) o.map = std::move(fallbackMap);
@@ -861,14 +868,19 @@ bool ParseSaveFile(const std::wstring& best, uint64_t bestTime, int slotIndex,
 
 }  // namespace
 
-bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* strings) {
+bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* strings,
+                       int preferredSlot) {
     try {
         static uint64_t s_lastDigest = 0;
+        static int s_lastPreferredSlot = -2;
         std::vector<SaveCandidate> cands;
         uint64_t digest = 0;
         CollectSaveCandidates(cands, digest);
         if (cands.empty()) return false;
-        if (lastMtime != 0 && !out.path.empty() && digest == s_lastDigest) return false;
+        if (lastMtime != 0 && !out.path.empty() && digest == s_lastDigest &&
+            preferredSlot == s_lastPreferredSlot) {
+            return false;
+        }
 
         SaveState bestParsed;
         bool haveBest = false;
@@ -878,6 +890,12 @@ bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* s
             if (!haveBest) {
                 bestParsed = std::move(parsed);
                 haveBest = true;
+                continue;
+            }
+            const bool prefBest = (preferredSlot >= 0 && bestParsed.slotIndex == preferredSlot);
+            const bool prefCur = (preferredSlot >= 0 && parsed.slotIndex == preferredSlot);
+            if (prefCur != prefBest) {
+                if (prefCur) bestParsed = std::move(parsed);
                 continue;
             }
             const bool bothHaveTs =
@@ -891,8 +909,9 @@ bool ReadSaveIfChanged(SaveState& out, uint64_t& lastMtime, const StringTable* s
         }
         if (!haveBest) return false;
         s_lastDigest = digest;
-        const bool changed =
-            (lastMtime == 0 || bestParsed.mtime != lastMtime || bestParsed.path != out.path);
+        s_lastPreferredSlot = preferredSlot;
+        const bool changed = (lastMtime == 0 || bestParsed.mtime != lastMtime ||
+                              bestParsed.path != out.path || bestParsed.slotIndex != out.slotIndex);
         lastMtime = bestParsed.mtime;
         if (!changed) return false;
         out = std::move(bestParsed);
@@ -1694,7 +1713,8 @@ bool ValidateSaveSystem(uintptr_t poolBase, uintptr_t obj, int& slotOut, uintptr
     return true;
 }
 
-bool ValidateTrackedCtrl(uintptr_t poolBase, uintptr_t obj, uintptr_t& mngOut) {
+bool ValidateTrackedCtrl(uintptr_t poolBase, uintptr_t obj, uintptr_t& mngOut,
+                         bool requireEnabled = false) {
     mngOut = 0;
     SslObjHeader h;
     if (!ReadSslObjHeader(poolBase, obj, h) || h.className != "TrackedObjectivesController" ||
@@ -1702,7 +1722,7 @@ bool ValidateTrackedCtrl(uintptr_t poolBase, uintptr_t obj, uintptr_t& mngOut) {
         return false;
     }
     bool enabled = false;
-    if (!ReadFieldBool(obj, 1, enabled, false)) return false;
+    if (!ReadFieldBool(obj, 1, enabled, false) || (requireEnabled && !enabled)) return false;
     uintptr_t mng = 0;
     if (!ReadFieldObj(obj, 2, mng)) return false;
     SslObjHeader mh;
@@ -2044,6 +2064,8 @@ void ReadLiveCarriedCargos(uintptr_t base, uintptr_t poolBase, uintptr_t netMgr,
         return;
     }
     out.cargoTelemetryValid = true;
+    out.worldCargoPositionsValid = true;
+    out.worldCargoPositions.clear();
     if (diag) {
         diag->containerClass = containerClass;
         diag->containerOk = true;
@@ -2126,6 +2148,9 @@ void ReadLiveCarriedCargos(uintptr_t base, uintptr_t poolBase, uintptr_t netMgr,
         float horizDist = -1.0f;
         float dy = 0.0f;
         if (havePos) {
+            if (slotName.empty()) {
+                out.worldCargoPositions[cargoId].push_back(cargoPos);
+            }
             const float dx = cargoPos.x - truckPos.x;
             dy = std::fabs(cargoPos.y - truckPos.y);
             const float dz = cargoPos.z - truckPos.z;
@@ -2261,23 +2286,29 @@ bool TryExtractSslVec3(uintptr_t poolBase, const SslVal& v, Vec3& posOut) {
     if (v.tag() != kSslTagObject || !IsUserPtr(v.ptr())) return false;
     SslObjHeader h;
     if (!ReadSslObjHeader(poolBase, v.ptr(), h)) return false;
-    if (h.nativeSizeFn == 0 && h.numFields >= 3) {
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (ReadFieldFloat(v.ptr(), 0, x) && ReadFieldFloat(v.ptr(), 1, y) &&
-            ReadFieldFloat(v.ptr(), 2, z)) {
-            const Vec3 p{x, y, z};
-            if (IsPlausibleWorldCoord(p)) {
-                posOut = p;
-                return true;
+    if (h.nativeSizeFn == 0) {
+        if (h.numFields >= 3) {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            if (ReadFieldFloat(v.ptr(), 0, x) && ReadFieldFloat(v.ptr(), 1, y) &&
+                ReadFieldFloat(v.ptr(), 2, z)) {
+                const Vec3 p{x, y, z};
+                if (IsPlausibleWorldCoord(p)) {
+                    posOut = p;
+                    return true;
+                }
             }
         }
+        return false;
     }
-    uint8_t buf[0x60]{};
-    if (!ReadBytes(v.ptr(), buf, sizeof(buf))) return false;
+    uint8_t buf[0x4C]{};
+    const bool bulkOk = ReadBytes(v.ptr(), buf, sizeof(buf));
     for (size_t off : {size_t(0x20), size_t(0x28), size_t(0x30), size_t(0x38), size_t(0x40)}) {
-        if (off + 12 > sizeof(buf)) continue;
         Vec3 p{};
-        std::memcpy(&p, buf + off, sizeof(Vec3));
+        if (bulkOk) {
+            std::memcpy(&p, buf + off, sizeof(Vec3));
+        } else if (!ReadBytes(v.ptr() + off, &p, sizeof(Vec3))) {
+            continue;
+        }
         if (IsPlausibleWorldCoord(p) &&
             (std::fabs(p.x) + std::fabs(p.y) + std::fabs(p.z) > 0.05f)) {
             posOut = p;
@@ -2442,6 +2473,8 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     static thread_local std::unordered_map<std::string, std::string> s_iconToCargo;
     static thread_local std::unordered_map<std::string, std::string> s_iconWidthToCargo;
     static thread_local std::unordered_set<std::string> s_ambiguousCargos;
+    static thread_local std::unordered_map<std::string, std::vector<std::string>>
+        s_iconCandidates;
 
     const bool haveStringsNow = (strings != nullptr && !strings->cargoSlots.empty());
     if (descStorage != s_descStorage || (haveStringsNow && !s_descHaveStrings)) {
@@ -2454,6 +2487,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
             s_iconToCargo.clear();
             s_iconWidthToCargo.clear();
             s_ambiguousCargos.clear();
+            s_iconCandidates.clear();
             for (const auto& [cargoId, dv] : descs) {
                 if (dv.tag() != kSslTagObject || cargoId.empty()) continue;
                 for (int fi = 2; fi <= 4; ++fi) {
@@ -2471,12 +2505,13 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
                 s_descStorage = descStorage;
                 s_descHaveStrings = haveStringsNow;
                 for (const auto& [icon, ids] : iconCands) {
+                    s_iconCandidates[icon] = std::vector<std::string>(ids.begin(), ids.end());
                     if (ids.size() == 1) {
                         s_iconToCargo.emplace(icon, *ids.begin());
                     } else {
                         std::unordered_map<int, std::vector<std::string>> bySlots;
                         for (const std::string& cid : ids) {
-                            const int sl = strings ? strings->CargoSlots(cid) : 0;
+                            const int sl = (strings && strings->HasCargoSlotEntry(cid)) ? strings->CargoSlots(cid) : 0;
                             bySlots[sl > 0 ? sl : 0].push_back(cid);
                         }
                         for (const auto& [sl, cids] : bySlots) {
@@ -2585,6 +2620,40 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
                        wit != s_iconWidthToCargo.end()) {
                 resolvedId = wit->second;
             }
+            if (resolvedId.empty()) {
+                // Ambiguous container icons (e.g. cargoTypeContainerAlt20) cannot be told
+                // apart by width: the HUD slot is one visual cell even when the cargo takes
+                // 2+ slots. Use the active mission's remaining cargo as the tie-breaker.
+                const auto cit = s_iconCandidates.find(icon);
+                if (cit != s_iconCandidates.end() && !out.active.empty()) {
+                    std::set<std::string> wanted;
+                    for (const ObjectiveState& o : out.active) {
+                        if (!out.tracked.empty() && o.id != out.tracked) continue;
+                        for (const CargoNeed& c : o.cargos) {
+                            if (c.cargo.empty()) continue;
+                            if (c.aim > 0 && c.cur >= c.aim) continue;
+                            wanted.insert(c.cargo);
+                        }
+                    }
+                    if (wanted.empty()) {
+                        for (const ObjectiveState& o : out.active) {
+                            for (const CargoNeed& c : o.cargos) {
+                                if (!c.cargo.empty() && (c.aim <= 0 || c.cur < c.aim)) {
+                                    wanted.insert(c.cargo);
+                                }
+                            }
+                        }
+                    }
+                    std::string pick;
+                    int hits = 0;
+                    for (const std::string& cid : cit->second) {
+                        if (!wanted.count(cid)) continue;
+                        pick = cid;
+                        ++hits;
+                    }
+                    if (hits == 1) resolvedId = pick;
+                }
+            }
             if (!resolvedId.empty()) {
                 ++packed[resolvedId];
                 ++resolvedSlots;
@@ -2625,7 +2694,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     if (occupiedSlots == 0) {
         // When the HUD cargo slots are visibly active and show zero occupied cargo slots,
         // clear stale inferred packed counts so an empty bed does not stay marked loaded.
-        if (ctrlEnabled && !isHideMode && !isOnFadeOut && !slotPtrs.empty()) {
+        if (ctrlEnabled && !isHideMode && !isOnFadeOut) {
             for (auto& [id, rec] : out.carriedCargos) rec.packedCount = 0;
             if (allowClearTracker) {
                 g_packedCargo.onTruck.clear();
@@ -2676,13 +2745,16 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         if (rec.cargoId.empty()) rec.cargoId = id;
         rec.packedCount = n;
     }
+    if (allowClearTracker && unresolvedOccupied == 0) {
+        g_packedCargo.onTruck = packed;
+    }
     out.totalCarriedUnits = 0;
     out.totalLooseUnits = 0;
     for (const auto& [id, rec] : out.carriedCargos) {
         out.totalCarriedUnits += rec.total();
         out.totalLooseUnits += rec.looseCount;
     }
-    out.cargoTelemetryValid = true;
+    out.cargoTelemetryValid = !(unresolvedOccupied > 0 && resolvedSlots == 0);
     if (diag) {
         diag->containerClass = "hud-cargo-slots";
         diag->containerOk = true;
@@ -2732,6 +2804,8 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
     }
     if (readOk != nullptr) *readOk = true;
     out.cargoTelemetryValid = true;
+    out.worldCargoPositionsValid = true;
+    out.worldCargoPositions.clear();
     if (diag) {
         diag->containerClass = "levelSpawnedCargoById:" + dictClass;
         diag->containerOk = true;
@@ -2770,6 +2844,9 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
 
         Vec3 cargoPos{};
         bool havePos = TryExtractNativeTransformPos(xformRef, cargoPos);
+        if (havePos) {
+            out.worldCargoPositions[cargoId].push_back(cargoPos);
+        }
         float horizDist = -1.0f;
         if (havePos) {
             const float dx = cargoPos.x - truckPos.x;
@@ -2823,6 +2900,19 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
                    out.carriedCargos[cid].looseCount == 0) {
             out.carriedCargos.erase(cid);
         }
+    }
+
+    for (auto wit = worldUnits.begin(); wit != worldUnits.end();) {
+        const int per = LogTrunksPerLoad(wit->first);
+        if (per > 1) {
+            const int loads = wit->second / per;
+            if (loads <= 0) {
+                wit = worldUnits.erase(wit);
+                continue;
+            }
+            wit->second = loads;
+        }
+        ++wit;
     }
 
     // The level dict empties during a level load or when the player quits to the menu. Treating
@@ -2896,10 +2986,25 @@ bool ResolveSslPoolOffsets(uintptr_t poolBase, uint32_t& offSaveSystem, uint32_t
 
     for (size_t off = 0; off < kPoolScanMax; off += kPoolChunk) {
         SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(poolBase + off),
-                               pbuf.data(), kPoolChunk + 64, &got) ||
-            got < 8) {
-            break;
+        const BOOL ok = ReadProcessMemory(GetCurrentProcess(),
+                                          reinterpret_cast<LPCVOID>(poolBase + off),
+                                          pbuf.data(), kPoolChunk + 64, &got);
+        if (!ok) {
+            if (GetLastError() != ERROR_PARTIAL_COPY) break;
+            if (got < 8) {
+                got = 0;
+                for (size_t sub = 0; sub < kPoolChunk; sub += 4096) {
+                    SIZE_T subGot = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(),
+                                           reinterpret_cast<LPCVOID>(poolBase + off + sub),
+                                           pbuf.data() + got, 4096, &subGot)) {
+                        if (GetLastError() != ERROR_PARTIAL_COPY || subGot == 0) break;
+                    }
+                    if (subGot == 0) break;
+                    got += subGot;
+                }
+                if (got < 8) break;
+            }
         }
         const size_t end = std::min<size_t>(kPoolChunk, got - 1);
         for (size_t i = 1; i < end; ++i) {
@@ -3283,7 +3388,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
 
         uintptr_t objStatusMng = 0;
         bool ctrlValid = g_sslCache.trackedCtrlObj != 0 &&
-                         ValidateTrackedCtrl(poolBase, g_sslCache.trackedCtrlObj, objStatusMng);
+                         ValidateTrackedCtrl(poolBase, g_sslCache.trackedCtrlObj, objStatusMng,
+                                             true);
         if (!ctrlValid) g_sslCache.trackedCtrlObj = 0;
 
         uintptr_t netMgr = 0;
@@ -3564,39 +3670,52 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
         // source; the network-entity dict is an additional co-op source.
         if (sessValid && gs && gs->valid) {
             fresh.carriedCargos.clear();
+            fresh.worldCargoPositionsValid = false;
+            fresh.worldCargoPositions.clear();
             fresh.totalCarriedUnits = 0;
             fresh.totalLooseUnits = 0;
             fresh.cargoTelemetryValid = false;
 
             // Compute monotonic delivered totals (actionId-deduped) so mission completion
             // never drops deliveredNow back to 0 and triggers false crane-hold resets.
+            static int s_hwSlot = -1;
             static std::string s_hwLevel;
             static std::unordered_map<std::string, int> s_hwDelivered;
             static std::unordered_map<std::string, std::unordered_map<std::string, int>> s_lastObjDeliv;
             if (!readOnlyProbe) {
-                if (fresh.lastLevel != s_hwLevel) {
+                if (fresh.slotIndex != s_hwSlot || fresh.lastLevel != s_hwLevel) {
+                    s_hwSlot = fresh.slotIndex;
                     s_hwLevel = fresh.lastLevel;
                     s_hwDelivered.clear();
                     s_lastObjDeliv.clear();
                 }
                 for (const ObjectiveState& o : fresh.active) {
-                    std::set<int> seenAct;
+                    std::set<std::pair<int, std::string>> seenAct;
                     std::unordered_map<std::string, int> objDeliv;
                     for (const CargoNeed& c : o.cargos) {
                         if (c.cargo.empty() || c.cur <= 0) continue;
-                        if (c.actionId > 0 && !seenAct.insert(c.actionId).second) continue;
+                        if (c.actionId > 0 && !seenAct.emplace(c.actionId, c.cargo).second) {
+                            continue;
+                        }
                         if (!c.map.empty() && !fresh.lastLevel.empty() && c.map != fresh.lastLevel) {
                             continue;
                         }
                         objDeliv[c.cargo] += c.cur;
                     }
-                    auto& prevObj = s_lastObjDeliv[o.id];
+                    const std::string objKey = o.id + "#" + std::to_string(o.stageIndex);
+                    auto& prevObj = s_lastObjDeliv[objKey];
                     for (const auto& [cid, curSum] : objDeliv) {
                         const int prevSum = prevObj.count(cid) ? prevObj[cid] : 0;
                         if (curSum > prevSum) {
                             s_hwDelivered[cid] += (curSum - prevSum);
                             prevObj[cid] = curSum;
+                        } else if (curSum < prevSum) {
+                            prevObj[cid] = curSum;
                         }
+                    }
+                    for (auto pit = prevObj.begin(); pit != prevObj.end();) {
+                        if (!objDeliv.count(pit->first)) pit = prevObj.erase(pit);
+                        else ++pit;
                     }
                 }
             }

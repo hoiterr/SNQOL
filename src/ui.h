@@ -25,6 +25,7 @@ struct OverlayFeedback {
     std::vector<std::string> quickWinTitles;
     std::string activePickupKey;
     std::string activePickupZone;
+    int maxBoardPage = 0;
 };
 
 // Apply SnowRunner-inspired dark slate industrial styling to current ImGui context.
@@ -38,4 +39,5 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
                  RoutePlannerState* planner = nullptr, OverlayFeedback* feedback = nullptr,
                  const UiToast* toast = nullptr,
                  const std::vector<WorldVehicleEntry>* worldVehicles = nullptr,
-                 const MapLogistics* precomputedLogi = nullptr, int boardPage = 0);
+                 const MapLogistics* precomputedLogi = nullptr, int boardPage = 0,
+                 ImTextureID blurTex = 0, ImTextureID hudAtlasTex = 0);
