@@ -713,23 +713,30 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
         const float ux = (sg.p1.x - sg.p0.x) / sg.len;
         const float uy = (sg.p1.y - sg.p0.y) / sg.len;
 
-        // Gliding luminous energy dash every kPulsePeriod px along route
+        // Gliding luminous energy dash every kPulsePeriod px along route. The wrap normalisation
+        // can round inWave up to exactly kPulsePeriod (step 0), and a step below float resolution
+        // is a no-op, so both cases must not re-enter with the same cursor or the frame never ends.
         float pCursor = 0.0f;
         while (pCursor < sg.len) {
             const float distAlong = accumPx + pCursor;
             float inWave = std::fmod(distAlong - pulsePhase, kPulsePeriod);
             if (inWave < 0.0f) inWave += kPulsePeriod;
+            if (inWave >= kPulsePeriod) inWave = 0.0f;
             const float rem = sg.len - pCursor;
+            float step = 0.0f;
             if (inWave < kPulseLen) {
                 const float span = std::min(rem, kPulseLen - inWave);
                 const ImVec2 h0(sg.p0.x + ux * pCursor, sg.p0.y + uy * pCursor);
                 const ImVec2 h1(sg.p0.x + ux * (pCursor + span),
                                 sg.p0.y + uy * (pCursor + span));
                 dl->AddLine(h0, h1, pulseCol, thickness + 0.9f);
-                pCursor += span;
+                step = span;
             } else {
-                pCursor += std::min(rem, kPulsePeriod - inWave);
+                step = std::min(rem, kPulsePeriod - inWave);
             }
+            const float next = pCursor + step;
+            if (!(next > pCursor)) break;  // no representable progress left in this segment
+            pCursor = next;
         }
 
         if (withChevrons) {
