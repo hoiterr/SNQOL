@@ -2,10 +2,13 @@
 // Pure C++20 data types shared across the Windows ASI and headless tools.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -281,6 +284,83 @@ struct GameState {
     std::string error;
 };
 
+// Pure, unit-testable fuel burn & remaining range estimator.
+// Smooths fuel efficiency (km/L) while moving and computes live range = fuelCur * km/L every
+// tick so slow mud crawling updates remaining range smoothly as the tank drains, and refueling
+// the same vehicle preserves learned km/L instead of blanking the range gauge.
+struct FuelRangeEstimator {
+    uintptr_t lastVeh = 0;
+    float winStartFuel = 0.0f;
+    float prevFuel = 0.0f;
+    double winStartSec = 0.0;
+    bool initialized = false;
+    float smoothedLpm = 0.0f;
+    float smoothedKmPerLitre = -1.0f;
+
+    void Reset() {
+        lastVeh = 0;
+        winStartFuel = 0.0f;
+        prevFuel = 0.0f;
+        winStartSec = 0.0;
+        initialized = false;
+        smoothedLpm = 0.0f;
+        smoothedKmPerLitre = -1.0f;
+    }
+
+    void Update(uintptr_t veh, float fuelCur, float fuelMax, float speedKmh, double nowSec,
+                float& outLpm, float& outRangeKm) {
+        outLpm = 0.0f;
+        outRangeKm = -1.0f;
+        if (!std::isfinite(fuelCur) || !std::isfinite(fuelMax) || fuelMax <= 0.0f ||
+            !std::isfinite(speedKmh) || !std::isfinite(nowSec)) {
+            return;
+        }
+        fuelCur = std::clamp(fuelCur, 0.0f, fuelMax);
+        const double dtSec = initialized ? (nowSec - winStartSec) : 0.0;
+        const bool vehicleSwitched = !initialized || (veh != lastVeh);
+        const bool refueled = !vehicleSwitched && (fuelCur > prevFuel + 0.05f);
+        const bool timeJump = !vehicleSwitched && (dtSec < 0.0 || dtSec > 15.0);
+
+        if (vehicleSwitched) {
+            lastVeh = veh;
+            winStartFuel = fuelCur;
+            prevFuel = fuelCur;
+            winStartSec = nowSec;
+            initialized = true;
+            smoothedLpm = 0.0f;
+            smoothedKmPerLitre = -1.0f;
+        } else if (refueled || timeJump) {
+            winStartFuel = fuelCur;
+            prevFuel = fuelCur;
+            winStartSec = nowSec;
+            if (refueled) smoothedLpm = 0.0f;
+        } else {
+            prevFuel = fuelCur;
+            if (dtSec >= 3.0) {
+                const float burned = std::max(0.0f, winStartFuel - fuelCur);
+                const float instLpm = static_cast<float>((burned / dtSec) * 60.0);
+                smoothedLpm =
+                    smoothedLpm <= 0.01f ? instLpm : (smoothedLpm * 0.65f + instLpm * 0.35f);
+                winStartFuel = fuelCur;
+                winStartSec = nowSec;
+            }
+        }
+
+        outLpm = smoothedLpm;
+        if (speedKmh > 3.5f && smoothedLpm > 0.08f) {
+            const float instKmPerL = std::clamp(speedKmh / (smoothedLpm * 60.0f), 0.002f, 5.0f);
+            smoothedKmPerLitre = (smoothedKmPerLitre < 0.0f)
+                                     ? instKmPerL
+                                     : (smoothedKmPerLitre * 0.80f + instKmPerL * 0.20f);
+        }
+        if (smoothedKmPerLitre > 0.0f) {
+            outRangeKm = (fuelCur <= 0.01f)
+                             ? 0.0f
+                             : std::clamp(fuelCur * smoothedKmPerLitre, 0.0f, 999.0f);
+        }
+    }
+};
+
 struct CargoNeed {
     std::string map;
     std::string zone;
@@ -382,6 +462,7 @@ struct SaveState {
     std::string liveCurrObjId;        // GameSession[22] IngameMarkersProvider[20]
     std::unordered_map<std::string, Vec3> liveObjectivePositions;          // IngameMarkersProvider[18]
     std::unordered_map<std::string, std::string> liveObjectiveTruckLevels; // ObjectiveTruckResolver[4..5]
+    std::unordered_map<std::string, std::string> livePhasedBuildings;      // ModelsPhaseBuildingManager[4]
     // Inline maps used by disk saves & unit test fixtures; live 10 Hz polls populate `slowData`
     // once per second to avoid deep-copying 500+ stock entries every 100 ms.
     std::unordered_map<std::string, std::unordered_map<std::string, int>> cargoStock;
@@ -404,6 +485,55 @@ struct SaveState {
         return slowData ? slowData->collectedUpgrades : collectedUpgrades;
     }
 
+    static bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    static bool ContainsQuestIdIgnoreCase(const std::set<std::string>& set,
+                                          const std::string& id) {
+        if (id.empty() || set.empty()) return false;
+        if (set.count(id) != 0) return true;
+        bool hasLower = false;
+        bool hasUpper = false;
+        for (unsigned char c : id) {
+            if (c >= 'a' && c <= 'z') hasLower = true;
+            else if (c >= 'A' && c <= 'Z') hasUpper = true;
+        }
+        if (hasLower) {
+            std::string up = id;
+            for (char& ch : up) {
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
+            }
+            if (set.count(up) != 0) return true;
+        }
+        if (hasUpper) {
+            std::string lo = id;
+            for (char& ch : lo) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+            }
+            if (set.count(lo) != 0) return true;
+        }
+        return false;
+    }
+
+    bool HasFinishedQuest(const std::string& id) const {
+        return ContainsQuestIdIgnoreCase(finished, id);
+    }
+    bool HasDiscoveredQuest(const std::string& id) const {
+        return ContainsQuestIdIgnoreCase(discovered, id);
+    }
+    bool IsTrackedQuest(std::string_view id) const noexcept {
+        return !id.empty() && !tracked.empty() && EqualsIgnoreCaseAscii(id, tracked);
+    }
+
     int GetCarriedCount(const std::string& cargoId, int* packedOut = nullptr,
                         int* looseOut = nullptr) const {
         const auto it = carriedCargos.find(cargoId);
@@ -417,6 +547,101 @@ struct SaveState {
         return it->second.total();
     }
 };
+
+// Evaluates a SnowRunner ModelsPhaseBuildingManager state value ("0", "2", "built_phase_2",
+// "broken", etc.) and returns true only when it positively indicates a constructed/cleared phase.
+inline bool IsPhasedBuildingStateBuilt(std::string_view rawState) noexcept {
+    while (!rawState.empty() &&
+           (rawState.front() == ' ' || rawState.front() == '\t' || rawState.front() == '\r' ||
+            rawState.front() == '\n')) {
+        rawState.remove_prefix(1);
+    }
+    while (!rawState.empty() &&
+           (rawState.back() == ' ' || rawState.back() == '\t' || rawState.back() == '\r' ||
+            rawState.back() == '\n')) {
+        rawState.remove_suffix(1);
+    }
+    if (rawState.empty()) return false;
+
+    // Fast path: pure signed integer state (SnowRunner phase index: 0 = initial/unbuilt, >0 = built)
+    {
+        size_t pos = 0;
+        bool neg = false;
+        if (rawState[0] == '-' || rawState[0] == '+') {
+            neg = (rawState[0] == '-');
+            pos = 1;
+        }
+        if (pos < rawState.size()) {
+            bool allDigits = true;
+            long long val = 0;
+            for (size_t i = pos; i < rawState.size(); ++i) {
+                const char c = rawState[i];
+                if (c < '0' || c > '9') {
+                    allDigits = false;
+                    break;
+                }
+                if (val < 1000000LL) val = val * 10LL + (c - '0');
+            }
+            if (allDigits) return !neg && val > 0;
+        }
+    }
+
+    std::string lo(rawState.size(), '\0');
+    for (size_t i = 0; i < rawState.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(rawState[i]);
+        lo[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    }
+
+    if (lo == "false" || lo == "none" || lo == "null" || lo == "default" || lo == "initial" ||
+        lo == "init" || lo == "start" || lo == "empty" || lo == "inactive" || lo == "locked") {
+        return false;
+    }
+    if (lo.find("unbuilt") != std::string::npos || lo.find("broken") != std::string::npos ||
+        lo.find("damaged") != std::string::npos || lo.find("collapsed") != std::string::npos ||
+        lo.find("destroyed") != std::string::npos || lo.find("blocked") != std::string::npos ||
+        lo.find("ruined") != std::string::npos || lo.find("phase_0") != std::string::npos ||
+        lo.find("stage_0") != std::string::npos || lo.find("state_0") != std::string::npos ||
+        lo.find("step_0") != std::string::npos || lo.find("phase0") != std::string::npos ||
+        lo.find("stage0") != std::string::npos || lo.find("state0") != std::string::npos ||
+        lo.find("step0") != std::string::npos || lo.find("_initial") != std::string::npos ||
+        lo.find("_default") != std::string::npos || lo.find("_start") != std::string::npos) {
+        return false;
+    }
+    if (lo.size() >= 2 && lo.back() == '0' &&
+        (lo[lo.size() - 2] == '_' || lo[lo.size() - 2] == '-')) {
+        return false;
+    }
+
+    if (lo == "true" || lo == "done" || lo == "open" || lo == "opened" ||
+        lo.find("built") != std::string::npos || lo.find("repaired") != std::string::npos ||
+        lo.find("restored") != std::string::npos || lo.find("fixed") != std::string::npos ||
+        lo.find("complete") != std::string::npos || lo.find("finished") != std::string::npos ||
+        lo.find("final") != std::string::npos || lo.find("cleared") != std::string::npos ||
+        lo.find("constructed") != std::string::npos) {
+        return true;
+    }
+
+    // Trailing positive phase number after delimiter or phase/stage/state/step keyword
+    size_t digitStart = lo.size();
+    while (digitStart > 0 && lo[digitStart - 1] >= '0' && lo[digitStart - 1] <= '9') {
+        --digitStart;
+    }
+    if (digitStart < lo.size()) {
+        int tailVal = 0;
+        for (size_t i = digitStart; i < lo.size(); ++i) {
+            if (tailVal < 100000) tailVal = tailVal * 10 + (lo[i] - '0');
+        }
+        if (tailVal > 0 && digitStart > 0) {
+            const std::string_view prefix(lo.data(), digitStart);
+            if (prefix.back() == '_' || prefix.back() == '-' ||
+                prefix.ends_with("phase") || prefix.ends_with("stage") ||
+                prefix.ends_with("state") || prefix.ends_with("step")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 // Display-only prettifier: strips trailing _DESC/_REWARD/_CNT/_OBJ/_TSK suffixes
 // and region prefixes ("US_02_04_...").

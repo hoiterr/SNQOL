@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -22,6 +23,46 @@ std::string LowerAscii(const std::string& s) {
     return out;
 }
 
+std::string UpperAscii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        out[i] = static_cast<char>((c >= 'a' && c <= 'z') ? (c - 32) : c);
+    }
+    return out;
+}
+
+// Normalizes a SnowRunner phased-building tag, quest ID, or zone ID into an uppercase stem
+// by stripping only structural type suffixes (_TSK, _OBJ, _CNT, _ZONE, _MODEL, _PHASE, etc.).
+// Never strips numeric or A/B/C/D identifiers so multi-bridge maps (e.g. FIX_BRIDGE_01..05 or
+// RU_04_04_TSK_BRIDGE_A vs _B) never collide.
+std::string NormalizePhasedStem(std::string_view raw) {
+    std::string s = UpperAscii(raw);
+    for (char& ch : s) {
+        if (ch == '-' || ch == ' ') ch = '_';
+    }
+    while (!s.empty() && s.front() == '_') s.erase(s.begin());
+    while (!s.empty() && s.back() == '_') s.pop_back();
+
+    static constexpr std::string_view kSuffixes[] = {
+        "_DELIVERY", "_BUILDING", "_BUILDINGS", "_STATES", "_STATE", "_PHASES", "_PHASE",
+        "_MODELS",   "_MODEL",    "_ZONE",      "_BUILD",  "_TSK",   "_OBJ",    "_CNT",
+    };
+    bool stripped = true;
+    while (stripped && s.size() > 4) {
+        stripped = false;
+        for (const std::string_view suf : kSuffixes) {
+            if (s.size() > suf.size() + 3 && s.ends_with(suf)) {
+                s.resize(s.size() - suf.size());
+                while (!s.empty() && s.back() == '_') s.pop_back();
+                stripped = true;
+                break;
+            }
+        }
+    }
+    return s;
+}
+
 bool HasType(const Zone& z, const char* type) {
     return std::find(z.types.begin(), z.types.end(), type) != z.types.end();
 }
@@ -33,9 +74,38 @@ bool HasZoneBit(const Zone& z, uint32_t bit, const char* fallbackName) {
 
 float Dist2D(float dx, float dz) { return std::sqrt(dx * dx + dz * dz); }
 
+// Precomputed player heading frame: computes atan2/cos/sin ONCE per frame or tick
+// instead of repeating 3 transcendentals for every pin, zone, and route stop.
+struct HeadingFrame {
+    bool valid = false;
+    float c = 1.0f;
+    float s = 0.0f;
+    float mirrorX = 1.0f;
+
+    static HeadingFrame From(const GameState& gs, const Config& cfg) noexcept {
+        HeadingFrame f;
+        f.valid = gs.valid;
+        if (!gs.valid) return f;
+        f.mirrorX = cfg.mirrorMapX ? -1.0f : 1.0f;
+        const float ang =
+            std::atan2(gs.forward.x, -gs.forward.z) + cfg.headingOffsetDeg * kDegToRad;
+        f.c = std::cos(ang);
+        f.s = std::sin(ang);
+        return f;
+    }
+
+    float BearingRad(float dx, float dz) const noexcept {
+        if (!valid) return 0.0f;
+        const float sx = mirrorX * (c * dx + s * dz);
+        const float sy = -s * dx + c * dz;
+        if (std::fabs(sx) < 1e-4f && std::fabs(sy) < 1e-4f) return 0.0f;
+        return std::atan2(sx, -sy);
+    }
+};
+
 bool QuestBlocked(const Quest& q, const SaveState& save) {
     for (const std::string& b : q.blockers) {
-        if (!save.finished.count(b)) return true;
+        if (!save.HasFinishedQuest(b)) return true;
     }
     return false;
 }
@@ -96,7 +166,8 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
                                         const SaveState& save, const Config& cfg,
                                         const StringTable& strings, bool usePlayerOrigin,
                                         RoadRouteCache* routeCache = nullptr,
-                                        const std::vector<LevelInfo>* siblings = nullptr) {
+                                        const std::vector<LevelInfo>* siblings = nullptr,
+                                        uint64_t levelClearedMask = 0ULL) {
     EffectiveLevelSources res;
 
     // Collect unlocked zone loads/crafts from finished quests + unlockable hints from unfinished quests
@@ -104,7 +175,7 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
     auto scanQuestSourceUnlocks = [&](const std::vector<Quest>& qs) {
         for (const Quest& q : qs) {
             if (!seenUnlQ.insert(q.id).second || q.unlocks.empty()) continue;
-            const bool finished = save.finished.count(q.id) != 0;
+            const bool finished = save.HasFinishedQuest(q.id);
             if (finished) {
                 for (const QuestUnlock& u : q.unlocks) {
                     if (!u.map.empty() && u.map != level.id) continue;
@@ -155,6 +226,7 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
 
     const bool useRoadDist =
         usePlayerOrigin && gs.valid && routeCache && level.roadGrid && level.roadGrid->loaded();
+    const HeadingFrame heading = usePlayerOrigin ? HeadingFrame::From(gs, cfg) : HeadingFrame{};
 
     for (const Zone& z : level.zones) {
         const auto dynLoadIt = res.dynamicZoneLoads.find(z.name);
@@ -187,12 +259,12 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
         const float dz = usePlayerOrigin ? (z.z - gs.position.z) : 0.0f;
         float d = usePlayerOrigin ? Dist2D(dx, dz) : 0.0f;
         if (useRoadDist && d > 20.0f) {
-            const RoadPathResult& rp = routeCache->GetOrCompute(
-                *level.roadGrid, gs.position.x, gs.position.z, z.x, z.z, &save.finished, true,
+            const RoadPathResult& rp = routeCache->GetOrComputeWithClearedMask(
+                *level.roadGrid, gs.position.x, gs.position.z, z.x, z.z, levelClearedMask, true,
                 false);
             if (rp.valid && rp.roadMeters > 0.0f) d = rp.roadMeters;
         }
-        const float ang = usePlayerOrigin ? RelativeBearingRad(gs, cfg, dx, dz) : 0.0f;
+        const float ang = usePlayerOrigin ? heading.BearingRad(dx, dz) : 0.0f;
         const std::string zDisplay = strings.ZoneName(z);
 
         auto addLoad = [&](const ZoneCargo& ld) {
@@ -298,15 +370,7 @@ struct RemoteCandidate {
 }  // namespace
 
 float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float dz) {
-    if (!gs.valid) return 0.0f;
-    const float mirrorX = cfg.mirrorMapX ? -1.0f : 1.0f;
-    const float ang = std::atan2(gs.forward.x, -gs.forward.z) + cfg.headingOffsetDeg * kDegToRad;
-    const float c = std::cos(ang);
-    const float s = std::sin(ang);
-    const float sx = mirrorX * (c * dx + s * dz);
-    const float sy = -s * dx + c * dz;
-    if (std::fabs(sx) < 1e-4f && std::fabs(sy) < 1e-4f) return 0.0f;
-    return std::atan2(sx, -sy);
+    return HeadingFrame::From(gs, cfg).BearingRad(dx, dz);
 }
 
 int MatchStage(const Quest& q, const std::vector<std::string>& zones, const ObjectiveState* active) {
@@ -449,6 +513,158 @@ void PopulateRigCapacitySummary(TrackedJobSummary& tracked, const SaveState& sav
     }
 }
 
+uint64_t ComputePartialClearedBlockerMask(const LevelInfo& level, const SaveState& save) {
+    if (!level.roadGrid || !level.roadGrid->loaded()) return 0ULL;
+    const auto& blockers = level.roadGrid->blockers();
+    if (blockers.empty() || (save.active.empty() && save.livePhasedBuildings.empty())) return 0ULL;
+
+    // Collect positively built 3D phased-building tags (bridges, rockslides, pipelines) from
+    // SnowRunner's live ModelsPhaseBuildingManager[4] dictionary.
+    std::unordered_set<std::string> builtPhasedUpper;
+    std::unordered_set<std::string> builtPhasedStems;
+    if (!save.livePhasedBuildings.empty()) {
+        const std::string levelIdUpper = UpperAscii(level.id);
+        for (const auto& [rawTag, rawState] : save.livePhasedBuildings) {
+            if (rawTag.empty() || !IsPhasedBuildingStateBuilt(rawState)) continue;
+            std::string_view tagView = rawTag;
+            // Handle optional level-qualified tags ("level_us_01_01 || TAG", "level_us_01_01/TAG",
+            // or "level_us_01_01__TAG") and ignore tags explicitly scoped to another map.
+            auto stripLevelPrefix = [&](std::string_view sep) -> bool {
+                const size_t pos = tagView.find(sep);
+                if (pos == std::string_view::npos) return true;
+                const std::string pref = UpperAscii(tagView.substr(0, pos));
+                if (pref.starts_with("LEVEL_") && !levelIdUpper.empty() && pref != levelIdUpper) {
+                    return false;
+                }
+                tagView.remove_prefix(pos + sep.size());
+                return true;
+            };
+            if (!stripLevelPrefix(" || ")) continue;
+            if (!stripLevelPrefix("__")) continue;
+            if (!stripLevelPrefix("/")) continue;
+            while (!tagView.empty() && tagView.front() == ' ') tagView.remove_prefix(1);
+            while (!tagView.empty() && tagView.back() == ' ') tagView.remove_suffix(1);
+            if (tagView.empty()) continue;
+
+            const std::string up = UpperAscii(tagView);
+            builtPhasedUpper.insert(up);
+            const std::string stem = NormalizePhasedStem(up);
+            if (!stem.empty()) builtPhasedStems.insert(stem);
+        }
+    }
+
+    auto matchesBuiltPhased = [&](const std::string& candidate) -> bool {
+        if (candidate.empty() || builtPhasedUpper.empty()) return false;
+        const std::string up = UpperAscii(candidate);
+        if (builtPhasedUpper.count(up) != 0) return true;
+        const std::string stem = NormalizePhasedStem(up);
+        return !stem.empty() && builtPhasedStems.count(stem) != 0;
+    };
+
+    std::unordered_map<std::string, const ObjectiveState*> activeByLower;
+    for (const ObjectiveState& o : save.active) {
+        activeByLower.emplace(LowerAscii(o.id), &o);
+    }
+
+    uint64_t mask = 0ULL;
+    const size_t limit = std::min<size_t>(blockers.size(), 64);
+    for (size_t i = 0; i < limit; ++i) {
+        const RoadBlocker& rb = blockers[i];
+
+        // Case 0a: Live 3D phased-building tag directly matches this blocker's quest ID or stem.
+        if (matchesBuiltPhased(rb.questId)) {
+            mask |= (1ULL << i);
+            continue;
+        }
+
+        const Quest* q = level.FindQuest(rb.questId);
+
+        // Locate the zone on this level closest to this physical blocker that belongs to `q`.
+        std::string matchedZone;
+        if (q) {
+            float bestZoneDist = std::max(rb.radius + 45.0f, 80.0f);
+            for (size_t si = 0; si < q->stages.size(); ++si) {
+                const QuestStage& st = q->stages[si];
+                auto testZone = [&](const std::string& zid) {
+                    if (zid.empty()) return;
+                    const Zone* z = level.FindZone(zid);
+                    if (!z) return;
+                    const float d = Dist2D(z->x - rb.x, z->z - rb.z);
+                    if (d <= bestZoneDist) {
+                        bestZoneDist = d;
+                        matchedZone = zid;
+                    }
+                };
+                for (const std::string& zid : st.zones) testZone(zid);
+                for (const StageDelivery& sd : st.deliveries) {
+                    if (sd.map.empty() || sd.map == level.id) testZone(sd.zone);
+                }
+            }
+        }
+
+        // Case 0b: Live 3D phased-building tag matches this blocker's physical delivery zone
+        // (e.g. tag "US_01_01_BROKEN_BRIDGE" for quest "US_01_01_BUILD_A_BRIDGE_OBJ").
+        if (matchesBuiltPhased(matchedZone)) {
+            mask |= (1ULL << i);
+            continue;
+        }
+
+        const auto ait = activeByLower.find(LowerAscii(rb.questId));
+        if (ait == activeByLower.end()) continue;
+        const ObjectiveState& act = *ait->second;
+        if (act.finished) {
+            mask |= (1ULL << i);
+            continue;
+        }
+
+        if (!q || matchedZone.empty()) continue;
+
+        int maxStageOfZone = -1;
+        for (size_t si = 0; si < q->stages.size(); ++si) {
+            const QuestStage& st = q->stages[si];
+            bool inStage = false;
+            for (const std::string& zid : st.zones) {
+                if (zid == matchedZone) {
+                    inStage = true;
+                    break;
+                }
+            }
+            if (!inStage) {
+                for (const StageDelivery& sd : st.deliveries) {
+                    if ((sd.map.empty() || sd.map == level.id) && sd.zone == matchedZone) {
+                        inStage = true;
+                        break;
+                    }
+                }
+            }
+            if (inStage) maxStageOfZone = static_cast<int>(si);
+        }
+
+        // Case 1: Multi-stage bridge quest where this bridge belonged only to an already-completed stage.
+        if (act.stageIndex > 0 && maxStageOfZone >= 0 && maxStageOfZone < act.stageIndex) {
+            mask |= (1ULL << i);
+            continue;
+        }
+
+        // Case 2: Multi-bridge stage where all deliveries at this specific bridge zone are done.
+        bool sawZoneDelivery = false;
+        bool allZoneDeliveriesDone = true;
+        for (const CargoNeed& cn : act.cargos) {
+            if (!cn.map.empty() && cn.map != level.id) continue;
+            if (cn.zone != matchedZone) continue;
+            sawZoneDelivery = true;
+            if (cn.cur < cn.aim) {
+                allZoneDeliveriesDone = false;
+                break;
+            }
+        }
+        if (sawZoneDelivery && allZoneDeliveriesDone) {
+            mask |= (1ULL << i);
+        }
+    }
+    return mask;
+}
+
 MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, const SaveState& save,
                                const Config& cfg, const StringTable& strings,
                                const std::vector<LevelInfo>& siblings,
@@ -461,6 +677,16 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     const bool haveRoadGrid = (level.roadGrid && level.roadGrid->loaded());
     if (haveRoadGrid) {
         s_routeCache.SetLevel(level.id);
+    }
+    const uint64_t extraClearedMask =
+        haveRoadGrid ? ComputePartialClearedBlockerMask(level, save) : 0ULL;
+    const uint64_t levelClearedMask =
+        haveRoadGrid ? level.roadGrid->ComputeClearedMask(&save.finished, extraClearedMask) : 0ULL;
+    out.clearedBlockerMask = extraClearedMask;
+    if (haveRoadGrid) {
+        const BlockerMasks bm = level.roadGrid->MasksFromCleared(levelClearedMask, true);
+        out.activeBlockerMask = bm.activeMask;
+        out.builtBlockerMask = bm.builtMask;
     }
 
     auto blockerTitleOf = [&](const std::string& qid) -> std::string {
@@ -597,10 +823,10 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         auto scanQuestUnlocks = [&](const std::vector<Quest>& qs) {
             for (const Quest& q : qs) {
                 if (!seenUnlQuests.insert(q.id).second) continue;
-                const bool done = save.finished.count(q.id) != 0;
+                const bool done = save.HasFinishedQuest(q.id);
                 if (!done) {
                     for (const std::string& b : q.blockers) {
-                        if (!save.finished.count(b)) {
+                        if (!save.HasFinishedQuest(b)) {
                             directUnlocksCount[b]++;
                         }
                     }
@@ -683,6 +909,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     const auto wpIt = discoveredWp.find(level.id);
     const auto upgIt = collectedUpg.find(level.id);
     float bestNearbyUpgDist = 350.0f;
+    float bestFuelScore = 1e30f;
 
     for (const Zone& z : level.zones) {
         const float dx = z.x - gs.position.x;
@@ -691,8 +918,16 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         const bool isFuelZone = HasZoneBit(z, kZoneBitFuel, "fuel") ||
                                 HasZoneBit(z, kZoneBitRefuel, "refuel") ||
                                 isZoneUnlocked(z.name, "fuel");
-        if (isFuelZone && !isZoneLocked(z.name, "fuel") && d < out.nearestFuelDist) {
+        if (isFuelZone && !isZoneLocked(z.name, "fuel") && d < bestFuelScore) {
+            bestFuelScore = d;
+            out.hasNearestFuel = true;
+            out.nearestFuelIsTrailer = false;
+            out.nearestFuelX = z.x;
+            out.nearestFuelZ = z.z;
             out.nearestFuelDist = d;
+            out.nearestFuelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+            const std::string zn = strings.ZoneName(z);
+            out.nearestFuelLabel = zn.empty() ? "Fuel Station" : zn;
         }
         const bool isGarageZone =
             HasZoneBit(z, kZoneBitGarage, "garage") || isZoneUnlocked(z.name, "garage");
@@ -740,17 +975,64 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         }
     }
 
+    std::unordered_set<std::string> finishedDeliveredVehicleTags;
     for (const Quest& q : level.quests) {
+        const bool finished = save.HasFinishedQuest(q.id);
         if (q.kind == "task") {
             ++out.tasksTotal;
-            if (save.finished.count(q.id)) ++out.tasksDone;
+            if (finished) ++out.tasksDone;
+        }
+        if (finished) {
+            for (const QuestStage& st : q.stages) {
+                for (const StageTruck& tr : st.trucks) {
+                    if (!tr.truckId.empty()) {
+                        finishedDeliveredVehicleTags.insert(LowerAscii(tr.truckId));
+                    }
+                }
+            }
         }
     }
 
-    // Index active ObjectiveState by quest id
+    // Also consider parked refuelable trailers (fuel tankers & maintenance trailers, excluding
+    // water tanks and already-turned-in mission trailers) so fuel-station-less maps like Island
+    // Lake, Pedro Bay, and Imandra guide the player to the nearest real fuel source.
+    if (worldVehicles != nullptr) {
+        for (const WorldVehicleEntry& rawV : *worldVehicles) {
+            if (!IsRefuelableWorldVehicle(rawV)) continue;
+            if (!rawV.task.empty()) {
+                if (save.HasFinishedQuest(rawV.task) ||
+                    finishedDeliveredVehicleTags.count(LowerAscii(rawV.task)) != 0) {
+                    continue;
+                }
+            }
+            WorldVehicleEntry v = resolveLivePos(rawV);
+            if (!v.levelId.empty() && v.levelId != level.id) continue;
+            const float dx = v.x - gs.position.x;
+            const float dz = v.z - gs.position.z;
+            const float d = Dist2D(dx, dz);
+            // Prefer stations & free fuel trailers over active mission fuel trailers when nearby.
+            const float score = v.task.empty() ? d : (d + 350.0f);
+            if (score < bestFuelScore) {
+                bestFuelScore = score;
+                out.hasNearestFuel = true;
+                out.nearestFuelIsTrailer = true;
+                out.nearestFuelX = v.x;
+                out.nearestFuelZ = v.z;
+                out.nearestFuelDist = d;
+                out.nearestFuelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+                out.nearestFuelLabel = RefuelableVehicleLabel(v);
+            }
+        }
+    }
+
+    // Index active ObjectiveState by quest id (exact + upper + lower for case-insensitive lookup)
     std::unordered_map<std::string, const ObjectiveState*> activeById;
     for (const ObjectiveState& o : save.active) {
-        if (!o.finished) activeById[o.id] = &o;
+        if (!o.finished) {
+            activeById[o.id] = &o;
+            activeById.try_emplace(UpperAscii(o.id), &o);
+            activeById.try_emplace(LowerAscii(o.id), &o);
+        }
     }
 
     // Multi-hop region gateway BFS: returns the first-hop unlocked (or fallback locked)
@@ -830,8 +1112,9 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         return runBfs(true);
     };
 
-    const EffectiveLevelSources sources = IndexLevelSources(
-        level, gs, save, cfg, strings, true, haveRoadGrid ? &s_routeCache : nullptr, &siblings);
+    const EffectiveLevelSources sources =
+        IndexLevelSources(level, gs, save, cfg, strings, true,
+                          haveRoadGrid ? &s_routeCache : nullptr, &siblings, levelClearedMask);
 
     // Event-driven memoization for position-independent regional data:
     // siblingSources, futureMapDemand, and regionFutureDemand only change when the save
@@ -885,7 +1168,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         std::set<std::string> seenFutureQ;
         for (const Quest& q : level.quests) {
             if (!seenFutureQ.insert(q.id).second) continue;
-            if (save.finished.count(q.id)) continue;
+            if (save.HasFinishedQuest(q.id)) continue;
             const auto aIt = activeById.find(q.id);
             const bool isAct = (aIt != activeById.end());
             if (!isAct && q.kind == "contest") continue;
@@ -915,7 +1198,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             std::set<std::string> seenSibQ;
             for (const Quest& q : sib.quests) {
                 if (!seenSibQ.insert(q.id).second) continue;
-                if (save.finished.count(q.id)) continue;
+                if (save.HasFinishedQuest(q.id)) continue;
                 const auto aIt = activeById.find(q.id);
                 if (aIt != activeById.end()) {
                     std::set<int> seenAct;
@@ -1089,8 +1372,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             if (hasDrop) {
                 const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);
                 if (useRoadHaul && haveRoadGrid && straight > 25.0f) {
-                    const RoadPathResult& rp = s_routeCache.GetOrCompute(
-                        *level.roadGrid, src.zone->x, src.zone->z, dropX, dropZ, &save.finished,
+                    const RoadPathResult& rp = s_routeCache.GetOrComputeWithClearedMask(
+                        *level.roadGrid, src.zone->x, src.zone->z, dropX, dropZ, levelClearedMask,
                         true, true);
                     haulEst = (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
                 } else {
@@ -1343,7 +1626,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
 
             out.tracked.blockersTotal = static_cast<int>(tq->blockers.size());
             for (const std::string& b : tq->blockers) {
-                if (save.finished.count(b)) ++out.tracked.blockersDone;
+                if (save.HasFinishedQuest(b)) ++out.tracked.blockersDone;
             }
             if (!tq->stages.empty()) {
                 out.tracked.stageZoneIds = tq->stages[out.tracked.stageIndex].zones;
@@ -1822,6 +2105,18 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         auto isReady = [&](const ObjectiveState& o,
                            std::unordered_map<std::string, int>& need) {
             if (!stageNeeds(o, need)) return false;
+            // A stage is only fully ready-to-deliver if it has no remaining local truck
+            // recoveries, visits, or repairs blocking stage completion.
+            for (const TruckNeed& tn : o.trucks) {
+                if (!tn.delivered && (tn.map.empty() || tn.map == level.id)) return false;
+            }
+            for (const VisitNeed& vn : o.visits) {
+                if (!vn.visited && (vn.map.empty() || vn.map == level.id)) return false;
+            }
+            for (const RepairNeed& rn : o.repairs) {
+                if (!rn.repaired || !rn.refueled) return false;
+            }
+            if (o.hasRepair && o.repairs.empty()) return false;
             for (const auto& [cid, n] : need) {
                 if (getEffCarried(cid) < n) return false;
             }
@@ -1851,7 +2146,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             }
         }
         for (const ObjectiveState& o : save.active) {
-            if (o.finished || o.id == save.tracked) continue;
+            if (o.finished || save.IsTrackedQuest(o.id) || save.HasFinishedQuest(o.id)) continue;
             if (isReady(o, need)) ++out.otherReadyJobs;
         }
     }
@@ -1875,8 +2170,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         if (haveRoadGrid) {
             const bool isStaticLeg = !(std::fabs(x0 - gs.position.x) < 1e-3f &&
                                        std::fabs(z0 - gs.position.z) < 1e-3f);
-            const RoadPathResult& rp = s_routeCache.GetOrCompute(
-                *level.roadGrid, x0, z0, x1, z1, &save.finished, true, isStaticLeg);
+            const RoadPathResult& rp = s_routeCache.GetOrComputeWithClearedMask(
+                *level.roadGrid, x0, z0, x1, z1, levelClearedMask, true, isStaticLeg);
             if (rp.detouredAroundBlocker && !rp.avoidedBlockerQuestId.empty()) {
                 trackedRouteBlockerIds.insert(rp.avoidedBlockerQuestId);
             }
@@ -2086,9 +2381,9 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     std::set<std::string> processedQuests;
     for (const Quest& q : level.quests) {
         if (!processedQuests.insert(q.id).second) continue;
-        if (save.finished.count(q.id)) continue;
+        if (save.HasFinishedQuest(q.id)) continue;
 
-        const bool isTracked = (q.id == save.tracked);
+        const bool isTracked = save.IsTrackedQuest(q.id);
         const auto activeIt = activeById.find(q.id);
         const bool isActive = (activeIt != activeById.end());
 
@@ -2104,7 +2399,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             if (QuestBlocked(q, save)) continue;
             if (!cfg.showUnacceptedQuests) continue;
             if (q.kind == "contract") status = QuestStatus::Contract;
-            else if (save.discovered.count(q.id)) status = QuestStatus::Discovered;
+            else if (save.HasDiscoveredQuest(q.id)) status = QuestStatus::Discovered;
             else status = QuestStatus::Unaccepted;
         }
 
@@ -2477,7 +2772,22 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
 
                 const Zone* dp = cdb.nearestDrop;
                 const auto scIt = surplusCarriedForOnboard.find(cid);
-                const int carriedNow = (scIt != surplusCarriedForOnboard.end()) ? scIt->second : 0;
+                const int surplusNow = (scIt != surplusCarriedForOnboard.end()) ? scIt->second : 0;
+                // SnowRunner allows dropping onboard cargo into ANY already-accepted parallel
+                // mission even while another mission is focused/tracked on the top HUD.
+                // Surface onboard delivery for parallel Active missions when they clear a
+                // detour blocking the tracked route OR lie closer than the tracked dropoff.
+                int carriedNow = surplusNow;
+                if (status == QuestStatus::Active) {
+                    const float dpDistNow =
+                        Dist2D(dp->x - gs.position.x, dp->z - gs.position.z);
+                    const bool closerThanTracked =
+                        !out.tracked.hasTargetZone ||
+                        (dpDistNow <= 450.0f && dpDistNow + 80.0f < out.tracked.targetDist);
+                    if (clearsDetour || closerThanTracked) {
+                        carriedNow = std::max(surplusNow, getEffCarried(cid));
+                    }
+                }
                 const int stillMissing = std::max(0, cdb.totalRemaining - carriedNow);
 
                 // Collect remaining unpicked spawn spots early so partial-carry missions know
@@ -3533,7 +3843,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
 
             for (const Quest& q : destLevel->quests) {
                 if (!seenDestQuests.insert(q.id).second) continue;
-                if (save.finished.count(q.id)) continue;
+                if (save.HasFinishedQuest(q.id)) continue;
                 const auto aIt = activeById.find(q.id);
                 if (aIt != activeById.end()) {
                     std::set<int> seenAction;
@@ -3604,7 +3914,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         std::set<std::string> seenSpQ;
         for (const Quest& q : level.quests) {
             if (!seenSpQ.insert(q.id).second) continue;
-            if (save.finished.count(q.id)) continue;
+            if (save.HasFinishedQuest(q.id)) continue;
             if (q.kind == "contest" && !activeById.count(q.id)) continue;
             const std::string qTitle = strings.QuestName(q.id, q.name);
             for (const QuestStage& st : q.stages) {
@@ -3626,7 +3936,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         std::set<std::string> seenSibSpQ;
         for (const Quest& q : sib.quests) {
             if (!seenSibSpQ.insert(q.id).second) continue;
-            if (save.finished.count(q.id)) continue;
+            if (save.HasFinishedQuest(q.id)) continue;
             for (const QuestStage& st : q.stages) {
                 for (const StageDelivery& sp : st.spawns) {
                     if (!sp.map.empty() && sp.map != sib.id) continue;
@@ -3975,7 +4285,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         // 1. Pre-stage / advance dropoffs for later stages or locked quests on this map
         std::set<std::string> seenPreStageKey;
         for (const Quest& q : level.quests) {
-            if (save.finished.count(q.id)) continue;
+            if (save.HasFinishedQuest(q.id)) continue;
             if (q.kind == "contest") continue;
             const auto aIt = activeById.find(q.id);
             const bool isAct = (aIt != activeById.end());
@@ -4032,7 +4342,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     if (blocked) {
                         std::string bName;
                         for (const std::string& bid : q.blockers) {
-                            if (!save.finished.count(bid)) {
+                            if (!save.HasFinishedQuest(bid)) {
                                 bName = blockerTitleOf(bid);
                                 break;
                             }
@@ -4063,7 +4373,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 int sibJobs = 0;
                 std::set<std::string> seenSibQ;
                 for (const Quest& sq : sib.quests) {
-                    if (!seenSibQ.insert(sq.id).second || save.finished.count(sq.id)) continue;
+                    if (!seenSibQ.insert(sq.id).second || save.HasFinishedQuest(sq.id)) continue;
                     if (sq.kind == "contest") continue;
                     int qNeed = 0;
                     const auto saIt = activeById.find(sq.id);
@@ -4145,8 +4455,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         auto roadLenBetween = [&](float x0, float z0, float x1, float z1, bool staticEndpoints) {
             const float straight = Dist2D(x1 - x0, z1 - z0);
             if (straight < 12.0f) return straight;
-            const RoadPathResult& rp = s_routeCache.GetOrCompute(
-                *level.roadGrid, x0, z0, x1, z1, &save.finished, true, staticEndpoints);
+            const RoadPathResult& rp = s_routeCache.GetOrComputeWithClearedMask(
+                *level.roadGrid, x0, z0, x1, z1, levelClearedMask, true, staticEndpoints);
             return (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
         };
 
@@ -4181,13 +4491,13 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     }
                 }
 
-                const RoadPathResult& p1 = s_routeCache.GetOrCompute(
+                const RoadPathResult& p1 = s_routeCache.GetOrComputeWithClearedMask(
                     *level.roadGrid, gs.position.x, gs.position.z, ts.pickupX, ts.pickupZ,
-                    &save.finished, true, false);
+                    levelClearedMask, true, false);
                 // Static zone-to-zone haul uses symmetric 4m caching (reused in reverse legs & TSP).
-                const RoadPathResult& p2 = s_routeCache.GetOrCompute(
+                const RoadPathResult& p2 = s_routeCache.GetOrComputeWithClearedMask(
                     *level.roadGrid, ts.pickupX, ts.pickupZ, ts.dropoffX, ts.dropoffZ,
-                    &save.finished, true, true);
+                    levelClearedMask, true, true);
                 const float straightHaul = Dist2D(ts.dropoffX - ts.pickupX, ts.dropoffZ - ts.pickupZ);
                 const float extraPalletOnly = std::max(0.0f, ts.haulDist - straightHaul);
 
@@ -4226,9 +4536,9 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     ts.totalTripMeters = ts.pickupDist + ts.haulDist + extraTail;
                 }
             } else {
-                const RoadPathResult& p = s_routeCache.GetOrCompute(
+                const RoadPathResult& p = s_routeCache.GetOrComputeWithClearedMask(
                     *level.roadGrid, gs.position.x, gs.position.z, ts.dropoffX, ts.dropoffZ,
-                    &save.finished, true, false);
+                    levelClearedMask, true, false);
                 if (p.valid && p.points.size() >= 2) {
                     ts.dropoffDist = p.roadMeters;
                     ts.haulRoadPoints = p.points;
@@ -5114,8 +5424,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                                           bool staticEndpoints) -> float {
                 const float straight = Dist2D(x1 - x0, z1 - z0);
                 if (!haveRoadGrid || straight < 12.0f) return straight;
-                const RoadPathResult& rp = s_routeCache.GetOrCompute(
-                    *level.roadGrid, x0, z0, x1, z1, &save.finished, true, staticEndpoints);
+                const RoadPathResult& rp = s_routeCache.GetOrComputeWithClearedMask(
+                    *level.roadGrid, x0, z0, x1, z1, levelClearedMask, true, staticEndpoints);
                 return (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
             };
 
@@ -5507,8 +5817,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     const bool prevIsPlayer = std::fabs(prevX - gs.position.x) < 1e-3f &&
                                               std::fabs(prevZ - gs.position.z) < 1e-3f;
                     if (st.distFromPrev >= 8.0f) {
-                        const RoadPathResult& rp = s_routeCache.GetOrCompute(
-                            *level.roadGrid, prevX, prevZ, rs.x, rs.z, &save.finished, true,
+                        const RoadPathResult& rp = s_routeCache.GetOrComputeWithClearedMask(
+                            *level.roadGrid, prevX, prevZ, rs.x, rs.z, levelClearedMask, true,
                             !prevIsPlayer);
                         if (rp.valid && rp.points.size() >= 2) {
                             st.distFromPrev = rp.roadMeters;
@@ -5518,15 +5828,20 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                             if (rp.detouredAroundBlocker) {
                                 st.avoidedBlockerTitle = blockerTitleOf(rp.avoidedBlockerQuestId);
                             }
+                            if (!rp.crossedBuiltBlockerQuestIds.empty()) {
+                                st.crossedBuiltBridge = true;
+                                st.crossedBuiltBridgeTitle =
+                                    blockerTitleOf(rp.crossedBuiltBlockerQuestIds.front());
+                            }
                         }
                     }
                     if (gs.valid && st.distFromPlayer >= 8.0f) {
                         if (prevIsPlayer) {
                             st.distFromPlayer = st.distFromPrev;
                         } else {
-                            const RoadPathResult& pp = s_routeCache.GetOrCompute(
+                            const RoadPathResult& pp = s_routeCache.GetOrComputeWithClearedMask(
                                 *level.roadGrid, gs.position.x, gs.position.z, rs.x, rs.z,
-                                &save.finished, true, false);
+                                levelClearedMask, true, false);
                             if (pp.valid && pp.roadMeters > 0.0f) {
                                 st.distFromPlayer = pp.roadMeters;
                             }
@@ -5727,6 +6042,12 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         plan.detourBlockerTitle = st.avoidedBlockerTitle;
                     }
                 }
+                if (st.crossedBuiltBridge) {
+                    plan.crossedBuiltBridge = true;
+                    if (plan.crossedBuiltBridgeTitle.empty()) {
+                        plan.crossedBuiltBridgeTitle = st.crossedBuiltBridgeTitle;
+                    }
+                }
                 plan.totalMeters += st.distFromPrev;
                 carried = std::max(0, carried + rs.deltaSlots);
                 peak = std::max(peak, carried);
@@ -5818,7 +6139,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         logi.tracked = locked.tracked;
     }
     if (save.valid && !save.tracked.empty() && !locked.trackedQuestId.empty() &&
-        save.tracked != locked.trackedQuestId) {
+        !save.IsTrackedQuest(locked.trackedQuestId)) {
         logi.tracked.lockedContractMismatch = true;
         logi.tracked.lockedContractTitle = locked.trackedTitle;
     } else {
@@ -5827,7 +6148,11 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
     }
 
     std::unordered_map<std::string, const ObjectiveState*> activeById;
-    for (const ObjectiveState& o : save.active) activeById.emplace(o.id, &o);
+    for (const ObjectiveState& o : save.active) {
+        activeById.emplace(o.id, &o);
+        activeById.try_emplace(UpperAscii(o.id), &o);
+        activeById.try_emplace(LowerAscii(o.id), &o);
+    }
 
     auto trailerIsHitched = [&](const std::string& truckId) -> bool {
         if (save.attachedTrailerName.empty() || truckId.empty()) return false;
@@ -5855,7 +6180,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         if (auto it = activeById.find(locked.trackedQuestId); it != activeById.end()) {
             lockObj = it->second;
         }
-        const bool lockFinished = save.finished.count(locked.trackedQuestId) != 0;
+        const bool lockFinished = save.HasFinishedQuest(locked.trackedQuestId);
         std::unordered_map<std::string, int> remPacked;
         std::unordered_map<std::string, int> remLoose;
         for (const auto& [cid, cc] : save.carriedCargos) {
@@ -6031,7 +6356,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         bool hasKnownItem = false;
         for (const RouteStopItem& it : st.items) {
             if (it.questId.empty()) return false;
-            if (save.finished.count(it.questId)) {
+            if (save.HasFinishedQuest(it.questId)) {
                 hasKnownItem = true;
                 continue;
             }
@@ -6181,7 +6506,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         if (st.completed || st.kind != RouteStopKind::Pickup || st.items.empty()) continue;
         bool allDownstreamDone = true;
         for (const RouteStopItem& it : st.items) {
-            if (save.finished.count(it.questId)) continue;
+            if (save.HasFinishedQuest(it.questId)) continue;
             bool foundDoneDrop = false;
             bool foundPendingDrop = false;
             for (size_t j = i + 1; j < logi.route.stops.size(); ++j) {
@@ -6224,25 +6549,26 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
     if (!gs.valid) return;
     const float px = gs.position.x;
     const float pz = gs.position.z;
+    const HeadingFrame heading = HeadingFrame::From(gs, cfg);
 
     if (logi.tracked.hasTargetZone) {
         const float dx = logi.tracked.targetX - px;
         const float dz = logi.tracked.targetZ - pz;
         logi.tracked.targetDist = Dist2D(dx, dz);
-        logi.tracked.targetRelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+        logi.tracked.targetRelAngle = heading.BearingRad(dx, dz);
     }
     for (TrackedCargoRow& row : logi.tracked.cargoRows) {
         if (row.hasLocalSource) {
             const float dx = row.sourceX - px;
             const float dz = row.sourceZ - pz;
             row.sourceDist = Dist2D(dx, dz);
-            row.sourceRelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+            row.sourceRelAngle = heading.BearingRad(dx, dz);
         }
         if (row.hasGateway) {
             const float dx = row.gatewayX - px;
             const float dz = row.gatewayZ - pz;
             row.gatewayDist = Dist2D(dx, dz);
-            row.gatewayRelAngle = RelativeBearingRad(gs, cfg, dx, dz);
+            row.gatewayRelAngle = heading.BearingRad(dx, dz);
         }
     }
     if (logi.hasSameCargoSource) {
@@ -6253,49 +6579,49 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
         const float dx = p.x - px;
         const float dz = p.z - pz;
         p.dist = Dist2D(dx, dz);
-        p.relAngleRad = RelativeBearingRad(gs, cfg, dx, dz);
+        p.relAngleRad = heading.BearingRad(dx, dz);
     }
     for (OpenPin& p : logi.nearbyItems) {
         const float dx = p.x - px;
         const float dz = p.z - pz;
         p.dist = Dist2D(dx, dz);
-        p.relAngleRad = RelativeBearingRad(gs, cfg, dx, dz);
+        p.relAngleRad = heading.BearingRad(dx, dz);
     }
     if (logi.warehouseAlert.active) {
         const float dx = logi.warehouseAlert.x - px;
         const float dz = logi.warehouseAlert.z - pz;
         logi.warehouseAlert.dist = Dist2D(dx, dz);
-        logi.warehouseAlert.relAngle = RelativeBearingRad(gs, cfg, dx, dz);
+        logi.warehouseAlert.relAngle = heading.BearingRad(dx, dz);
         for (WarehouseMatchJob& m : logi.warehouseAlert.matches) {
             const float mdx = m.dropoffX - px;
             const float mdz = m.dropoffZ - pz;
             m.dropoffDist = Dist2D(mdx, mdz);
-            m.dropoffRelAngle = RelativeBearingRad(gs, cfg, mdx, mdz);
+            m.dropoffRelAngle = heading.BearingRad(mdx, mdz);
         }
     }
     if (logi.gatewayAlert.active) {
         const float dx = logi.gatewayAlert.x - px;
         const float dz = logi.gatewayAlert.z - pz;
         logi.gatewayAlert.dist = Dist2D(dx, dz);
-        logi.gatewayAlert.relAngle = RelativeBearingRad(gs, cfg, dx, dz);
+        logi.gatewayAlert.relAngle = heading.BearingRad(dx, dz);
     }
     for (TripSuggestion& ts : logi.quickWins) {
         if (ts.hasPickup) {
             const float pdx = ts.pickupX - px;
             const float pdz = ts.pickupZ - pz;
             ts.pickupDist = Dist2D(pdx, pdz);
-            ts.pickupRelAngle = RelativeBearingRad(gs, cfg, pdx, pdz);
+            ts.pickupRelAngle = heading.BearingRad(pdx, pdz);
         }
         const float ddx = ts.dropoffX - px;
         const float ddz = ts.dropoffZ - pz;
         ts.dropoffDist = Dist2D(ddx, ddz);
-        ts.dropoffRelAngle = RelativeBearingRad(gs, cfg, ddx, ddz);
+        ts.dropoffRelAngle = heading.BearingRad(ddx, ddz);
     }
     for (RouteStop& st : logi.route.stops) {
         const float dx = st.x - px;
         const float dz = st.z - pz;
         const float straight = Dist2D(dx, dz);
-        st.relAngleFromPlayer = RelativeBearingRad(gs, cfg, dx, dz);
+        st.relAngleFromPlayer = heading.BearingRad(dx, dz);
         if (straight <= 65.0f || !st.roadRouted) {
             st.distFromPlayer = straight;
         }
@@ -6328,7 +6654,12 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
         const float dx = logi.nearbyUpgradeX - px;
         const float dz = logi.nearbyUpgradeZ - pz;
         logi.nearbyUpgradeDist = Dist2D(dx, dz);
-        logi.nearbyUpgradeAngle = RelativeBearingRad(gs, cfg, dx, dz);
+        logi.nearbyUpgradeAngle = heading.BearingRad(dx, dz);
+    }
+    for (MissionBoardEntry& m : logi.progression.missions) {
+        if (m.hasAnchor) {
+            m.nearestDistMeters = Dist2D(m.anchorX - px, m.anchorZ - pz);
+        }
     }
     for (WorldVehicleEntry& v : logi.progression.vehicles) {
         v.distMeters = Dist2D(v.x - px, v.z - pz);
@@ -6511,6 +6842,14 @@ void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
 MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save,
                                    const StringTable& strings) {
     MapLogistics logi;
+    if (level && level->loaded && level->roadGrid && level->roadGrid->loaded()) {
+        const uint64_t partial = ComputePartialClearedBlockerMask(*level, save);
+        logi.clearedBlockerMask = partial;
+        const BlockerMasks bm =
+            level->roadGrid->ComputeBlockerMasks(&save.finished, true, partial);
+        logi.activeBlockerMask = bm.activeMask;
+        logi.builtBlockerMask = bm.builtMask;
+    }
     if (save.valid && !save.tracked.empty()) {
         logi.tracked.hasTracked = true;
         logi.tracked.questId = save.tracked;
@@ -6677,6 +7016,17 @@ uint64_t AsyncLogisticsQueue::ComputeRequestHash(const AsyncLogisticsRequest& re
         HashCombine(h, static_cast<uint64_t>(req.save->slotIndex));
         HashString(h, req.save->lastLevel);
         HashCombine(h, req.save->discovered.size());
+        HashCombine(h, req.save->livePhasedBuildings.size());
+        uint64_t pbXor = 0, pbSum = 0;
+        for (const auto& [tag, st] : req.save->livePhasedBuildings) {
+            uint64_t ph = 14695981039346656037ULL;
+            HashString(ph, tag);
+            HashString(ph, st);
+            pbXor ^= ph;
+            pbSum += ph;
+        }
+        HashCombine(h, pbXor);
+        HashCombine(h, pbSum);
         // When save.revision == 0 (e.g., synthetic snapshots in unit tests), mix save address
         // and finished/carried hashes so mutations without bumping revision never falsely dedup.
         if (req.save->revision == 0) {

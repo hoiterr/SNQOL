@@ -67,8 +67,11 @@ export interface MissionEntry {
   giverName: string;
   stages: QuestStage[];
   blockers: string[];
+  blockerNames?: string[];
   unlocks: string[];
   infra: boolean;
+  infraTag?: string;
+  canStartFromMenu?: boolean;
   money: number;
   exp: number;
   cargoSummary: Array<{
@@ -144,7 +147,11 @@ export interface RouteResult {
   nodesExpanded: number;
   cacheHit: boolean;
   avoidedBlockers: string[];
+  avoidedBlockerNames?: string[];
   crossedBlockers: string[];
+  crossedBuiltBlockers: string[];
+  crossedBuiltBlockerNames?: string[];
+  detourSavedMeters?: number;
   points: RoutePoint[];
   error?: string;
 }

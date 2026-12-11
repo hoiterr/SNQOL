@@ -4,6 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildRoadMaskDownsampled, computeRoadRoute, parseRnavBuffer } from './rnav';
 import { parseProbeText, SAMPLE_PROBE_TEXT } from './probeParser';
+import {
+  aggregateParallelCargoDemand,
+  applyProbeToSession,
+  createNormalizedQuestSet,
+  evaluateMissionStatus,
+  groupBlockersByQuest,
+  isQuestIdInSet,
+  setQuestsCompleted,
+  toggleMissionCompleted,
+  toggleParallelActive,
+  trackMission,
+  type MissionSessionState,
+} from '../web/lib/missionLifecycle';
+import type { MissionEntry } from './types';
 
 const DATA_ROADS_DIR = path.resolve(process.cwd(), 'data', 'roads');
 
@@ -86,11 +100,197 @@ test('Black River (level_us_01_01) responds to roadblock completion toggles and 
   assert.equal(mask.data.length, mask.width * mask.height);
 });
 
-test('probeParser parses SAMPLE_PROBE_TEXT and detects null pointer roots as warnings', () => {
+test('Built-bridge deck paving routes directly across previously water-disconnected & high-cost bridges', () => {
+  // 1. Black River US_01_01_WOODEN_BRIDGE_TSK (100% water-disconnected in raw .rnav)
+  const brGrid = parseRnavBuffer(fs.readFileSync(path.join(DATA_ROADS_DIR, 'level_us_01_01.rnav')));
+  const wooden = brGrid.blockers.find((b) => b.questId === 'US_01_01_WOODEN_BRIDGE_TSK');
+  assert.ok(wooden, 'Expected US_01_01_WOODEN_BRIDGE_TSK blocker in Black River');
+  assert.ok((wooden.deckCells?.length ?? 0) > 0, 'Wooden Bridge must precompute deck corridor cells');
+
+  const sx = wooden.x - 140;
+  const sz = wooden.z + 20;
+  const gx = wooden.x + 140;
+  const gz = wooden.z - 20;
+
+  const unbuiltWood = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: sx,
+    startZ: sz,
+    goalX: gx,
+    goalZ: gz,
+    finishedQuests: new Set(),
+    respectRoadblocks: true,
+  });
+  const builtWood = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: sx,
+    startZ: sz,
+    goalX: gx,
+    goalZ: gz,
+    finishedQuests: new Set(['US_01_01_WOODEN_BRIDGE_TSK']),
+    respectRoadblocks: true,
+  });
+
+  assert.equal(unbuiltWood.valid, true);
+  assert.equal(builtWood.valid, true);
+  assert.ok(
+    builtWood.roadMeters + 100 < unbuiltWood.roadMeters,
+    `Expected built Wooden Bridge (${builtWood.roadMeters}m) to be much shorter than unbuilt detour (${unbuiltWood.roadMeters}m)`,
+  );
+  assert.ok(
+    builtWood.crossedBuiltBlockers?.includes('US_01_01_WOODEN_BRIDGE_TSK'),
+    'Built route must report crossing US_01_01_WOODEN_BRIDGE_TSK',
+  );
+  assert.equal(
+    builtWood.avoidedBlockers.includes('US_01_01_WOODEN_BRIDGE_TSK'),
+    false,
+    'Built Wooden Bridge must not appear in avoidedBlockers',
+  );
+
+  // Case-insensitive finishedQuests lookup + route LRU cache hit
+  const builtLower = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: sx,
+    startZ: sz,
+    goalX: gx,
+    goalZ: gz,
+    finishedQuests: new Set(['us_01_01_wooden_bridge_tsk']),
+    respectRoadblocks: true,
+  });
+  assert.equal(builtLower.valid, true);
+  assert.equal(builtLower.roadMeters, builtWood.roadMeters);
+  assert.equal(builtLower.cacheHit, true);
+
+  // 2. Black River main steel river bridge (US_01_01_BUILD_A_BRIDGE_OBJ at -624, -542)
+  const mainBridge = brGrid.blockers.find((b) => b.questId === 'US_01_01_BUILD_A_BRIDGE_OBJ');
+  assert.ok(mainBridge, 'Expected US_01_01_BUILD_A_BRIDGE_OBJ blocker in Black River');
+  const msx = mainBridge.x - 130;
+  const msz = mainBridge.z + 10;
+  const mgx = mainBridge.x + 130;
+  const mgz = mainBridge.z - 10;
+
+  const unbuiltMain = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: msx,
+    startZ: msz,
+    goalX: mgx,
+    goalZ: mgz,
+    finishedQuests: new Set(),
+    respectRoadblocks: true,
+  });
+  const builtMain = computeRoadRoute(brGrid, {
+    levelId: 'level_us_01_01',
+    startX: msx,
+    startZ: msz,
+    goalX: mgx,
+    goalZ: mgz,
+    finishedQuests: new Set(['US_01_01_BUILD_A_BRIDGE_OBJ']),
+    respectRoadblocks: true,
+  });
+  assert.equal(unbuiltMain.valid, true);
+  assert.equal(builtMain.valid, true);
+  assert.ok(unbuiltMain.avoidedBlockers.includes('US_01_01_BUILD_A_BRIDGE_OBJ'));
+  assert.ok((unbuiltMain.detourSavedMeters ?? 0) > 100);
+  assert.ok(builtMain.roadMeters + 100 < unbuiltMain.roadMeters);
+  assert.ok(builtMain.crossedBuiltBlockers?.includes('US_01_01_BUILD_A_BRIDGE_OBJ'));
+});
+
+test('SnowRunner missionLifecycle models 1 HUD tracked mission + multiple parallel active missions & prerequisites', () => {
+  const bridgeTask: MissionEntry = {
+    id: 'US_01_01_BUILD_A_BRIDGE_OBJ',
+    name: 'Bridge to Town',
+    source: 'task',
+    kind: 'task',
+    giver: 'US_01_01_GIVER',
+    giverName: 'Bridge Giver',
+    stages: [],
+    unlocks: [],
+    infra: true,
+    money: 2400,
+    exp: 250,
+    blockers: [],
+    blockerNames: [],
+    canStartFromMenu: false,
+    cargoSummary: [{ cargoId: 'CargoMetalPlanks', cargoName: 'Metal Beams', count: 1, slots: 2, zone: 'US_01_01_BRIDGE' }],
+  };
+  const contractAfterBridge: MissionEntry = {
+    id: 'US_01_01_CONTRACT_01',
+    name: 'Timber for the Locals',
+    source: 'contract',
+    kind: 'contract',
+    giver: '',
+    giverName: '',
+    stages: [],
+    unlocks: [],
+    infra: false,
+    money: 5000,
+    exp: 500,
+    blockers: ['US_01_01_BUILD_A_BRIDGE_OBJ'],
+    blockerNames: ['Bridge to Town'],
+    canStartFromMenu: true,
+    cargoSummary: [
+      { cargoId: 'CargoWoodenPlanks', cargoName: 'Wooden Planks', count: 2, slots: 1, zone: 'US_01_01_TOWN' },
+      { cargoId: 'CargoMetalPlanks', cargoName: 'Metal Beams', count: 1, slots: 2, zone: 'US_01_01_TOWN' },
+    ],
+  };
+  const openContract: MissionEntry = {
+    id: 'US_01_01_CONTRACT_02',
+    name: 'Supplies to Farm',
+    source: 'contract',
+    kind: 'contract',
+    giver: '',
+    giverName: '',
+    stages: [],
+    unlocks: [],
+    infra: false,
+    money: 3200,
+    exp: 300,
+    blockers: [],
+    blockerNames: [],
+    canStartFromMenu: true,
+    cargoSummary: [{ cargoId: 'CargoBricks', cargoName: 'Bricks', count: 2, slots: 1, zone: 'US_01_01_FARM' }],
+  };
+
+  let session: MissionSessionState = {
+    trackedQuestId: null,
+    activeQuestIds: [],
+    finishedQuestIds: [],
+  };
+  assert.equal(evaluateMissionStatus(bridgeTask, session).status, 'task_at_giver');
+  assert.equal(evaluateMissionStatus(contractAfterBridge, session).status, 'locked');
+  assert.equal(evaluateMissionStatus(openContract, session).status, 'ready_contract');
+
+  // Track bridgeTask and mark openContract active in parallel
+  session = trackMission(session, bridgeTask.id);
+  session = toggleParallelActive(session, openContract.id);
+  assert.equal(evaluateMissionStatus(bridgeTask, session).status, 'tracked');
+  assert.equal(evaluateMissionStatus(openContract, session).status, 'active_parallel');
+
+  // Combined cargo demand aggregates tracked + parallel missions
+  const demand = aggregateParallelCargoDemand(
+    [bridgeTask, contractAfterBridge, openContract],
+    session,
+  );
+  assert.equal(demand.length, 2);
+  const byCargo = new Map(demand.map((d) => [d.cargoId, d]));
+  assert.equal(byCargo.get('CargoMetalPlanks')?.trackedUnits, 1);
+  assert.equal(byCargo.get('CargoMetalPlanks')?.totalSlots, 2);
+  assert.equal(byCargo.get('CargoBricks')?.parallelUnits, 2);
+  assert.equal(byCargo.get('CargoBricks')?.totalSlots, 2);
+
+  // Completing bridgeTask clears it from tracked/active and unlocks contractAfterBridge (ready_contract)
+  session = toggleMissionCompleted(session, bridgeTask.id);
+  assert.equal(evaluateMissionStatus(bridgeTask, session).status, 'completed');
+  assert.equal(session.trackedQuestId, null);
+  assert.equal(evaluateMissionStatus(contractAfterBridge, session).status, 'ready_contract');
+});
+
+test('probeParser parses SAMPLE_PROBE_TEXT, phased buildings, and telemetry provenance', () => {
   const parsed = parseProbeText(SAMPLE_PROBE_TEXT);
   assert.equal(parsed.valid, true);
   assert.equal(parsed.levelId, 'level_us_01_01');
   assert.equal(parsed.trackedQuest, 'US_01_01_BUILD_A_BRIDGE_OBJ');
+  assert.equal(parsed.dataSource, 'LIVE_MEMORY');
   assert.ok(parsed.truckPos !== null);
   assert.equal(parsed.roots.length, 5);
   assert.equal(parsed.cargos.length, 4);
@@ -121,7 +321,7 @@ WARN: slot[8] empty
   assert.ok(shortRoute.points.length >= 2);
   assert.ok(shortRoute.roadMeters >= shortRoute.straightMeters);
 
-  // Real DumpLiveSslProbe formatting regression test
+  // Real DumpLiveSslProbe formatting + ModelsPhaseBuildingManager regression test
   const realDump = parseProbeText(`
 Level: level_us_01_02
 tracked= active=4 finished=123
@@ -135,11 +335,64 @@ truck: valid=1 id=gmc_mh9500 level=level_us_01_02 pos=(814.7, 115.8, 777.2) spee
   +0040 -> CargoMetalPlanks
   hudCargoSlots=ok [5/5] truckCap=5 trlCap=0 CargoMetalPlanks=1p
   onTruck inferred: CargoBricks=1 level=level_us_01_02
+--- Phased Building States (GameSession[17]->ModelsPhaseBuildingManager[4]) ---
+  managerClass=ModelsPhaseBuildingManager states=2
+  [0] tag=US_01_02_BRIDGE_01 state=built_phase_2
+  [1] tag=US_01_02_ROCKSLIDE_01 state=0
   `);
   assert.equal(realDump.trackedQuest, null);
+  assert.equal(realDump.dataSource, 'LIVE_MEMORY');
+  assert.equal(realDump.finishedCount, 123);
+  assert.equal(realDump.activeCount, 4);
   assert.equal(realDump.cargos.length, 2);
   assert.equal(realDump.cargos[0].distanceM, 19.4);
+  assert.equal(realDump.cargos[0].provenance, 'INFERRED');
   assert.equal(realDump.cargos[1].packed, true);
+  assert.equal(realDump.cargos[1].provenance, 'LIVE_COLLISION');
+  assert.equal(parsed.cargos[0].provenance, 'LIVE_NET');
   assert.equal(realDump.netManagerSlots.length, 1);
   assert.deepEqual(realDump.combineTruckCargoes, ['CargoMetalPlanks']);
+  assert.equal(realDump.phasedBuildings?.length, 2);
+  assert.equal(realDump.phasedBuildings?.[0].tag, 'US_01_02_BRIDGE_01');
+  assert.equal(realDump.phasedBuildings?.[0].built, true);
+  assert.equal(realDump.phasedBuildings?.[1].built, false);
 });
+
+test('missionLifecycle normalizes quest IDs, deduplicates multi-span bridges, and mutates sessions cleanly', () => {
+  const norm = createNormalizedQuestSet(['US_01_01_BUILD_A_BRIDGE_OBJ', '  us_10_01_bridge  ']);
+  assert.equal(isQuestIdInSet('us_01_01_build_a_bridge_obj', norm), true);
+  assert.equal(isQuestIdInSet('US_10_01_BRIDGE', norm), true);
+  assert.equal(isQuestIdInSet('US_10_01_OTHER', norm), false);
+
+  // Duncan Bay (level_us_10_01) has 13 physical blocker spans across 11 unique bridge/roadblock quests
+  const duncanGrid = parseRnavBuffer(fs.readFileSync(path.join(DATA_ROADS_DIR, 'level_us_10_01.rnav')));
+  const grouped = groupBlockersByQuest(
+    duncanGrid.blockers.map((b, i) => ({
+      index: i,
+      questId: b.questId,
+      questName: b.questId,
+      x: b.x,
+      z: b.z,
+      radius: b.radius,
+    })),
+  );
+  assert.equal(duncanGrid.blockers.length, 13);
+  assert.equal(grouped.length, 11);
+  assert.ok(grouped.some((g) => g.spanCount === 2));
+
+  let session: MissionSessionState = {
+    trackedQuestId: 'US_01_01_BRIDGE',
+    activeQuestIds: ['US_01_01_BRIDGE', 'US_01_01_OTHER'],
+    finishedQuestIds: [],
+  };
+  session = setQuestsCompleted(session, ['us_01_01_bridge'], true);
+  assert.equal(session.trackedQuestId, null);
+  assert.deepEqual(session.activeQuestIds, ['US_01_01_OTHER']);
+  assert.equal(session.finishedQuestIds.length, 1);
+
+  session = applyProbeToSession(session, 'US_01_01_NEXT', ['US_01_01_BUILT_PHASE']);
+  assert.equal(session.trackedQuestId, 'US_01_01_NEXT');
+  assert.ok(session.activeQuestIds.includes('US_01_01_NEXT'));
+  assert.ok(session.finishedQuestIds.includes('US_01_01_BUILT_PHASE'));
+});
+

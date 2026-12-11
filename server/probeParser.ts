@@ -12,6 +12,7 @@ export interface ProbeCargoItem {
   distanceM: number | null;
   coords: { x: number; y: number; z: number } | null;
   source: string;
+  provenance: 'LIVE_NET' | 'LIVE_COLLISION' | 'SAVE_SSL' | 'INFERRED';
 }
 
 export interface ProbeNetSlot {
@@ -22,6 +23,12 @@ export interface ProbeNetSlot {
   sample: string;
 }
 
+export interface ProbePhasedBuilding {
+  tag: string;
+  state: string;
+  built: boolean;
+}
+
 export interface ParsedProbeReport {
   valid: boolean;
   timestamp: string | null;
@@ -29,10 +36,14 @@ export interface ParsedProbeReport {
   levelId: string | null;
   truckPos: { x: number; y: number; z: number } | null;
   trackedQuest: string | null;
+  dataSource: 'LIVE_MEMORY' | 'DISK_FALLBACK' | 'UNKNOWN';
+  finishedCount: number | null;
+  activeCount: number | null;
   roots: ProbeRootStatus[];
   cargos: ProbeCargoItem[];
   combineTruckCargoes: string[];
   netManagerSlots: ProbeNetSlot[];
+  phasedBuildings: ProbePhasedBuilding[];
   warnings: string[];
   rawLineCount: number;
 }
@@ -44,24 +55,54 @@ export function parseProbeText(raw: string): ParsedProbeReport {
   let levelId: string | null = null;
   let truckPos: { x: number; y: number; z: number } | null = null;
   let trackedQuest: string | null = null;
+  let dataSource: 'LIVE_MEMORY' | 'DISK_FALLBACK' | 'UNKNOWN' = 'UNKNOWN';
+  let finishedCount: number | null = null;
+  let activeCount: number | null = null;
+  let inPhasedSection = false;
 
   const roots: ProbeRootStatus[] = [];
   const rootMap = new Map<string, ProbeRootStatus>();
   const cargos: ProbeCargoItem[] = [];
   const combineTruckCargoes: string[] = [];
   const netManagerSlots: ProbeNetSlot[] = [];
+  const phasedBuildings: ProbePhasedBuilding[] = [];
   const warnings: string[] = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // Header / timestamp / build
+    // Header / timestamp / build / source / counters
     const tsMatch = line.match(/^(?:Timestamp|Generated|Captured)\s*[:=]\s*(.+)$/i);
     if (tsMatch) timestamp = tsMatch[1].trim();
 
     const buildMatch = line.match(/(?:SnowRunner|Build|Version)\s*[:=]\s*([A-Za-z0-9._\-\s()]+)$/i);
     if (buildMatch && !buildTag) buildTag = buildMatch[1].trim();
+
+    if (/\bLIVE_MEMORY\b/.test(line)) dataSource = 'LIVE_MEMORY';
+    else if (/\bDISK_FALLBACK\b/.test(line)) dataSource = 'DISK_FALLBACK';
+
+    const finMatch = line.match(/\bfinished=(\d+)\b/i);
+    if (finMatch) finishedCount = Number(finMatch[1]);
+    const actMatch = line.match(/\bactive=(\d+)\b/i);
+    if (actMatch) activeCount = Number(actMatch[1]);
+
+    if (/^---\s*Phased Building/i.test(line) || /^\[Phased Buildings/i.test(line)) {
+      inPhasedSection = true;
+      continue;
+    } else if (/^---/.test(line) || (/^\[/.test(line) && !/^\[\d+\]/.test(line))) {
+      inPhasedSection = false;
+    }
+    if (inPhasedSection) {
+      const taggedMatch = line.match(/tag=([^\s]+)\s+state=([^\s]+)/i);
+      const kvMatch = !taggedMatch ? line.match(/^([A-Za-z0-9_.\-/]+)\s*=\s*(.+)$/) : null;
+      const tag = taggedMatch ? taggedMatch[1] : kvMatch ? kvMatch[1] : null;
+      const rawState = taggedMatch ? taggedMatch[2] : kvMatch ? kvMatch[2].replace(/^"|"$/g, '').trim() : null;
+      if (tag && rawState && tag !== 'currentObjModelStateIdByTag' && tag !== 'managerClass') {
+        const built = !/^(?:0|none|unbuilt|broken|damaged|default|initial|destroyed)$/i.test(rawState);
+        phasedBuildings.push({ tag, state: rawState, built });
+      }
+    }
 
     // Level ID
     const lvlMatch = line.match(/\b(level_(?:us|ru|trial)_[a-z0-9_]+)\b/i);
@@ -186,7 +227,15 @@ export function parseProbeText(raw: string): ParsedProbeReport {
           : /save|ssl/i.test(line)
             ? 'SaveSystem'
             : 'WorldScan';
-      cargos.push({ cargoId, packed, nearTruck, distanceM, coords, source });
+      const provenance: ProbeCargoItem['provenance'] =
+        source === 'MrNetEntityManager[8]'
+          ? 'LIVE_NET'
+          : source === 'TruckCollisionController[30]'
+            ? 'LIVE_COLLISION'
+            : source === 'SaveSystem'
+              ? 'SAVE_SSL'
+              : 'INFERRED';
+      cargos.push({ cargoId, packed, nearTruck, distanceM, coords, source, provenance });
     }
 
     // Explicit warnings/errors
@@ -202,6 +251,16 @@ export function parseProbeText(raw: string): ParsedProbeReport {
     }
   }
 
+  if (
+    dataSource === 'UNKNOWN' &&
+    (roots.some((r) => r.status === 'ok') ||
+      netManagerSlots.length > 0 ||
+      phasedBuildings.length > 0 ||
+      cargos.some((c) => c.provenance === 'LIVE_NET' || c.provenance === 'LIVE_COLLISION'))
+  ) {
+    dataSource = 'LIVE_MEMORY';
+  }
+
   const valid =
     lines.some((l) => l.trim().length > 0) &&
     (roots.length > 0 || cargos.length > 0 || levelId !== null || netManagerSlots.length > 0);
@@ -213,10 +272,14 @@ export function parseProbeText(raw: string): ParsedProbeReport {
     levelId,
     truckPos,
     trackedQuest,
+    dataSource,
+    finishedCount,
+    activeCount,
     roots,
     cargos,
     combineTruckCargoes,
     netManagerSlots,
+    phasedBuildings,
     warnings,
     rawLineCount: lines.length,
   };
@@ -249,4 +312,8 @@ CargoConcreteBlocks loose   dist=19.4m pos=(161.2, 18.1, -302.0) source=MrNetEnt
 
 [combine::TRUCK_CARGOES]
 TRUCK_CARGOES[0]: CargoMetalPlanks, CargoWoodenPlanks
+
+--- Phased Buildings (ModelsPhaseBuildingManager) ---
+US_01_01_WOODEN_BRIDGE_TSK = built_stage_1
+US_01_01_BUILD_A_BRIDGE_OBJ = 0
 `;

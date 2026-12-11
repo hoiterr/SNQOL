@@ -8,13 +8,59 @@
 #include <cmath>
 #include <functional>
 #include <set>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 using json = nlohmann::json;
 
 namespace {
 
 float Dist2D(float dx, float dz) { return std::sqrt(dx * dx + dz * dz); }
+
+std::string LowerAscii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        out[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    }
+    return out;
+}
+
+uint64_t HashCombine64(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+uint64_t HashString64(uint64_t h, std::string_view s) noexcept {
+    uint64_t sh = 1469598103934665603ULL;
+    for (unsigned char c : s) {
+        sh ^= c;
+        sh *= 1099511628211ULL;
+    }
+    return HashCombine64(h, sh);
+}
+
+uint64_t ComputeProgressionStateFingerprint(const SaveState& save) noexcept {
+    uint64_t h = 1469598103934665603ULL;
+    h = HashCombine64(h, save.revision);
+    h = HashString64(h, save.tracked);
+    h = HashCombine64(h, save.finished.size());
+    h = HashCombine64(h, save.active.size());
+    h = HashCombine64(h, save.discovered.size());
+    h = HashCombine64(h, save.liveObjectivePositions.size());
+    for (const auto& [k, pos] : save.liveObjectivePositions) {
+        h = HashString64(h, k);
+        h = HashCombine64(h, static_cast<uint64_t>(std::lround(pos.x * 0.25f)));
+        h = HashCombine64(h, static_cast<uint64_t>(std::lround(pos.z * 0.25f)));
+    }
+    h = HashCombine64(h, save.liveObjectiveTruckLevels.size());
+    for (const auto& [k, lvl] : save.liveObjectiveTruckLevels) {
+        h = HashString64(h, k);
+        h = HashString64(h, lvl);
+    }
+    return h;
+}
 
 bool QuestRelevantToLevel(const Quest& q, const LevelInfo& level) {
     if (q.kind != "contract") return true;
@@ -84,6 +130,7 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
     struct ProgressionMemo {
         std::string levelId;
         uint64_t saveRevision = 0;
+        uint64_t stateFingerprint = 0;
         size_t siblingCount = 0;
         const std::vector<WorldVehicleEntry>* vehiclesPtr = nullptr;
         size_t vehiclesSize = 0;
@@ -93,8 +140,10 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
     };
     thread_local ProgressionMemo s_memo;
 
+    const uint64_t stateFp = ComputeProgressionStateFingerprint(save);
     const bool canReuse = s_memo.valid && save.revision != 0 && s_memo.levelId == level.id &&
                           s_memo.saveRevision == save.revision &&
+                          s_memo.stateFingerprint == stateFp &&
                           s_memo.siblingCount == siblings.size() &&
                           s_memo.vehiclesPtr == rawVehicles &&
                           s_memo.vehiclesSize == (rawVehicles ? rawVehicles->size() : 0);
@@ -103,33 +152,95 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
         MapProgressionSummary base;
         std::vector<CachedMissionAnchors> anchors;
 
+        // Build case-insensitive quest lookup sets once so SnowRunner save/SSL casing
+        // differences (e.g. lower_snake_case vs UPPER_SNAKE_CASE) never misclassify missions.
+        std::unordered_set<std::string> finishedLower;
+        finishedLower.reserve(save.finished.size() * 2 + 8);
+        for (const std::string& fid : save.finished) {
+            if (!fid.empty()) finishedLower.insert(LowerAscii(fid));
+        }
+        std::unordered_set<std::string> discoveredLower;
+        discoveredLower.reserve(save.discovered.size() * 2 + 8);
+        for (const std::string& did : save.discovered) {
+            if (!did.empty()) discoveredLower.insert(LowerAscii(did));
+        }
+        std::unordered_map<std::string, const ObjectiveState*> activeByLower;
+        activeByLower.reserve(save.active.size() * 2 + 8);
+        for (const ObjectiveState& o : save.active) {
+            if (!o.finished && !o.id.empty()) activeByLower[LowerAscii(o.id)] = &o;
+        }
+        const std::string trackedLower = LowerAscii(save.tracked);
+
+        // Resolve live towed vehicle/trailer coordinates once and index O(1) by id & task.
+        std::unordered_map<std::string, const WorldVehicleEntry*> vehicleByLowerKey;
+        if (rawVehicles && !rawVehicles->empty()) {
+            base.vehicles.reserve(rawVehicles->size());
+            for (const WorldVehicleEntry& rv : *rawVehicles) {
+                WorldVehicleEntry v = rv;
+                if (v.displayName.empty()) v.displayName = PrettifyName(v.id);
+                auto applyLivePos = [&](const std::string& key) {
+                    if (key.empty()) return false;
+                    if (const auto it = save.liveObjectivePositions.find(key);
+                        it != save.liveObjectivePositions.end()) {
+                        v.x = it->second.x;
+                        v.z = it->second.z;
+                        v.levelId = level.id;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!applyLivePos(v.task)) applyLivePos(v.id);
+                if (!v.task.empty()) {
+                    if (const auto lit = save.liveObjectiveTruckLevels.find(v.task);
+                        lit != save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
+                        v.levelId = lit->second;
+                    }
+                }
+                if (!v.levelId.empty() && v.levelId != level.id) continue;
+                base.vehicles.push_back(std::move(v));
+            }
+            vehicleByLowerKey.reserve(base.vehicles.size() * 4 + 8);
+            for (const WorldVehicleEntry& v : base.vehicles) {
+                if (!v.id.empty()) vehicleByLowerKey.try_emplace(LowerAscii(v.id), &v);
+                if (!v.task.empty()) vehicleByLowerKey.try_emplace(LowerAscii(v.task), &v);
+            }
+        }
+        auto findVehicleById = [&](const std::string& truckId) -> const WorldVehicleEntry* {
+            if (vehicleByLowerKey.empty() || truckId.empty()) return nullptr;
+            const auto it = vehicleByLowerKey.find(LowerAscii(truckId));
+            return it != vehicleByLowerKey.end() ? it->second : nullptr;
+        };
+
         // Index all quests across this map + sibling maps so cross-map blockers & unlocks resolve cleanly
         struct QuestLoc {
             const Quest* quest = nullptr;
             std::string homeLevelId;
         };
         std::unordered_map<std::string, QuestLoc> allQuests;
+        allQuests.reserve(level.quests.size() * 2 + 32);
         for (const Quest& q : level.quests) {
             if (q.id.empty()) continue;
             if (q.kind != "contract" || QuestRelevantToLevel(q, level)) {
-                allQuests[q.id] = QuestLoc{&q, level.id};
+                allQuests[LowerAscii(q.id)] = QuestLoc{&q, level.id};
             }
         }
         for (const LevelInfo& sib : siblings) {
             for (const Quest& q : sib.quests) {
-                if (q.id.empty() || allQuests.count(q.id)) continue;
+                if (q.id.empty()) continue;
+                const std::string qLow = LowerAscii(q.id);
+                if (allQuests.count(qLow)) continue;
                 if (q.kind != "contract" || QuestRelevantToLevel(q, sib)) {
-                    allQuests[q.id] = QuestLoc{&q, sib.id};
+                    allQuests[qLow] = QuestLoc{&q, sib.id};
                 }
             }
         }
 
-        // Build reverse dependency adjacency: prereqId -> deterministically sorted list of dependent questIds
+        // Build reverse dependency adjacency: prereqLower -> deterministically sorted dependent lower IDs
         std::unordered_map<std::string, std::vector<std::string>> dependents;
-        for (const auto& [qid, qloc] : allQuests) {
-            if (save.finished.count(qid)) continue;
+        for (const auto& [qLow, qloc] : allQuests) {
+            if (finishedLower.count(qLow)) continue;
             for (const std::string& blk : qloc.quest->blockers) {
-                if (!blk.empty()) dependents[blk].push_back(qid);
+                if (!blk.empty()) dependents[LowerAscii(blk)].push_back(qLow);
             }
         }
         for (auto& [_, depList] : dependents) {
@@ -137,13 +248,13 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
             depList.erase(std::unique(depList.begin(), depList.end()), depList.end());
         }
 
-        auto countTransitiveUnlocks = [&](const std::string& rootId) -> int {
-            std::set<std::string> visited;
-            std::vector<std::string> stack = {rootId};
+        auto countTransitiveUnlocks = [&](const std::string& rootLow) -> int {
+            std::unordered_set<std::string> visited;
+            std::vector<std::string> stack = {rootLow};
             while (!stack.empty()) {
                 std::string cur = std::move(stack.back());
                 stack.pop_back();
-                auto it = dependents.find(cur);
+                const auto it = dependents.find(cur);
                 if (it == dependents.end()) continue;
                 for (const std::string& nxt : it->second) {
                     if (visited.insert(nxt).second && visited.size() < 64) {
@@ -154,17 +265,15 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
             return static_cast<int>(visited.size());
         };
 
-        std::unordered_map<std::string, const ObjectiveState*> activeById;
-        for (const ObjectiveState& o : save.active) {
-            if (!o.finished) activeById[o.id] = &o;
-        }
-
-        std::set<std::string> seenIds;
+        std::unordered_set<std::string> seenIds;
+        seenIds.reserve(level.quests.size() * 2 + 8);
         for (const Quest& q : level.quests) {
-            if (q.id.empty() || !seenIds.insert(q.id).second) continue;
+            if (q.id.empty()) continue;
+            const std::string qLow = LowerAscii(q.id);
+            if (!seenIds.insert(qLow).second) continue;
             if (!QuestRelevantToLevel(q, level)) continue;
 
-            const bool isFinished = save.finished.count(q.id) != 0;
+            const bool isFinished = finishedLower.count(qLow) != 0;
             if (isFinished) {
                 ++base.completedCount;
                 continue;
@@ -179,7 +288,7 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
             e.infraTag = q.infraTag;
             e.rewardMoney = q.money;
             e.rewardExp = q.exp;
-            e.discoveredOnMap = (q.kind == "contract") || (save.discovered.count(q.id) != 0);
+            e.discoveredOnMap = (q.kind == "contract") || (discoveredLower.count(qLow) != 0);
 
             if (!q.giver.empty()) {
                 e.giverZoneId = q.giver;
@@ -191,16 +300,17 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 }
             }
 
-            // Evaluate prerequisite blockers
+            // Evaluate prerequisite blockers (case-insensitive)
             e.blockersTotal = static_cast<int>(q.blockers.size());
             for (const std::string& bid : q.blockers) {
-                const bool bDone = save.finished.count(bid) != 0;
+                const std::string bLow = LowerAscii(bid);
+                const bool bDone = finishedLower.count(bLow) != 0;
                 if (bDone) {
                     ++e.blockersDone;
                 } else {
                     BlockerInfo bi;
                     bi.questId = bid;
-                    const auto bit = allQuests.find(bid);
+                    const auto bit = allQuests.find(bLow);
                     bi.title = strings.QuestName(
                         bid, bit != allQuests.end() ? bit->second.quest->name : std::string{});
                     if (bit != allQuests.end() && bit->second.homeLevelId != level.id) {
@@ -211,10 +321,10 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 }
             }
 
-            // Determine unambiguous MissionLifecycle
-            const auto actIt = activeById.find(q.id);
-            const bool isPickedUp = (actIt != activeById.end());
-            if (q.id == save.tracked) {
+            // Determine unambiguous MissionLifecycle (case-insensitive)
+            const auto actIt = activeByLower.find(qLow);
+            const bool isPickedUp = (actIt != activeByLower.end());
+            if (!trackedLower.empty() && qLow == trackedLower) {
                 e.lifecycle = MissionLifecycle::Tracked;
                 ++base.trackedOrPickedUpCount;
             } else if (isPickedUp) {
@@ -230,19 +340,6 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 e.lifecycle = MissionLifecycle::AvailableAtGiver;
                 ++base.availableTasksCount;
             }
-
-            auto findVehicleById = [&](const std::string& truckId) -> const WorldVehicleEntry* {
-                if (!rawVehicles || truckId.empty()) return nullptr;
-                auto lowerAscii = [](std::string s) {
-                    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    return s;
-                };
-                const std::string want = lowerAscii(truckId);
-                for (const WorldVehicleEntry& v : *rawVehicles) {
-                    if (v.id == truckId || (!v.task.empty() && lowerAscii(v.task) == want)) return &v;
-                }
-                return nullptr;
-            };
 
             // Compute cargo / stage needs & collect spatial anchor points
             if (isPickedUp) {
@@ -399,14 +496,16 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
             }
 
             // Reverse unlock value: quests & map facilities unlocked by completing `q`
-            if (const auto dit = dependents.find(q.id); dit != dependents.end()) {
+            if (const auto dit = dependents.find(qLow); dit != dependents.end()) {
                 e.directUnlocksQuests = static_cast<int>(dit->second.size());
-                e.transitiveUnlocksQuests = countTransitiveUnlocks(q.id);
+                e.transitiveUnlocksQuests = countTransitiveUnlocks(qLow);
                 for (size_t i = 0; i < dit->second.size() && i < 4; ++i) {
-                    const std::string& depId = dit->second[i];
-                    const auto qit = allQuests.find(depId);
+                    const std::string& depLow = dit->second[i];
+                    const auto qit = allQuests.find(depLow);
+                    const std::string& canonicalId =
+                        qit != allQuests.end() ? qit->second.quest->id : depLow;
                     e.unlockedQuestTitles.push_back(strings.QuestName(
-                        depId, qit != allQuests.end() ? qit->second.quest->name : std::string{}));
+                        canonicalId, qit != allQuests.end() ? qit->second.quest->name : std::string{}));
                 }
             }
             for (const QuestUnlock& u : q.unlocks) {
@@ -422,15 +521,9 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
             anchors.push_back(std::move(ma));
         }
 
-        if (rawVehicles) {
-            base.vehicles = *rawVehicles;
-            for (WorldVehicleEntry& v : base.vehicles) {
-                if (v.displayName.empty()) v.displayName = PrettifyName(v.id);
-            }
-        }
-
         s_memo.levelId = level.id;
         s_memo.saveRevision = save.revision;
+        s_memo.stateFingerprint = stateFp;
         s_memo.siblingCount = siblings.size();
         s_memo.vehiclesPtr = rawVehicles;
         s_memo.vehiclesSize = rawVehicles ? rawVehicles->size() : 0;
@@ -444,11 +537,30 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
         const float px = gs.position.x;
         const float pz = gs.position.z;
         for (size_t i = 0; i < out.missions.size(); ++i) {
-            float best = 1e30f;
+            float bestSq = 1e30f;
+            float bestX = 0.0f;
+            float bestZ = 0.0f;
+            bool found = false;
             for (const auto& [ax, az] : s_memo.anchors[i].points) {
-                best = std::min(best, Dist2D(ax - px, az - pz));
+                const float dx = ax - px;
+                const float dz = az - pz;
+                const float dSq = dx * dx + dz * dz;
+                if (dSq < bestSq) {
+                    bestSq = dSq;
+                    bestX = ax;
+                    bestZ = az;
+                    found = true;
+                }
             }
-            out.missions[i].nearestDistMeters = best;
+            if (found) {
+                out.missions[i].nearestDistMeters = std::sqrt(bestSq);
+                out.missions[i].hasAnchor = true;
+                out.missions[i].anchorX = bestX;
+                out.missions[i].anchorZ = bestZ;
+            } else {
+                out.missions[i].nearestDistMeters = 1e30f;
+                out.missions[i].hasAnchor = false;
+            }
         }
         for (WorldVehicleEntry& v : out.vehicles) {
             v.distMeters = Dist2D(v.x - px, v.z - pz);
@@ -481,6 +593,36 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
     }
 
     return out;
+}
+
+bool IsRefuelableWorldVehicle(const WorldVehicleEntry& v) {
+    if (v.fuelLitres <= 0.0f) return false;
+    const std::string idLow = LowerAscii(v.id);
+    if (idLow.find("water") != std::string::npos) return false;
+    if (v.kind == "fuel_trailer") return true;
+    return idLow.find("oiltank") != std::string::npos ||
+           idLow.find("maintainer") != std::string::npos;
+}
+
+bool HasFuelTankDisplay(const WorldVehicleEntry& v) {
+    if (v.fuelLitres <= 0.0f) return false;
+    if (v.kind == "truck") return true;
+    return IsRefuelableWorldVehicle(v);
+}
+
+std::string RefuelableVehicleLabel(const WorldVehicleEntry& v) {
+    const std::string idLow = LowerAscii(v.id);
+    if (idLow.find("scout") != std::string::npos && idLow.find("oiltank") != std::string::npos) {
+        return "Scout Fuel Trailer";
+    }
+    if (idLow.find("heavy_oiltank") != std::string::npos) return "Heavy Fuel Semi";
+    if (idLow.find("semitrailer") != std::string::npos &&
+        idLow.find("oiltank") != std::string::npos) {
+        return "Fuel Semi";
+    }
+    if (idLow.find("maintainer") != std::string::npos) return "Maint. Trailer";
+    if (idLow.find("oiltank") != std::string::npos) return "Fuel Trailer";
+    return !v.displayName.empty() ? v.displayName : "Fuel Trailer";
 }
 
 bool LoadWorldVehiclesJson(const std::string& jsonText,

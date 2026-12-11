@@ -23,9 +23,22 @@ struct Vec2 {
 
 struct RoadBlocker {
     std::string questId;
+    std::string questIdUpper;
+    std::string questIdLower;
     float x = 0.0f;
     float z = 0.0f;
     float radius = 24.0f;
+    // Precomputed grid cell indices forming a road-width bridge deck across this blocker's span.
+    // Applied ONLY when this blocker's quest/stage is completed (built), bridging water/rubble
+    // gaps baked into static pre-build map imagery.
+    std::vector<int32_t> deckCells;
+    // Distinct base-terrain connected component IDs touched by this bridge's deck/abutments.
+    std::vector<uint16_t> deckComponents;
+};
+
+struct BlockerMasks {
+    uint64_t activeMask = 0ULL;  // Unfinished blockers that should obstruct routing
+    uint64_t builtMask = 0ULL;   // Completed/built blockers whose decks should be paved
 };
 
 struct RoadPathResult {
@@ -33,6 +46,7 @@ struct RoadPathResult {
     bool usedRoadNetwork = false;
     bool detouredAroundBlocker = false;
     std::string avoidedBlockerQuestId;
+    std::vector<std::string> crossedBuiltBlockerQuestIds;
     float straightMeters = 0.0f;
     float roadMeters = 0.0f;
     float offroadMeters = 0.0f;
@@ -71,44 +85,88 @@ public:
     float mapZ() const { return mapZ_; }
     const std::vector<RoadBlocker>& blockers() const { return blockers_; }
 
+    // Single-pass bitmask of blockers cleared by `finishedQuests` or `extraClearedMask` in O(B log F).
+    // Compute once per logistics tick and pass to `MasksFromCleared` / `GetOrComputeWithClearedMask`
+    // for O(1) route cache lookups and frame-rate-safe minimap rendering.
+    uint64_t ComputeClearedMask(const std::set<std::string>* finishedQuests,
+                                uint64_t extraClearedMask = 0ULL) const;
+
+    // O(1) bitwise derivation of active (unfinished) and built (paved) masks from `clearedMask`.
+    BlockerMasks MasksFromCleared(uint64_t clearedMask, bool respectRoadblocks = true) const noexcept;
+
+    // Single-pass computation of both active and built blocker masks.
+    BlockerMasks ComputeBlockerMasks(const std::set<std::string>* finishedQuests,
+                                     bool respectRoadblocks = true,
+                                     uint64_t extraClearedMask = 0ULL) const;
+
     // Exact bitmask of active (unfinished) blockers in `blockers_` for cache invalidation.
     // Returns 0 when `respectRoadblocks` is false or all blockers are completed.
     uint64_t ComputeBlockerMask(const std::set<std::string>* finishedQuests,
-                                bool respectRoadblocks = true) const;
+                                bool respectRoadblocks = true,
+                                uint64_t extraClearedMask = 0ULL) const;
+
+    // Exact bitmask of completed/built blockers in `blockers_` whose bridge decks should be paved.
+    uint64_t ComputeBuiltMask(const std::set<std::string>* finishedQuests,
+                              bool respectRoadblocks = true,
+                              uint64_t extraClearedMask = 0ULL) const;
 
     // Base cost multiplier at world (x, z): 0.0f = impassable, 1.0f = paved road,
     // ~1.4f = dirt road, >=10.0f = offroad. Backed by precomputed float terrain table.
     float SampleCostAt(float wx, float wz) const;
 
-    // Blocker-aware memoized terrain cost lookup (includes +45.0f obstruction penalty for
-    // unfinished bridges/roadblocks active in `blockerMask`).
-    float SampleEffectiveCostAt(float wx, float wz, uint64_t blockerMask) const;
+    // Blocker-aware memoized terrain cost lookup (includes obstruction penalty for
+    // unfinished bridges/roadblocks active in `blockerMask` and paved road cost for built bridges).
+    float SampleEffectiveCostAt(float wx, float wz, uint64_t blockerMask,
+                                uint64_t builtMask = 0ULL) const;
 
     bool IsRoadAt(float wx, float wz) const {
         const float c = SampleCostAt(wx, wz);
         return c > 0.0f && c <= 2.6f;
     }
 
+    // Compute road-following path from (startX, startZ) to (goalX, goalZ) using a precomputed
+    // `clearedMask` (zero std::set lookups).
+    RoadPathResult FindPathWithClearedMask(float startX, float startZ, float goalX, float goalZ,
+                                           uint64_t clearedMask,
+                                           bool respectRoadblocks = true) const;
+
     // Compute road-following path from (startX, startZ) to (goalX, goalZ).
-    // Uses memoized blocker-cost layers, snap-to-passable cache, generation-stamped
+    // Uses memoized blocker/built-bridge cost layers, snap-to-passable cache, generation-stamped
     // zero-allocation A* scratchpad, and triangle-inequality blocker ellipse culling.
     RoadPathResult FindPath(float startX, float startZ, float goalX, float goalZ,
                             const std::set<std::string>* finishedQuests = nullptr,
-                            bool respectRoadblocks = true) const;
+                            bool respectRoadblocks = true,
+                            uint64_t extraClearedMask = 0ULL) const;
 
     TerrainMemoStats GetMemoStats() const;
+    size_t healedPermanentBridgeCount() const { return healedPermanentBridgeCount_; }
     void ClearMemoCaches() const;
 
 private:
-    // Memoized terrain cost layer for a specific active blocker bitmask.
+    struct LayerKey {
+        uint64_t activeMask = 0;
+        uint64_t builtMask = 0;
+        bool operator==(const LayerKey& o) const noexcept {
+            return activeMask == o.activeMask && builtMask == o.builtMask;
+        }
+    };
+    struct LayerKeyHash {
+        size_t operator()(const LayerKey& k) const noexcept {
+            uint64_t h = k.activeMask * 11400714819323198485ULL;
+            h ^= k.builtMask + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+
+    // Memoized terrain cost layer for a specific (activeBlockerMask, builtBridgeMask) pair.
     // Eliminates per-query blocker rasterization and removes blocker branches from A* inner loop.
     struct TerrainCostLayer {
-        uint64_t blockerMask = 0;
+        LayerKey key{};
         std::vector<uint8_t> blockerIds;      // 0 = unblocked, 1..N = 1-based index into blockers_
-        std::vector<float> effectiveCosts;    // soft cost mirror for public queries
-        std::vector<float> hardCosts;         // Pass 1: 0 inside core, +400 off-road pad
-        std::vector<float> softCosts;         // Pass 2: +60 inside core, +400 off-road pad
-        std::vector<int32_t> activeBlockers;  // indices into blockers_ set in blockerMask
+        std::vector<uint8_t> builtBridgeIds;  // 0 = none, 1..N = 1-based built blocker deck
+        std::vector<float> hardCosts;         // Pass 1: 0 inside unbuilt core, 1.2f on built decks
+        std::vector<float> softCosts;         // Pass 2 & public queries: +60 inside unbuilt core, 1.2f on built decks
+        std::vector<int32_t> activeBlockers;  // indices into blockers_ set in activeMask
     };
 
     bool loaded_ = false;
@@ -120,23 +178,28 @@ private:
     float halfMapZ_ = 0.0f;
     float mapX_ = 0.0f;
     float mapZ_ = 0.0f;
+    float minPassableCost_ = 1.0f;
     float cellCostLut_[256]{};
-    float edgeHalfScale_[8]{};
     std::vector<uint8_t> cells_;            // row-major [iz * gridW_ + ix], 0=impassable, >=10 = cost * 10
+    std::vector<uint16_t> baseComponentId_; // 4-connected passable terrain component ID (0=impassable)
     std::vector<float> baseCosts_;          // unscaled float terrain cost per cell
     std::vector<float> searchBaseCosts_;    // A* search base costs (off-road >30 scaled 8.0x)
     std::vector<RoadBlocker> blockers_;
+    uint64_t allBlockerMask_ = 0ULL;
+    size_t healedPermanentBridgeCount_ = 0;
 
     struct SnapKey {
-        uint64_t blockerMask = 0;
+        uint64_t activeMask = 0;
+        uint64_t builtMask = 0;
         uint32_t rawCell = 0;
         bool operator==(const SnapKey& o) const noexcept {
-            return blockerMask == o.blockerMask && rawCell == o.rawCell;
+            return activeMask == o.activeMask && builtMask == o.builtMask && rawCell == o.rawCell;
         }
     };
     struct SnapKeyHash {
         size_t operator()(const SnapKey& k) const noexcept {
-            uint64_t h = k.blockerMask * 11400714819323198485ULL;
+            uint64_t h = k.activeMask * 11400714819323198485ULL;
+            h ^= k.builtMask + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= static_cast<uint64_t>(k.rawCell) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return static_cast<size_t>(h);
         }
@@ -145,11 +208,11 @@ private:
     // Thread-safe memoization layer for repetitive terrain cost & passable-cell lookups
     struct CostLayerEntry {
         std::shared_ptr<const TerrainCostLayer> layer;
-        std::list<uint64_t>::iterator lruIt;
+        std::list<LayerKey>::iterator lruIt;
     };
     mutable std::mutex memoMutex_;
-    mutable std::unordered_map<uint64_t, CostLayerEntry> layerMemo_;
-    mutable std::list<uint64_t> layerLru_;
+    mutable std::unordered_map<LayerKey, CostLayerEntry, LayerKeyHash> layerMemo_;
+    mutable std::list<LayerKey> layerLru_;
     mutable std::unordered_map<SnapKey, int32_t, SnapKeyHash> snapMemo_;
     mutable std::atomic<uint64_t> layerHits_{0};
     mutable std::atomic<uint64_t> layerMisses_{0};
@@ -159,9 +222,17 @@ private:
 
     void WorldToCell(float wx, float wz, int& ix, int& iz) const;
     Vec2 CellToWorld(int ix, int iz) const;
-    uint64_t ComputeRouteBlockerMask(float startX, float startZ, float goalX, float goalZ,
-                                     const std::set<std::string>* finishedQuests) const;
-    std::shared_ptr<const TerrainCostLayer> GetOrBuildCostLayer(uint64_t blockerMask) const;
+    void PrecomputeBaseComponents();
+    void HealPermanentBridgeGaps();
+    void PrecomputeBlockerDecks();
+    bool CanReachByComponents(int32_t startIdx, int32_t goalIdx, uint64_t builtMask) const noexcept;
+    bool IsBlockerCleared(const RoadBlocker& rb, size_t idx,
+                          const std::set<std::string>* finishedQuests,
+                          uint64_t extraClearedMask) const;
+    uint64_t ComputeRouteBlockerMaskFromCleared(float startX, float startZ, float goalX,
+                                                float goalZ, uint64_t clearedMask) const;
+    std::shared_ptr<const TerrainCostLayer> GetOrBuildCostLayer(uint64_t activeMask,
+                                                                uint64_t builtMask) const;
     bool SnapToPassable(int& ix, int& iz, const TerrainCostLayer* layer) const;
 };
 
@@ -175,11 +246,20 @@ public:
     void Clear();
     void SetLevel(const std::string& levelId);
 
+    // Zero-scan O(1) lookup using a `clearedMask` precomputed once per logistics tick via
+    // `RoadNavGrid::ComputeClearedMask`.
+    const RoadPathResult& GetOrComputeWithClearedMask(const RoadNavGrid& grid, float startX,
+                                                      float startZ, float goalX, float goalZ,
+                                                      uint64_t clearedMask,
+                                                      bool respectRoadblocks = true,
+                                                      bool staticEndpoints = false);
+
     const RoadPathResult& GetOrCompute(const RoadNavGrid& grid, float startX, float startZ,
                                        float goalX, float goalZ,
                                        const std::set<std::string>* finishedQuests = nullptr,
                                        bool respectRoadblocks = true,
-                                       bool staticEndpoints = false);
+                                       bool staticEndpoints = false,
+                                       uint64_t extraClearedMask = 0ULL);
 
     size_t size() const { return index_.size(); }
     uint64_t hits() const { return hits_; }
@@ -194,11 +274,12 @@ private:
         int32_t gx = 0;
         int32_t gz = 0;
         uint64_t blockerMask = 0;
+        uint64_t builtMask = 0;
         uint8_t flags = 0;  // bit 0: respectBlockers, bit 1: staticEndpoints
 
         bool operator==(const Key& o) const {
             return sx == o.sx && sz == o.sz && gx == o.gx && gz == o.gz &&
-                   blockerMask == o.blockerMask && flags == o.flags;
+                   blockerMask == o.blockerMask && builtMask == o.builtMask && flags == o.flags;
         }
     };
 
@@ -214,6 +295,7 @@ private:
             mix(static_cast<uint32_t>(k.gx));
             mix(static_cast<uint32_t>(k.gz));
             mix(k.blockerMask);
+            mix(k.builtMask);
             mix(k.flags);
             return static_cast<size_t>(h);
         }

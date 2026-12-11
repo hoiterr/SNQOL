@@ -190,6 +190,13 @@ function normalizeMission(
     id;
   const giver = String(raw.giver ?? '');
   const stages = Array.isArray(raw.stages) ? (raw.stages as QuestStage[]) : [];
+  const blockers = Array.isArray(raw.blockers) ? raw.blockers.map(String) : [];
+  const infraTag =
+    typeof raw.infra === 'string' && raw.infra.trim().length > 0
+      ? raw.infra.trim()
+      : raw.infra
+        ? 'INFRASTRUCTURE'
+        : undefined;
   return {
     id,
     name: displayName,
@@ -198,7 +205,8 @@ function normalizeMission(
     giver,
     giverName: zoneNameById.get(giver) || stringsCatalog.zones[giver] || giver,
     stages,
-    blockers: Array.isArray(raw.blockers) ? raw.blockers.map(String) : [],
+    blockers,
+    blockerNames: blockers.map((b) => stringsCatalog.quests[b] || b),
     unlocks: Array.isArray(raw.unlocks)
       ? raw.unlocks.map((u) => {
           if (u && typeof u === 'object') {
@@ -211,6 +219,8 @@ function normalizeMission(
         })
       : [],
     infra: Boolean(raw.infra),
+    infraTag,
+    canStartFromMenu: source === 'contract',
     money: Number(raw.money ?? 0),
     exp: Number(raw.exp ?? 0),
     cargoSummary: extractMissionCargoSummary(stages),
@@ -333,13 +343,36 @@ function loadLevelDetail(levelId: string): LevelDetailResponse | null {
   for (const rc of rawContracts) {
     if (!rc || typeof rc !== 'object') continue;
     const obj = rc as Record<string, unknown>;
-    // Include region contracts that reference at least one zone on this map (or have matching prefix)
     const idStr = String(obj.id ?? '').toLowerCase();
     const levelPrefix = levelId.replace(/^level_/, '').replace(/_(new|crop)$/, '');
     const m = normalizeMission(obj, 'contract', zoneNameById);
+    const stageTouchesMap = m.stages.some((st) => {
+      if (Array.isArray(st.zones) && st.zones.some((z) => zoneIdsOnMap.has(String(z)))) return true;
+      const listKeys: Array<keyof QuestStage> = ['deliveries', 'spawns', 'trucks', 'repairs', 'visits', 'actions'];
+      for (const k of listKeys) {
+        const arr = st[k];
+        if (!Array.isArray(arr)) continue;
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          if (rec.m === levelId) return true;
+          if (typeof rec.z === 'string' && zoneIdsOnMap.has(rec.z)) return true;
+        }
+      }
+      return false;
+    });
+    const unlockTouchesMap =
+      Array.isArray(obj.unlocks) &&
+      obj.unlocks.some((u) => {
+        if (!u || typeof u !== 'object') return false;
+        const uo = u as Record<string, unknown>;
+        return uo.m === levelId || (typeof uo.z === 'string' && zoneIdsOnMap.has(uo.z));
+      });
     const touchesZone =
       (m.giver && zoneIdsOnMap.has(m.giver)) ||
       m.cargoSummary.some((cs) => cs.zone && zoneIdsOnMap.has(cs.zone)) ||
+      stageTouchesMap ||
+      unlockTouchesMap ||
       idStr.includes(levelPrefix);
     if (touchesZone) contracts.push(m);
   }
@@ -476,7 +509,13 @@ async function startServer() {
       finishedQuests: finishedSet,
       respectRoadblocks: respectRoadblocks !== false,
     });
-    res.json(result);
+    res.json({
+      ...result,
+      avoidedBlockerNames: result.avoidedBlockers.map((id) => stringsCatalog.quests[id] || id),
+      crossedBuiltBlockerNames: result.crossedBuiltBlockers.map(
+        (id) => stringsCatalog.quests[id] || id,
+      ),
+    });
   });
 
   app.get('/api/probe/sample', (_req, res) => {

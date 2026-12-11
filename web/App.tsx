@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   LevelDetailResponse,
   LevelIndexEntry,
@@ -16,6 +16,15 @@ import {
   requestRoute,
   type RoadMaskPayload,
 } from './lib/api';
+import {
+  applyProbeToSession,
+  createNormalizedQuestSet,
+  setQuestsCompleted,
+  toggleMissionCompleted,
+  toggleParallelActive,
+  trackMission,
+  type MissionSessionState,
+} from './lib/missionLifecycle';
 import { TopBar, type ActiveTab } from './components/TopBar';
 import { MapSidebar } from './components/MapSidebar';
 import {
@@ -28,6 +37,25 @@ import { MissionsView } from './components/MissionsView';
 import { ProbeInspectorView } from './components/ProbeInspectorView';
 
 const DEFAULT_LEVEL_ID = 'level_us_01_01';
+const SESSION_STORAGE_KEY = 'vxnqr_mission_sessions_v1';
+
+const EMPTY_SESSION: MissionSessionState = {
+  trackedQuestId: null,
+  activeQuestIds: [],
+  finishedQuestIds: [],
+};
+
+function loadStoredSessions(): Record<string, MissionSessionState> {
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // Ignore storage quota or malformed JSON
+  }
+  return {};
+}
 
 function pickInitialRouteEndpoints(
   level: LevelDetailResponse,
@@ -39,7 +67,6 @@ function pickInitialRouteEndpoints(
   const startZone = garages[0] || fuels[0] || supplies[0] || level.zones[0];
   if (!startZone) return null;
 
-  // Pick a supply or fuel zone at least 350m away so the initial route visibly follows roads
   const candidates = [...supplies, ...fuels, ...level.zones].filter((z) => z.n !== startZone.n);
   let bestGoal = candidates[0];
   let bestScore = -1;
@@ -70,7 +97,9 @@ export function App() {
   const [goalPoint, setGoalPoint] = useState<RouteEndpoint | null>(null);
   const [pickMode, setPickMode] = useState<'auto' | 'start' | 'goal'>('auto');
   const [respectRoadblocks, setRespectRoadblocks] = useState(true);
-  const [finishedByLevel, setFinishedByLevel] = useState<Record<string, string[]>>({});
+  const [sessionsByLevel, setSessionsByLevel] = useState<Record<string, MissionSessionState>>(() =>
+    loadStoredSessions(),
+  );
   const [route, setRoute] = useState<RouteResult | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
@@ -87,6 +116,16 @@ export function App() {
   const [probeLoading, setProbeLoading] = useState(false);
 
   const routeReqSeq = useRef(0);
+  const pendingProbeStartRef = useRef<{ levelId: string; start: RouteEndpoint } | null>(null);
+
+  // Persist mission/bridge session state locally
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessionsByLevel));
+    } catch {
+      // Ignore private-mode storage errors
+    }
+  }, [sessionsByLevel]);
 
   // Load 66-map index on mount
   useEffect(() => {
@@ -118,6 +157,17 @@ export function App() {
         if (cancelled) return;
         setLevelDetail(detail);
         setRoadMask(mask);
+
+        const pendingProbe = pendingProbeStartRef.current;
+        if (pendingProbe && pendingProbe.levelId === detail.id) {
+          pendingProbeStartRef.current = null;
+          const initial = pickInitialRouteEndpoints(detail);
+          setStartPoint(pendingProbe.start);
+          setGoalPoint(initial?.goal ?? null);
+          setFocusTarget({ x: pendingProbe.start.x, z: pendingProbe.start.z, nonce: Date.now() });
+          return;
+        }
+
         const initial = pickInitialRouteEndpoints(detail);
         if (initial) {
           setStartPoint(initial.start);
@@ -136,10 +186,14 @@ export function App() {
     };
   }, [selectedLevelId]);
 
-  const finishedQuestsList = finishedByLevel[selectedLevelId] || [];
-  const finishedQuestsSet = new Set(finishedQuestsList);
+  const currentSession = sessionsByLevel[selectedLevelId] ?? EMPTY_SESSION;
+  const finishedQuestsList = currentSession.finishedQuestIds;
+  const finishedQuestsSet = useMemo(
+    () => createNormalizedQuestSet(finishedQuestsList),
+    [finishedQuestsList],
+  );
 
-  // Compute real .rnav road-following route whenever endpoints or roadblock states change
+  // Compute real .rnav road-following route whenever endpoints or bridge states change
   useEffect(() => {
     if (!levelDetail || !startPoint || !goalPoint) {
       setRoute(null);
@@ -157,7 +211,7 @@ export function App() {
       startZ: startPoint.z,
       goalX: goalPoint.x,
       goalZ: goalPoint.z,
-      finishedQuests: finishedByLevel[levelDetail.id] || [],
+      finishedQuests: sessionsByLevel[levelDetail.id]?.finishedQuestIds || [],
       respectRoadblocks,
     })
       .then((res) => {
@@ -173,7 +227,7 @@ export function App() {
       .finally(() => {
         if (seq === routeReqSeq.current) setRouteLoading(false);
       });
-  }, [levelDetail, startPoint, goalPoint, respectRoadblocks, finishedByLevel]);
+  }, [levelDetail, startPoint, goalPoint, respectRoadblocks, sessionsByLevel]);
 
   const handleMapPickPoint = useCallback(
     (pt: RouteEndpoint) => {
@@ -198,16 +252,49 @@ export function App() {
 
   const handleToggleBlockerFinished = useCallback(
     (questId: string) => {
-      setFinishedByLevel((prev) => {
-        const current = prev[selectedLevelId] || [];
-        const exists = current.includes(questId);
+      setSessionsByLevel((prev) => {
+        const cur = prev[selectedLevelId] ?? EMPTY_SESSION;
         return {
           ...prev,
-          [selectedLevelId]: exists
-            ? current.filter((q) => q !== questId)
-            : [...current, questId],
+          [selectedLevelId]: toggleMissionCompleted(cur, questId),
         };
       });
+    },
+    [selectedLevelId],
+  );
+
+  const handleSetAllBlockersBuilt = useCallback(
+    (built: boolean) => {
+      if (!levelDetail) return;
+      const blockerIds = levelDetail.rnav.blockers.map((b) => b.questId);
+      setSessionsByLevel((prev) => ({
+        ...prev,
+        [selectedLevelId]: setQuestsCompleted(
+          prev[selectedLevelId] ?? EMPTY_SESSION,
+          blockerIds,
+          built,
+        ),
+      }));
+    },
+    [levelDetail, selectedLevelId],
+  );
+
+  const handleTrackMission = useCallback(
+    (questId: string) => {
+      setSessionsByLevel((prev) => ({
+        ...prev,
+        [selectedLevelId]: trackMission(prev[selectedLevelId] ?? EMPTY_SESSION, questId),
+      }));
+    },
+    [selectedLevelId],
+  );
+
+  const handleToggleParallelMission = useCallback(
+    (questId: string) => {
+      setSessionsByLevel((prev) => ({
+        ...prev,
+        [selectedLevelId]: toggleParallelActive(prev[selectedLevelId] ?? EMPTY_SESSION, questId),
+      }));
     },
     [selectedLevelId],
   );
@@ -221,7 +308,7 @@ export function App() {
   }, []);
 
   const handleLocateMission = useCallback(
-    (mission: MissionEntry) => {
+    (mission: MissionEntry, alsoRoute = false) => {
       if (!levelDetail) return;
       const zoneId = mission.giver || mission.cargoSummary[0]?.zone || '';
       const zone = levelDetail.zones.find((z) => z.n === zoneId);
@@ -230,6 +317,9 @@ export function App() {
         setHighlightedZoneId(zone.n);
         setSelectedFeature({ kind: 'zone', zone });
         setFocusTarget({ x: zone.x, z: zone.z, nonce: Date.now() });
+        if (alsoRoute) {
+          setGoalPoint({ x: zone.x, z: zone.z, label: `${mission.name} (${zone.displayName})` });
+        }
       }
     },
     [levelDetail],
@@ -262,6 +352,49 @@ export function App() {
     setSelectedLevelId(levelId);
     setActiveTab('map');
   }, []);
+
+  const handleApplyProbeToMap = useCallback(
+    (report: ParsedProbeReport) => {
+      const targetLevel = report.levelId || selectedLevelId;
+      const builtTags = (report.phasedBuildings ?? [])
+        .filter((pb) => pb.built)
+        .map((pb) => pb.tag);
+      if (report.trackedQuest || builtTags.length > 0) {
+        setSessionsByLevel((prev) => ({
+          ...prev,
+          [targetLevel]: applyProbeToSession(
+            prev[targetLevel] ?? EMPTY_SESSION,
+            report.trackedQuest,
+            builtTags,
+          ),
+        }));
+      }
+      if (report.truckPos) {
+        const truckStart: RouteEndpoint = {
+          x: report.truckPos.x,
+          z: report.truckPos.z,
+          label: 'Live Truck (Probe)',
+        };
+        if (targetLevel === selectedLevelId && levelDetail?.id === targetLevel) {
+          setStartPoint(truckStart);
+          setFocusTarget({ x: truckStart.x, z: truckStart.z, nonce: Date.now() });
+        } else {
+          pendingProbeStartRef.current = { levelId: targetLevel, start: truckStart };
+        }
+      }
+      setSelectedLevelId(targetLevel);
+      setActiveTab('map');
+    },
+    [levelDetail, selectedLevelId],
+  );
+
+  const trackedMissionName = useMemo(() => {
+    if (!levelDetail || !currentSession.trackedQuestId) return null;
+    const found = levelDetail.missions.find(
+      (m) => m.id.toLowerCase() === currentSession.trackedQuestId!.toLowerCase(),
+    );
+    return found ? found.name : currentSession.trackedQuestId;
+  }, [levelDetail, currentSession.trackedQuestId]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B1120] text-[#F8FAFC] overflow-hidden">
@@ -317,9 +450,15 @@ export function App() {
               goalPoint={goalPoint}
               respectRoadblocks={respectRoadblocks}
               finishedQuests={finishedQuestsSet}
+              trackedMissionName={trackedMissionName}
+              parallelActiveCount={Math.max(
+                0,
+                currentSession.activeQuestIds.length - (currentSession.trackedQuestId ? 1 : 0),
+              )}
               selectedFeature={selectedFeature}
               onToggleRespectRoadblocks={() => setRespectRoadblocks((v) => !v)}
               onToggleBlockerFinished={handleToggleBlockerFinished}
+              onSetAllBlockersBuilt={handleSetAllBlockersBuilt}
               onSetStart={setStartPoint}
               onSetGoal={setGoalPoint}
               onJumpToLevel={setSelectedLevelId}
@@ -334,7 +473,14 @@ export function App() {
         )}
 
         {!loadError && activeTab === 'missions' && levelDetail && (
-          <MissionsView level={levelDetail} onLocateMission={handleLocateMission} />
+          <MissionsView
+            level={levelDetail}
+            session={currentSession}
+            onTrackMission={handleTrackMission}
+            onToggleParallel={handleToggleParallelMission}
+            onToggleCompleted={handleToggleBlockerFinished}
+            onLocateMission={handleLocateMission}
+          />
         )}
 
         {activeTab === 'probe' && (
@@ -350,6 +496,7 @@ export function App() {
               setProbeReport(null);
             }}
             onOpenLevelFromProbe={handleOpenLevelFromProbe}
+            onApplyProbeToMap={handleApplyProbeToMap}
           />
         )}
       </div>

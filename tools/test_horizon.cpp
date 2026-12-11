@@ -3,6 +3,7 @@
 // comparison renderer for Horizon Phase 1 (road_graph + progression).
 #include "imgui.h"
 #include "json.hpp"
+#include "logistics.h"
 #include "progression.h"
 #include "road_graph.h"
 #include "types.h"
@@ -344,7 +345,7 @@ int main(int argc, char** argv) {
     std::cout << "[PASS] RoadRouteCache 10,000 frame queries: avg=" << static_cast<int>(cacheNs)
               << " ns/frame (99.99% hit rate)\n";
 
-    // 5. Verify Dynamic Broken-Bridge Avoidance on Black River (Wooden Bridge)
+    // 5. Verify Dynamic Broken-Bridge Avoidance AND Built-Bridge Deck Paving on Black River
     std::set<std::string> noFinished;
     RoadPathResult blockedBr = brGrid.FindPath(-535.0f, 120.0f, 120.0f, 110.0f, &noFinished, true);
     RoadPathResult openBr = brGrid.FindPath(-535.0f, 120.0f, 120.0f, 110.0f, &noFinished, false);
@@ -354,6 +355,81 @@ int main(int argc, char** argv) {
               << strings.QuestName(blockedBr.avoidedBlockerQuestId) << "' ("
               << static_cast<int>(openBr.roadMeters) << "m -> "
               << static_cast<int>(blockedBr.roadMeters) << "m detour)\n";
+
+    // 5b. Built-Bridge Deck Paving: US_01_01_WOODEN_BRIDGE_TSK has a 100% water-disconnected
+    //     gap in the base .rnav grid. Marking it finished must pave its deck and route across it!
+    {
+        const RoadBlocker* woodenBridge = nullptr;
+        size_t woodenIdx = 0;
+        for (size_t i = 0; i < brGrid.blockers().size(); ++i) {
+            if (brGrid.blockers()[i].questId == "US_01_01_WOODEN_BRIDGE_TSK") {
+                woodenBridge = &brGrid.blockers()[i];
+                woodenIdx = i;
+                break;
+            }
+        }
+        assert(woodenBridge != nullptr);
+        assert(!woodenBridge->deckCells.empty());
+
+        // Pick two road points directly flanking the Wooden Bridge
+        const float sx = woodenBridge->x - 140.0f;
+        const float sz = woodenBridge->z + 20.0f;
+        const float gx = woodenBridge->x + 140.0f;
+        const float gz = woodenBridge->z - 20.0f;
+
+        RoadPathResult unbuiltWood = brGrid.FindPath(sx, sz, gx, gz, &noFinished, true);
+        std::set<std::string> woodBuilt = {"US_01_01_WOODEN_BRIDGE_TSK"};
+        RoadPathResult builtWood = brGrid.FindPath(sx, sz, gx, gz, &woodBuilt, true);
+        assert(unbuiltWood.valid && builtWood.valid);
+        assert(builtWood.roadMeters + 100.0f < unbuiltWood.roadMeters);
+        assert(!builtWood.crossedBuiltBlockerQuestIds.empty());
+        assert(builtWood.crossedBuiltBlockerQuestIds[0] == "US_01_01_WOODEN_BRIDGE_TSK");
+
+        // Case-insensitive finished ID lookup must also pave & cross the built bridge
+        std::set<std::string> lowerBuilt = {"us_01_01_wooden_bridge_tsk"};
+        RoadPathResult lowerWood = brGrid.FindPath(sx, sz, gx, gz, &lowerBuilt, true);
+        assert(lowerWood.valid && std::fabs(lowerWood.roadMeters - builtWood.roadMeters) < 1.0f);
+
+        // Partial-stage extraClearedMask must pave & cross even if quest isn't in finishedQuests yet
+        const uint64_t partialBit = (uint64_t(1) << woodenIdx);
+        RoadPathResult partialWood =
+            brGrid.FindPath(sx, sz, gx, gz, &noFinished, true, partialBit);
+        assert(partialWood.valid && std::fabs(partialWood.roadMeters - builtWood.roadMeters) < 1.0f);
+
+        std::cout << "[PASS] Built-Bridge Deck Paving (Wooden Bridge): unbuilt="
+                  << static_cast<int>(unbuiltWood.roadMeters) << "m -> built="
+                  << static_cast<int>(builtWood.roadMeters) << "m (deck="
+                  << woodenBridge->deckCells.size() << " cells, crossed="
+                  << builtWood.crossedBuiltBlockerQuestIds[0] << ")\n";
+    }
+
+    // 5c. Built-Bridge Deck Paving: US_01_01_BUILD_A_BRIDGE_OBJ (main steel river bridge at -624,-542)
+    {
+        const RoadBlocker* mainBridge = nullptr;
+        for (const RoadBlocker& rb : brGrid.blockers()) {
+            if (rb.questId == "US_01_01_BUILD_A_BRIDGE_OBJ") {
+                mainBridge = &rb;
+                break;
+            }
+        }
+        assert(mainBridge != nullptr);
+        const float msx = mainBridge->x - 130.0f;
+        const float msz = mainBridge->z + 10.0f;
+        const float mgx = mainBridge->x + 130.0f;
+        const float mgz = mainBridge->z - 10.0f;
+
+        RoadPathResult unbuiltMain = brGrid.FindPath(msx, msz, mgx, mgz, &noFinished, true);
+        std::set<std::string> mainBuilt = {"US_01_01_BUILD_A_BRIDGE_OBJ"};
+        RoadPathResult builtMain = brGrid.FindPath(msx, msz, mgx, mgz, &mainBuilt, true);
+        assert(unbuiltMain.valid && builtMain.valid);
+        assert(builtMain.roadMeters + 100.0f < unbuiltMain.roadMeters);
+        assert(!builtMain.crossedBuiltBlockerQuestIds.empty());
+        assert(builtMain.crossedBuiltBlockerQuestIds[0] == "US_01_01_BUILD_A_BRIDGE_OBJ");
+        std::cout << "[PASS] Built-Bridge Deck Paving (Main River Bridge): unbuilt="
+                  << static_cast<int>(unbuiltMain.roadMeters) << "m -> built="
+                  << static_cast<int>(builtMain.roadMeters) << "m (crossed="
+                  << builtMain.crossedBuiltBlockerQuestIds[0] << ")\n";
+    }
 
     // 6. Verify Mission Lifecycle & "Yet to Unlock" Progression Engine on Pedro Bay
     SaveState save;
@@ -591,6 +667,501 @@ int main(int argc, char** argv) {
     Rasterize(ImGui::GetDrawData(), fb, {{kFontId, &fontImg}, {kMapId, &mapImg}});
     assert(stbi_write_png(outPng.c_str(), fb.w, fb.h, 4, fb.px.data(), fb.w * 4) != 0);
     std::cout << "[PASS] Rendered visual preview: " << outPng << "\n";
+
+    // Regression test: single-pass ComputeClearedMask + O(1) MasksFromCleared +
+    // RoadRouteCache::GetOrComputeWithClearedMask parity & speed under 500 finished quests.
+    {
+        RoadNavGrid duncan;
+        assert(duncan.LoadFromFile("data/roads/level_us_10_01.rnav"));
+        assert(duncan.blockers().size() >= 10);
+
+        std::set<std::string> bigFinished;
+        for (int i = 0; i < 500; ++i) {
+            char qbuf[64];
+            std::snprintf(qbuf, sizeof(qbuf), "US_%02d_%02d_CONTRACT_%03d", (i % 19) + 1,
+                          (i % 4) + 1, i);
+            bigFinished.insert(qbuf);
+        }
+        // Mark blocker 0 in exact case, blocker 1 in lowercase, and blocker 2 via extraClearedMask.
+        bigFinished.insert(duncan.blockers()[0].questId);
+        std::string lowerB1 = duncan.blockers()[1].questId;
+        for (char& ch : lowerB1) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        bigFinished.insert(lowerB1);
+        const uint64_t extraMask = (1ULL << 2);
+
+        const uint64_t cleared = duncan.ComputeClearedMask(&bigFinished, extraMask);
+        assert((cleared & (1ULL << 0)) != 0ULL);
+        assert((cleared & (1ULL << 1)) != 0ULL);
+        assert((cleared & (1ULL << 2)) != 0ULL);
+        const BlockerMasks bm = duncan.MasksFromCleared(cleared, true);
+        assert(bm.activeMask == duncan.ComputeBlockerMask(&bigFinished, true, extraMask));
+        assert(bm.builtMask == duncan.ComputeBuiltMask(&bigFinished, true, extraMask));
+        assert((bm.activeMask & bm.builtMask) == 0ULL);
+
+        RoadRouteCache fastCache;
+        const RoadPathResult& rLegacy = fastCache.GetOrCompute(
+            duncan, -200.0f, -150.0f, 350.0f, 220.0f, &bigFinished, true, false, extraMask);
+        const uint64_t hitsBefore = fastCache.hits();
+        const RoadPathResult& rFast = fastCache.GetOrComputeWithClearedMask(
+            duncan, -200.0f, -150.0f, 350.0f, 220.0f, cleared, true, false);
+        assert(fastCache.hits() == hitsBefore + 1);
+        assert(rFast.valid == rLegacy.valid);
+        assert(std::fabs(rFast.roadMeters - rLegacy.roadMeters) < 1e-3f);
+        std::cout << "[PASS] C++20 single-pass ComputeClearedMask + O(1) GetOrComputeWithClearedMask parity verified\n";
+    }
+
+    // Regression test: BuildMapProgression case-insensitive quest/blocker matching, live towed
+    // vehicle positions, memo invalidation on live moves, and single-pass EvalPolylineProximity.
+    {
+        SaveState caseSave;
+        caseSave.valid = true;
+        caseSave.revision = 42;
+        assert(!pedro.quests.empty());
+        // Pick a quest with a lowercase finished ID and verify it is recognized as completed.
+        std::string targetQuestId = pedro.quests[0].id;
+        std::string lowerTarget = targetQuestId;
+        for (char& ch : lowerTarget) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        caseSave.finished.insert(lowerTarget);
+
+        // Pick a vehicle on Pedro Bay and move it via liveObjectivePositions.
+        const auto& pedroVehs = worldVehicles["level_us_02_04_new"];
+        assert(!pedroVehs.empty());
+        const std::string liveKey =
+            !pedroVehs[0].task.empty() ? pedroVehs[0].task : pedroVehs[0].id;
+        caseSave.liveObjectivePositions[liveKey] = Vec3{321.0f, 10.0f, -234.0f};
+
+        GameState gsCheck;
+        gsCheck.valid = true;
+        gsCheck.position = Vec3{321.0f, 10.0f, -234.0f};
+        gsCheck.forward = Vec3{0.0f, 0.0f, -1.0f};
+
+        MapProgressionSummary p1 =
+            BuildMapProgression(pedro, gsCheck, caseSave, strings, {}, &pedroVehs);
+        assert(p1.completedCount >= 1);
+        bool anyAnchor = false;
+        for (const MissionBoardEntry& m : p1.missions) {
+            assert(m.questId != targetQuestId);  // Must NOT remain open when finished in lowercase
+            if (m.hasAnchor) anyAnchor = true;
+        }
+        assert(anyAnchor);
+        bool foundMoved = false;
+        for (const WorldVehicleEntry& v : p1.vehicles) {
+            if (v.id == pedroVehs[0].id && std::fabs(v.x - 321.0f) < 0.5f &&
+                std::fabs(v.z + 234.0f) < 0.5f && v.distMeters < 1.0f) {
+                foundMoved = true;
+                break;
+            }
+        }
+        assert(foundMoved);
+
+        // Move the towed vehicle AGAIN with the SAME save.revision -> memo must invalidate!
+        caseSave.liveObjectivePositions[liveKey] = Vec3{-111.0f, 10.0f, 222.0f};
+        MapProgressionSummary p2 =
+            BuildMapProgression(pedro, gsCheck, caseSave, strings, {}, &pedroVehs);
+        bool foundMoved2 = false;
+        for (const WorldVehicleEntry& v : p2.vehicles) {
+            if (v.id == pedroVehs[0].id && std::fabs(v.x + 111.0f) < 0.5f &&
+                std::fabs(v.z - 222.0f) < 0.5f) {
+                foundMoved2 = true;
+                break;
+            }
+        }
+        assert(foundMoved2);
+
+        // Single-pass EvalPolylineProximity exactness check on an L-shaped route
+        const std::vector<Vec2> lPoly = {Vec2{0.0f, 0.0f}, Vec2{100.0f, 0.0f}, Vec2{100.0f, 100.0f}};
+        const PolylineProximity pr = EvalPolylineProximity(lPoly, 50.0f, 10.0f, 25.0f);
+        assert(pr.withinCorridor);
+        assert(std::fabs(pr.minDistanceMeters - 10.0f) < 1e-3f);
+        assert(std::fabs(pr.progressFraction - 0.25f) < 1e-3f);
+        assert(std::fabs(pr.remainingMeters - 150.0f) < 1e-3f);
+        assert(std::fabs(pr.nearestX - 50.0f) < 1e-3f);
+        assert(std::fabs(pr.nearestZ - 0.0f) < 1e-3f);
+        std::cout << "[PASS] C++20 case-insensitive progression, live vehicle tracking & single-pass EvalPolylineProximity verified\n";
+    }
+
+    // Regression test: Live 3D ModelsPhaseBuildingManager bridge detection, multi-bridge
+    // zero-false-positive safety, case-insensitive BuildMapLogistics, and AsyncLogisticsQueue invalidation.
+    {
+        // 1. IsPhasedBuildingStateBuilt parser edge cases
+        assert(!IsPhasedBuildingStateBuilt(""));
+        assert(!IsPhasedBuildingStateBuilt("0"));
+        assert(!IsPhasedBuildingStateBuilt("-1"));
+        assert(!IsPhasedBuildingStateBuilt("false"));
+        assert(!IsPhasedBuildingStateBuilt("unbuilt"));
+        assert(!IsPhasedBuildingStateBuilt("broken_bridge"));
+        assert(!IsPhasedBuildingStateBuilt("phase_0"));
+        assert(!IsPhasedBuildingStateBuilt("stage0"));
+        assert(!IsPhasedBuildingStateBuilt("bridge_0"));
+        assert(IsPhasedBuildingStateBuilt("1"));
+        assert(IsPhasedBuildingStateBuilt("2"));
+        assert(IsPhasedBuildingStateBuilt("true"));
+        assert(IsPhasedBuildingStateBuilt("built_phase_2"));
+        assert(IsPhasedBuildingStateBuilt("repaired"));
+        assert(IsPhasedBuildingStateBuilt("phase1"));
+        assert(IsPhasedBuildingStateBuilt("state_2"));
+
+        // 2. Black River live 3D phased-building bridge clearing (both zone-tag & quest-stem)
+        auto brGridPtr = std::make_shared<RoadNavGrid>();
+        assert(brGridPtr->LoadFromFile((dataDir / "roads" / "level_us_01_01.rnav").string()));
+        blackRiver.roadGrid = brGridPtr;
+
+        const RoadBlocker* mainBr = nullptr;
+        const RoadBlocker* woodBr = nullptr;
+        size_t mainIdx = 999, woodIdx = 999, mtnIdx = 999;
+        for (size_t i = 0; i < brGridPtr->blockers().size(); ++i) {
+            const RoadBlocker& rb = brGridPtr->blockers()[i];
+            if (rb.questId == "US_01_01_BUILD_A_BRIDGE_OBJ") {
+                mainBr = &rb;
+                mainIdx = i;
+            } else if (rb.questId == "US_01_01_WOODEN_BRIDGE_TSK") {
+                woodBr = &rb;
+                woodIdx = i;
+            } else if (rb.questId == "US_01_01_MOUNTAIN_BRIDGE_TSK") {
+                mtnIdx = i;
+            }
+        }
+        assert(mainBr != nullptr && woodBr != nullptr && mtnIdx < 64);
+
+        SaveState livePhasedSave;
+        livePhasedSave.valid = true;
+        // Empty save.finished and empty save.active — ONLY 3D ModelsPhaseBuildingManager knows!
+        livePhasedSave.livePhasedBuildings["US_01_01_BROKEN_BRIDGE"] = "2";          // zone tag
+        livePhasedSave.livePhasedBuildings["US_01_01_WOODEN_BRIDGE"] = "phase_2";    // quest stem
+        livePhasedSave.livePhasedBuildings["US_01_01_MOUNTAIN_BRIDGE"] = "0";        // still unbuilt
+        livePhasedSave.livePhasedBuildings["level_us_01_02 || US_01_01_MOUNTAIN_BRIDGE"] = "2";  // foreign map
+
+        const uint64_t phasedMask = ComputePartialClearedBlockerMask(blackRiver, livePhasedSave);
+        assert((phasedMask & (1ULL << mainIdx)) != 0ULL);
+        assert((phasedMask & (1ULL << woodIdx)) != 0ULL);
+        assert((phasedMask & (1ULL << mtnIdx)) == 0ULL);
+
+        RoadPathResult unbuiltMain = brGridPtr->FindPath(
+            mainBr->x - 130.0f, mainBr->z + 10.0f, mainBr->x + 130.0f, mainBr->z - 10.0f,
+            &livePhasedSave.finished, true, 0ULL);
+        RoadPathResult phasedMain = brGridPtr->FindPath(
+            mainBr->x - 130.0f, mainBr->z + 10.0f, mainBr->x + 130.0f, mainBr->z - 10.0f,
+            &livePhasedSave.finished, true, phasedMask);
+        assert(unbuiltMain.valid && phasedMain.valid);
+        assert(phasedMain.roadMeters + 1000.0f < unbuiltMain.roadMeters);
+        assert(!phasedMain.crossedBuiltBlockerQuestIds.empty() &&
+               phasedMain.crossedBuiltBlockerQuestIds[0] == "US_01_01_BUILD_A_BRIDGE_OBJ");
+
+        RoadPathResult unbuiltWood = brGridPtr->FindPath(
+            woodBr->x - 140.0f, woodBr->z + 20.0f, woodBr->x + 140.0f, woodBr->z - 20.0f,
+            &livePhasedSave.finished, true, 0ULL);
+        RoadPathResult phasedWood = brGridPtr->FindPath(
+            woodBr->x - 140.0f, woodBr->z + 20.0f, woodBr->x + 140.0f, woodBr->z - 20.0f,
+            &livePhasedSave.finished, true, phasedMask);
+        assert(unbuiltWood.valid && phasedWood.valid);
+        assert(phasedWood.roadMeters + 100.0f < unbuiltWood.roadMeters);
+        assert(!phasedWood.crossedBuiltBlockerQuestIds.empty() &&
+               phasedWood.crossedBuiltBlockerQuestIds[0] == "US_01_01_WOODEN_BRIDGE_TSK");
+
+        // 3. Multi-bridge Duncan Bay zero-false-positive check (bridge 02 must NOT clear 01/03/04/05)
+        LevelInfo duncanLvl;
+        assert(LoadLevel(dataDir, "level_us_10_01", duncanLvl));
+        auto duncanGridPtr = std::make_shared<RoadNavGrid>();
+        assert(duncanGridPtr->LoadFromFile((dataDir / "roads" / "level_us_10_01.rnav").string()));
+        duncanLvl.roadGrid = duncanGridPtr;
+
+        SaveState duncanSave;
+        duncanSave.valid = true;
+        duncanSave.livePhasedBuildings["US_10_01_FIX_BRIDGE_02"] = "1";
+        const uint64_t duncanMask = ComputePartialClearedBlockerMask(duncanLvl, duncanSave);
+        for (size_t i = 0; i < duncanGridPtr->blockers().size() && i < 64; ++i) {
+            const std::string& qid = duncanGridPtr->blockers()[i].questId;
+            if (qid == "US_10_01_FIX_BRIDGE_02_TSK") {
+                assert((duncanMask & (1ULL << i)) != 0ULL);
+            } else if (qid.rfind("US_10_01_FIX_BRIDGE_", 0) == 0) {
+                assert((duncanMask & (1ULL << i)) == 0ULL);
+            }
+        }
+
+        // 4. Case-insensitive finished quests in BuildMapLogistics
+        SaveState lowerSave;
+        lowerSave.valid = true;
+        lowerSave.finished.insert("us_01_01_wooden_bridge_tsk");
+        lowerSave.finished.insert("us_01_01_mountain_bridge_tsk");
+        GameState brGs;
+        brGs.valid = true;
+        brGs.levelId = "level_us_01_01";
+        brGs.position = Vec3{-500.0f, 10.0f, 100.0f};
+        brGs.forward = Vec3{0.0f, 0.0f, -1.0f};
+        Config brCfg;
+        MapLogistics brLogi = BuildMapLogistics(blackRiver, brGs, lowerSave, brCfg, strings);
+        assert(brLogi.tasksDone == 2);
+        for (const OpenPin& pin : brLogi.pins) {
+            assert(pin.questId != "US_01_01_WOODEN_BRIDGE_TSK");
+            assert(pin.questId != "US_01_01_MOUNTAIN_BRIDGE_TSK");
+        }
+
+        // 5. AsyncLogisticsQueue must invalidate immediately when a live phased building flips 0 -> 2
+        auto brLvlShared = std::make_shared<LevelInfo>(blackRiver);
+        auto saveA = std::make_shared<SaveState>();
+        saveA->valid = true;
+        saveA->revision = 77;
+        saveA->livePhasedBuildings["US_01_01_BROKEN_BRIDGE"] = "0";
+        auto saveB = std::make_shared<SaveState>(*saveA);
+        saveB->livePhasedBuildings["US_01_01_BROKEN_BRIDGE"] = "2";  // Same revision, bridge built!
+
+        AsyncLogisticsRequest reqA;
+        reqA.level = brLvlShared;
+        reqA.gs = brGs;
+        reqA.save = saveA;
+        reqA.cfg = brCfg;
+        reqA.strings = &strings;
+        AsyncLogisticsRequest reqB = reqA;
+        reqB.save = saveB;
+
+        AsyncLogisticsQueue queue;
+        bool skippedA = false, skippedB = false;
+        assert(queue.Submit(reqA, &skippedA));
+        assert(!skippedA);
+        assert(queue.Submit(reqB, &skippedB));
+        assert(!skippedB);  // Must NOT be skipped as clean!
+
+        std::cout << "[PASS] C++20 live ModelsPhaseBuildingManager bridge routing (Main: "
+                  << static_cast<int>(unbuiltMain.roadMeters) << "m -> "
+                  << static_cast<int>(phasedMain.roadMeters) << "m, Wooden: "
+                  << static_cast<int>(unbuiltWood.roadMeters) << "m -> "
+                  << static_cast<int>(phasedWood.roadMeters)
+                  << "m), multi-bridge isolation, case-insensitive logistics & async cache invalidation verified\n";
+
+        // 6. Bidirectional 4-ary A* optimality, O(1) water-component short-circuit on Duncan Bay,
+        //    and deduplicated SampleEffectiveCostAt (softCosts) parity.
+        {
+            RoadPathResult brDiag = brGridPtr->FindPath(-750.0f, -700.0f, 700.0f, 700.0f,
+                                                        &noFinished, true);
+            assert(brDiag.valid && brDiag.usedRoadNetwork);
+            assert(std::fabs(brDiag.weightedCost - 6370.3f) < 1.0f);
+            assert(brDiag.roadMeters > 2800.0f && brDiag.roadMeters < 2900.0f);
+
+            // Warm cost layer once on Amur Cosmodrome (truly river-disconnected until
+            // RU_04_02_BRIDGE_CONSTRUCTION_TSK is built), then time O(1) component short-circuit:
+            // must prove unreachability in < 1 ms (was ~49 ms without component culling!).
+            RoadNavGrid amurGrid;
+            assert(amurGrid.LoadFromFile((dataDir / "roads" / "level_ru_04_02.rnav").string()));
+            (void)amurGrid.FindPath(522.0f, 532.0f, -793.0f, 3.0f, &noFinished, true);
+            const auto tDis0 = std::chrono::steady_clock::now();
+            RoadPathResult amurUnreach =
+                amurGrid.FindPath(522.0f, 532.0f, -793.0f, 3.0f, &noFinished, true);
+            const auto tDis1 = std::chrono::steady_clock::now();
+            const double disUs =
+                std::chrono::duration<double, std::micro>(tDis1 - tDis0).count();
+            assert(!amurUnreach.valid);
+            assert(disUs < 1000.0);
+
+            // Verify SampleEffectiveCostAt reflects both blocked (soft +60) and built (1.2) states.
+            const float blockedCost = brGridPtr->SampleEffectiveCostAt(
+                mainBr->x, mainBr->z, (1ULL << mainIdx), 0ULL);
+            const float builtCost = brGridPtr->SampleEffectiveCostAt(
+                mainBr->x, mainBr->z, 0ULL, (1ULL << mainIdx));
+            assert(builtCost > 0.0f && builtCost <= 1.25f);
+            assert(blockedCost == 0.0f || blockedCost >= 50.0f);
+
+            std::cout << "[PASS] C++20 Bidirectional 4-ary A* optimality (Black River diag wCost="
+                      << brDiag.weightedCost << "), O(1) water-component short-circuit ("
+                      << static_cast<int>(disUs) << " us) & SampleEffectiveCostAt verified\n";
+
+            // 7. Cross-water bridge connectivity repair: permanent road-bridge gap healing
+            //    (Duncan Bay garage highway) + bank-offset quest bridge deck synthesis (Amur
+            //    Cosmodrome) + zero-false-bridge safety invariant (Black River).
+            assert(brGridPtr->healedPermanentBridgeCount() == 0);
+            assert(duncanGridPtr->healedPermanentBridgeCount() >= 1);
+
+            RoadPathResult duncanHub =
+                duncanGridPtr->FindPath(-10.0f, -664.0f, 236.0f, -698.0f, &noFinished, true);
+            RoadPathResult duncanSawmill =
+                duncanGridPtr->FindPath(-10.0f, -664.0f, 726.0f, -497.0f, &noFinished, true);
+            assert(duncanHub.valid && duncanHub.usedRoadNetwork && duncanHub.roadMeters < 450.0f);
+            assert(duncanSawmill.valid && duncanSawmill.usedRoadNetwork &&
+                   duncanSawmill.roadMeters < 1400.0f);
+
+            std::set<std::string> amurBuilt = {"RU_04_02_BRIDGE_CONSTRUCTION_TSK"};
+            RoadPathResult amurBuiltRoute =
+                amurGrid.FindPath(522.0f, 532.0f, -793.0f, 3.0f, &amurBuilt, true);
+            assert(amurBuiltRoute.valid && amurBuiltRoute.usedRoadNetwork);
+            assert(amurBuiltRoute.roadMeters > 3000.0f && amurBuiltRoute.roadMeters < 5500.0f);
+            assert(std::find(amurBuiltRoute.crossedBuiltBlockerQuestIds.begin(),
+                             amurBuiltRoute.crossedBuiltBlockerQuestIds.end(),
+                             "RU_04_02_BRIDGE_CONSTRUCTION_TSK") !=
+                   amurBuiltRoute.crossedBuiltBlockerQuestIds.end());
+
+            std::cout << "[PASS] C++20 Cross-water bridge connectivity repair: Duncan Bay Garage->Hub ("
+                      << static_cast<int>(duncanHub.roadMeters) << "m), Sawmill ("
+                      << static_cast<int>(duncanSawmill.roadMeters)
+                      << "m), Amur Cosmodrome bank-offset bridge (unbuilt=blocked, built="
+                      << static_cast<int>(amurBuiltRoute.roadMeters)
+                      << "m) & Black River 0-false-bridge invariant verified\n";
+        }
+    }
+
+    // 15. Fuel & Refueling Intelligence + Live FuelRangeEstimator regression suite
+    {
+        std::unordered_map<std::string, std::vector<WorldVehicleEntry>> vehMap;
+        assert(LoadWorldVehiclesJson(ReadText(dataDir / "roads" / "trucks.json"), vehMap));
+
+        // 15a. Island Lake (zero fuel stations, 7 parked fuel trailers): must locate nearest fuel trailer
+        LevelInfo islandLv;
+        assert(LoadLevel(dataDir, "level_us_01_03", islandLv));
+        assert(islandLv.loaded);
+        auto ilIt = vehMap.find("level_us_01_03");
+        assert(ilIt != vehMap.end() && !ilIt->second.empty());
+        GameState ilGs;
+        ilGs.valid = true;
+        ilGs.levelId = islandLv.id;
+        ilGs.position = {0.0f, 0.0f, 0.0f};
+        ilGs.forward = {0.0f, 0.0f, 1.0f};
+        SaveState emptySave;
+        emptySave.valid = true;
+        Config fuelCfg;
+        StringTable emptyStrings;
+        MapLogistics ilLogi = BuildMapLogistics(islandLv, ilGs, emptySave, fuelCfg, emptyStrings,
+                                                {}, nullptr, &ilIt->second, nullptr);
+        assert(ilLogi.hasNearestFuel);
+        assert(ilLogi.nearestFuelIsTrailer);
+        assert(ilLogi.nearestFuelDist < 1000.0f);
+        assert(!ilLogi.nearestFuelLabel.empty());
+
+        // 15b. Maine Lowland (US_06_01_GAS locked until quest finishes): must NOT pick locked
+        //      station before unlock, and MUST pick it once unlocked
+        LevelInfo maineLv;
+        assert(LoadLevel(dataDir, "level_us_06_01", maineLv));
+        assert(maineLv.loaded);
+        const Zone* maineGas = maineLv.FindZone("US_06_01_GAS");
+        assert(maineGas != nullptr);
+        std::string maineGasQuest;
+        for (const Quest& q : maineLv.quests) {
+            for (const QuestUnlock& u : q.unlocks) {
+                if (u.kind == "fuel" && u.zone == "US_06_01_GAS") maineGasQuest = q.id;
+            }
+        }
+        assert(!maineGasQuest.empty());
+        GameState maineGs;
+        maineGs.valid = true;
+        maineGs.levelId = maineLv.id;
+        maineGs.position = {maineGas->x + 30.0f, 0.0f, maineGas->z};
+        maineGs.forward = {0.0f, 0.0f, 1.0f};
+        const std::vector<WorldVehicleEntry>* maineVeh =
+            vehMap.count("level_us_06_01") ? &vehMap["level_us_06_01"] : nullptr;
+        MapLogistics maineLocked = BuildMapLogistics(maineLv, maineGs, emptySave, fuelCfg,
+                                                     emptyStrings, {}, nullptr, maineVeh, nullptr);
+        assert(maineLocked.hasNearestFuel);
+        assert(maineLocked.nearestFuelIsTrailer);  // locked station skipped, falls back to fuel trailer
+        assert(maineLocked.nearestFuelDist > 40.0f);
+
+        SaveState maineUnlockedSave = emptySave;
+        maineUnlockedSave.finished.insert(maineGasQuest);
+        MapLogistics maineUnlocked = BuildMapLogistics(maineLv, maineGs, maineUnlockedSave, fuelCfg,
+                                                       emptyStrings, {}, nullptr, maineVeh, nullptr);
+        assert(maineUnlocked.hasNearestFuel);
+        assert(!maineUnlocked.nearestFuelIsTrailer);
+        assert(std::fabs(maineUnlocked.nearestFuelDist - 30.0f) < 1.0f);
+
+        // 15c. Finished mission fuel trailer despawn filtering + live towed position + water-tank exclusion
+        LevelInfo synthLv;
+        synthLv.id = "level_synth_fuel";
+        synthLv.loaded = true;
+        Quest doneTrailerQ;
+        doneTrailerQ.id = "SYNTH_DELIVER_TANK";
+        QuestStage st;
+        st.trucks.push_back(StageTruck{synthLv.id, "DROPOFF", "MISSION_TANK_TAG"});
+        doneTrailerQ.stages.push_back(st);
+        synthLv.quests.push_back(doneTrailerQ);
+
+        std::vector<WorldVehicleEntry> synthVeh;
+        WorldVehicleEntry waterTr;
+        waterTr.id = "trailer_watertank";
+        waterTr.kind = "fuel_trailer";
+        waterTr.levelId = synthLv.id;
+        waterTr.x = 10.0f;
+        waterTr.z = 0.0f;
+        waterTr.fuelLitres = 100.0f;
+        synthVeh.push_back(waterTr);
+
+        WorldVehicleEntry flatbedTr;
+        flatbedTr.id = "semitrailer_sideboard_4";
+        flatbedTr.kind = "trailer";
+        flatbedTr.levelId = synthLv.id;
+        flatbedTr.x = 15.0f;
+        flatbedTr.z = 0.0f;
+        flatbedTr.fuelLitres = 100.0f;
+        synthVeh.push_back(flatbedTr);
+
+        WorldVehicleEntry missionTank;
+        missionTank.id = "trailer_oiltank";
+        missionTank.kind = "fuel_trailer";
+        missionTank.task = "MISSION_TANK_TAG";
+        missionTank.levelId = synthLv.id;
+        missionTank.x = 500.0f;
+        missionTank.z = 0.0f;
+        missionTank.fuelLitres = 100.0f;
+        synthVeh.push_back(missionTank);
+
+        WorldVehicleEntry truckEntry;
+        truckEntry.id = "gmc_mh9500";
+        truckEntry.kind = "truck";
+        truckEntry.fuelLitres = 65.0f;
+        assert(!IsRefuelableWorldVehicle(waterTr));
+        assert(!HasFuelTankDisplay(waterTr));
+        assert(!IsRefuelableWorldVehicle(flatbedTr));
+        assert(!HasFuelTankDisplay(flatbedTr));
+        assert(IsRefuelableWorldVehicle(missionTank));
+        assert(HasFuelTankDisplay(missionTank));
+        assert(HasFuelTankDisplay(truckEntry));
+
+        GameState synthGs;
+        synthGs.valid = true;
+        synthGs.levelId = synthLv.id;
+        synthGs.position = {0.0f, 0.0f, 0.0f};
+        synthGs.forward = {0.0f, 0.0f, 1.0f};
+
+        // Active mission fuel trailer moved via liveObjectivePositions -> resolves to 80m, ignores water tank at 10m
+        SaveState synthActiveSave = emptySave;
+        synthActiveSave.liveObjectivePositions["MISSION_TANK_TAG"] = Vec3{80.0f, 0.0f, 0.0f};
+        MapLogistics synthLive = BuildMapLogistics(synthLv, synthGs, synthActiveSave, fuelCfg,
+                                                   emptyStrings, {}, nullptr, &synthVeh, nullptr);
+        assert(synthLive.hasNearestFuel && synthLive.nearestFuelIsTrailer);
+        assert(std::fabs(synthLive.nearestFuelDist - 80.0f) < 1.0f);
+
+        // Once mission completes, consumed mission fuel trailer is excluded -> hasNearestFuel becomes false
+        SaveState synthDoneSave = synthActiveSave;
+        synthDoneSave.finished.insert("SYNTH_DELIVER_TANK");
+        MapLogistics synthDone = BuildMapLogistics(synthLv, synthGs, synthDoneSave, fuelCfg,
+                                                   emptyStrings, {}, nullptr, &synthVeh, nullptr);
+        assert(!synthDone.hasNearestFuel);
+
+        // 15d. FuelRangeEstimator: live mud-crawl drain + same-truck refuel preservation + truck-switch reset
+        FuelRangeEstimator est;
+        float lpm = 0.0f, rng = -1.0f;
+        est.Update(0xA1, 200.0f, 300.0f, 30.0f, 0.0, lpm, rng);
+        assert(rng < 0.0f);  // need at least 1 burn window first
+        est.Update(0xA1, 199.5f, 300.0f, 30.0f, 3.0, lpm, rng);
+        assert(std::fabs(lpm - 10.0f) < 0.2f);
+        assert(std::fabs(rng - 9.975f) < 0.15f);
+        // Winch-crawling in mud at 1.5 km/h down to 20 L must drop range proportionally (not freeze at 9.98 km!)
+        est.Update(0xA1, 20.0f, 300.0f, 1.5f, 9.0, lpm, rng);
+        assert(std::fabs(rng - 1.0f) < 0.05f);
+        // Empty tank -> 0.0 km
+        est.Update(0xA1, 0.0f, 300.0f, 0.0f, 11.0, lpm, rng);
+        assert(rng == 0.0f);
+        // Refuel same truck to 280 L while stopped -> immediately reflects 14 km instead of going blank (-1)
+        est.Update(0xA1, 280.0f, 300.0f, 0.0f, 12.0, lpm, rng);
+        assert(lpm == 0.0f);
+        assert(std::fabs(rng - 14.0f) < 0.2f);
+        // Switching to a different truck resets learned efficiency cleanly
+        est.Update(0xB2, 180.0f, 220.0f, 0.0f, 13.0, lpm, rng);
+        assert(lpm == 0.0f && rng < 0.0f);
+
+        std::cout << "[PASS] C++20 Fuel & Refueling Intelligence (Island Lake trailer="
+                  << static_cast<int>(ilLogi.nearestFuelDist)
+                  << "m, Maine unlock, despawn+water-tank filter, Vehicle Board & FuelRangeEstimator) verified\n";
+    }
 
     ImGui::DestroyContext();
     return 0;

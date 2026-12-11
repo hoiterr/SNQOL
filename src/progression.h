@@ -38,6 +38,9 @@ struct MissionBoardEntry {
     std::string giverZoneId;
     std::string giverZoneName;
     float nearestDistMeters = 1e30f;
+    bool hasAnchor = false;
+    float anchorX = 0.0f;
+    float anchorZ = 0.0f;
 
     // Live progress for Tracked / PickedUp missions
     int unitsDelivered = 0;
@@ -91,6 +94,16 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                                           const SaveState& save, const StringTable& strings,
                                           const std::vector<LevelInfo>& siblings = {},
                                           const std::vector<WorldVehicleEntry>* rawVehicles = nullptr);
+
+// True if a world vehicle carries refuelable fuel (fuel tankers & maintenance trailers, excluding water tanks).
+bool IsRefuelableWorldVehicle(const WorldVehicleEntry& v);
+
+// True if a world vehicle has a real fuel tank worth displaying on the Vehicle Board
+// (trucks, fuel trailers, and maintenance trailers — excludes bare flatbed/sideboard/log trailers).
+bool HasFuelTankDisplay(const WorldVehicleEntry& v);
+
+// Short HUD-friendly label for a refuelable world trailer (e.g. "Fuel Trailer", "Scout Fuel Trailer").
+std::string RefuelableVehicleLabel(const WorldVehicleEntry& v);
 
 // Parse data/roads/trucks.json text into per-level WorldVehicleEntry lists.
 bool LoadWorldVehiclesJson(const std::string& jsonText,

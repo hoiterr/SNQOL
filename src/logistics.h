@@ -370,6 +370,8 @@ struct RouteStop {
     bool roadRouted = false;
     bool detouredAroundBlocker = false;
     std::string avoidedBlockerTitle;
+    bool crossedBuiltBridge = false;
+    std::string crossedBuiltBridgeTitle;
     std::string visitKey;    // stable (zoneId|cargos) key so new jobs at same zone aren't skipped
     std::string zoneId;
     std::string zoneName;
@@ -404,6 +406,8 @@ struct RoutePlan {
     bool autoBundled = false;
     bool hasRoadDetour = false;
     std::string detourBlockerTitle;
+    bool crossedBuiltBridge = false;
+    std::string crossedBuiltBridgeTitle;
     int slotBudget = 4;        // 0 = unlimited
     int peakSlots = 0;
     int bundledJobCount = 0;
@@ -451,6 +455,9 @@ struct MapLogistics {
     GatewayAlert gatewayAlert;
     RoutePlan route;
     MapProgressionSummary progression;
+    uint64_t clearedBlockerMask = 0ULL;  // Multi-stage / partially-delivered bridge clearance bits
+    uint64_t activeBlockerMask = 0ULL;   // Precomputed unfinished blockers for O(1) minimap rendering
+    uint64_t builtBlockerMask = 0ULL;    // Precomputed built/cleared blockers for O(1) minimap rendering
     // True while cargo is physically on/near the truck: unrelated pickup suggestions are
     // suppressed so the HUD only pushes delivery of what is already loaded.
     bool onboardHold = false;
@@ -463,7 +470,13 @@ struct MapLogistics {
     LoadPlan loadPlan;
     int otherReadyJobs = 0;  // other active jobs whose current stage is fully loaded
     std::vector<OpenQuestSummary> allOpenQuests;
+    bool hasNearestFuel = false;
+    bool nearestFuelIsTrailer = false;
+    float nearestFuelX = 0.0f;
+    float nearestFuelZ = 0.0f;
     float nearestFuelDist = 1e30f;
+    float nearestFuelAngle = 0.0f;
+    std::string nearestFuelLabel;
     float nearestGarageDist = 1e30f;
     bool hasSameCargoSource = false;
     float sameCargoSourceX = 0.0f;
@@ -515,6 +528,10 @@ float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float
 // falling back to cargo/truck/visit/repair/zone overlap scoring.
 int MatchStage(const Quest& q, const std::vector<std::string>& zones,
                const ObjectiveState* active = nullptr);
+
+// Compute extra cleared blocker bits for multi-stage / multi-bridge quests where an
+// individual bridge stage or zone delivery is already completed before the overall quest finishes.
+uint64_t ComputePartialClearedBlockerMask(const LevelInfo& level, const SaveState& save);
 
 // Build spatial quest, cargo, route-corridor, gateway, future-demand, and multi-stop
 // route-optimization intelligence.

@@ -1,5 +1,14 @@
 import { useRef } from 'react';
-import { Upload, Play, Trash2, AlertTriangle, CheckCircle2, XCircle, MapPin } from 'lucide-react';
+import {
+  Upload,
+  Play,
+  Trash2,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  MapPin,
+  Navigation,
+} from 'lucide-react';
 import type { ParsedProbeReport } from '../../server/probeParser';
 
 interface ProbeInspectorViewProps {
@@ -11,7 +20,15 @@ interface ProbeInspectorViewProps {
   onLoadSample: () => void;
   onClear: () => void;
   onOpenLevelFromProbe: (levelId: string) => void;
+  onApplyProbeToMap: (report: ParsedProbeReport) => void;
 }
+
+const PROVENANCE_LABEL: Record<string, { text: string; cls: string }> = {
+  LIVE_NET: { text: 'Live Net Memory', cls: 'text-emerald-400' },
+  LIVE_COLLISION: { text: 'Live World Scan', cls: 'text-sky-400' },
+  SAVE_SSL: { text: 'Live Save SSL', cls: 'text-cyan-300' },
+  INFERRED: { text: 'Inferred / Heuristic', cls: 'text-amber-300' },
+};
 
 export function ProbeInspectorView({
   rawText,
@@ -22,6 +39,7 @@ export function ProbeInspectorView({
   onLoadSample,
   onClear,
   onOpenLevelFromProbe,
+  onApplyProbeToMap,
 }: ProbeInspectorViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -45,7 +63,8 @@ export function ProbeInspectorView({
           <div>
             <h1 className="text-sm font-semibold text-slate-50">VXNQRQoL-probe.txt Input</h1>
             <p className="text-xs text-slate-400">
-              Paste or drop an in-game memory probe dump (F9) to audit SSL roots and onboard cargo.
+              Paste or open an in-game memory probe dump (F9) to audit live SSL roots, bridge
+              phases, and onboard cargo provenance.
             </p>
           </div>
         </div>
@@ -108,9 +127,9 @@ export function ProbeInspectorView({
               Load a <span className="font-mono-num text-slate-200">VXNQRQoL-probe.txt</span> file
               captured from the C++20 overlay to verify{' '}
               <span className="font-mono-num text-slate-200">SaveSystem</span>,{' '}
-              <span className="font-mono-num text-slate-200">TrackedCtrl</span>, and{' '}
-              <span className="font-mono-num text-slate-200">MrNetEntityManager[8]</span> onboard
-              cargo discovery.
+              <span className="font-mono-num text-slate-200">TrackedCtrl</span>,{' '}
+              <span className="font-mono-num text-slate-200">ModelsPhaseBuildingManager</span>, and{' '}
+              <span className="font-mono-num text-slate-200">MrNetEntityManager[8]</span>.
             </p>
             <button
               type="button"
@@ -122,6 +141,47 @@ export function ProbeInspectorView({
           </div>
         ) : (
           <>
+            {/* Actionable Sync Bar */}
+            <div className="bg-[#0F172A] border border-slate-800 rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-slate-100">Telemetry Provenance:</span>
+                  <span
+                    className={`font-mono-num font-semibold ${
+                      report.dataSource === 'LIVE_MEMORY'
+                        ? 'text-emerald-400'
+                        : report.dataSource === 'DISK_FALLBACK'
+                          ? 'text-amber-400'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {report.dataSource}
+                  </span>
+                  {report.finishedCount !== null && (
+                    <span className="font-mono-num text-slate-400">
+                      &middot; {report.finishedCount} finished quests
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Direct SSL reads are authoritative; inferred rows indicate heuristics used when
+                  single-player hides packed crates.
+                </div>
+              </div>
+
+              {(report.levelId || report.truckPos || report.trackedQuest) && (
+                <button
+                  type="button"
+                  data-testid="apply-probe-to-map-btn"
+                  onClick={() => onApplyProbeToMap(report)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-sky-500 text-slate-950 hover:bg-sky-400 cursor-pointer whitespace-nowrap"
+                >
+                  <Navigation className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Apply Probe State to Map</span>
+                </button>
+              )}
+            </div>
+
             {/* Summary Strip */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
               <div className="bg-[#0F172A] border border-slate-800 rounded-md p-3">
@@ -260,34 +320,70 @@ export function ProbeInspectorView({
                       <th className="py-2 pl-4 pr-3 font-medium">Cargo ID</th>
                       <th className="py-2 px-3 font-medium">State</th>
                       <th className="py-2 px-3 font-medium text-right">Distance</th>
-                      <th className="py-2 px-3 font-medium">World Coords</th>
+                      <th className="py-2 px-3 font-medium">Provenance</th>
                       <th className="py-2 pl-3 pr-4 font-medium">Source</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                    {report.cargos.map((c, idx) => (
-                      <tr key={`${c.cargoId}-${idx}`}>
-                        <td className="py-2 pl-4 pr-3 text-slate-100">{c.cargoId}</td>
-                        <td className="py-2 px-3">
-                          <span className={c.packed ? 'text-emerald-400' : 'text-amber-400'}>
-                            {c.packed ? 'Packed' : 'Loose'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 text-right text-slate-200">
-                          {c.distanceM !== null ? `${c.distanceM.toFixed(1)} m` : '—'}
-                        </td>
-                        <td className="py-2 px-3 text-slate-400">
-                          {c.coords
-                            ? `(${c.coords.x.toFixed(1)}, ${c.coords.y.toFixed(1)}, ${c.coords.z.toFixed(1)})`
-                            : '—'}
-                        </td>
-                        <td className="py-2 pl-3 pr-4 text-slate-400">{c.source}</td>
-                      </tr>
-                    ))}
+                    {report.cargos.map((c, idx) => {
+                      const prov = PROVENANCE_LABEL[c.provenance] || PROVENANCE_LABEL.INFERRED;
+                      return (
+                        <tr key={`${c.cargoId}-${idx}`}>
+                          <td className="py-2 pl-4 pr-3 text-slate-100">{c.cargoId}</td>
+                          <td className="py-2 px-3">
+                            <span className={c.packed ? 'text-emerald-400' : 'text-amber-400'}>
+                              {c.packed ? 'Packed' : 'Loose'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-right text-slate-200">
+                            {c.distanceM !== null ? `${c.distanceM.toFixed(1)} m` : '—'}
+                          </td>
+                          <td className={`py-2 px-3 ${prov.cls}`}>{prov.text}</td>
+                          <td className="py-2 pl-3 pr-4 text-slate-400">{c.source}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
             </div>
+
+            {/* Phased Buildings / Bridges (GameSession[17]) */}
+            {report.phasedBuildings && report.phasedBuildings.length > 0 && (
+              <div className="bg-[#0F172A] border border-slate-800 rounded-md overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-slate-800">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Phased Buildings &amp; Bridges ({report.phasedBuildings.length})
+                  </h2>
+                </div>
+                <table className="w-full text-left border-collapse text-xs font-mono-num">
+                  <thead className="border-b border-slate-800/80 text-[11px] text-slate-400">
+                    <tr>
+                      <th className="py-2 pl-4 pr-3 font-medium">Model Tag</th>
+                      <th className="py-2 px-3 font-medium">Bridge / Phase Status</th>
+                      <th className="py-2 pl-3 pr-4 font-medium">Live Phase State</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {report.phasedBuildings.map((pb) => (
+                      <tr key={pb.tag}>
+                        <td className="py-2 pl-4 pr-3 text-slate-100">{pb.tag}</td>
+                        <td className="py-2 px-3">
+                          <span className={pb.built ? 'text-emerald-400' : 'text-amber-400'}>
+                            {pb.built ? 'Built' : 'Unbuilt'}
+                          </span>
+                        </td>
+                        <td
+                          className={`py-2 pl-3 pr-4 ${pb.built ? 'text-emerald-300' : 'text-slate-400'}`}
+                        >
+                          {pb.state}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             {/* MrNetEntityManager Slots */}
             {report.netManagerSlots.length > 0 && (

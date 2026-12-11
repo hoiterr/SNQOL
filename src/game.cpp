@@ -560,48 +560,13 @@ void RefreshGame(GameState& gs) {
                 gs.fuelCur = std::min(fCur, fMax);
                 gs.fuelMax = fMax;
 
-                thread_local uintptr_t lastFuelVeh = 0;
-                thread_local float winStartFuel = 0.0f;
-                thread_local float prevFuel = 0.0f;
-                thread_local auto winStartTime = std::chrono::steady_clock::now();
-                thread_local float smoothedLpm = 0.0f;
-                thread_local float smoothedRangeKm = -1.0f;
-                const auto now = std::chrono::steady_clock::now();
-                const float dtSec =
-                    std::chrono::duration_cast<std::chrono::duration<float>>(now - winStartTime)
+                thread_local FuelRangeEstimator s_fuelEst;
+                const double nowSec =
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now().time_since_epoch())
                         .count();
-
-                if (veh != lastFuelVeh || fCur > prevFuel + 0.05f || dtSec > 15.0f) {
-                    const bool resetRate = (veh != lastFuelVeh || fCur > prevFuel + 0.05f);
-                    lastFuelVeh = veh;
-                    winStartFuel = fCur;
-                    prevFuel = fCur;
-                    winStartTime = now;
-                    if (resetRate) {
-                        smoothedLpm = 0.0f;
-                        smoothedRangeKm = -1.0f;
-                    }
-                } else {
-                    prevFuel = fCur;
-                    if (dtSec >= 3.0f) {
-                        const float burned = std::max(0.0f, winStartFuel - fCur);
-                        const float instLpm = (burned / dtSec) * 60.0f;
-                        smoothedLpm =
-                            smoothedLpm <= 0.01f ? instLpm : (smoothedLpm * 0.65f + instLpm * 0.35f);
-                        winStartFuel = fCur;
-                        winStartTime = now;
-                    }
-                }
-                gs.fuelRateLpm = smoothedLpm;
-                if (curSpeedKmh > 3.5f && smoothedLpm > 0.08f) {
-                    const float instRange =
-                        std::clamp((gs.fuelCur / smoothedLpm) * (curSpeedKmh / 60.0f), 0.0f, 999.0f);
-                    smoothedRangeKm =
-                        (smoothedRangeKm < 0.0f) ? instRange : (smoothedRangeKm * 0.80f + instRange * 0.20f);
-                    gs.fuelRangeKm = smoothedRangeKm;
-                } else if (smoothedRangeKm >= 0.0f && curSpeedKmh <= 3.5f) {
-                    gs.fuelRangeKm = smoothedRangeKm;
-                }
+                s_fuelEst.Update(veh, gs.fuelCur, gs.fuelMax, curSpeedKmh, nowSec, gs.fuelRateLpm,
+                                 gs.fuelRangeKm);
             }
         }
     }
@@ -803,6 +768,7 @@ bool ParseSaveFile(const std::wstring& best, uint64_t bestTime, int slotIndex,
             const json& st = it.value();
             if (!st.is_object()) continue;
             const bool finished = JsonBool(st, "isFinished");
+            if (finished && !id.empty()) out.finished.insert(id);
             if (finished && id != out.tracked) continue;
             ObjectiveState o;
             o.id = id;
@@ -2431,6 +2397,59 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
     }
 }
 
+void ReadLivePhasedBuildings(uintptr_t poolBase, uintptr_t gameSession, SaveState& out,
+                             std::vector<std::string>* probeLines = nullptr) {
+    if (gameSession == 0) return;
+
+    // GameSession[17] modelsBuildingManager -> ModelsPhaseBuildingManager[4]
+    // currentObjModelStateIdByTag: dict<string, int|string|bool> holding the live 3D world
+    // build phase of every bridge, rockslide, pipeline, and phased structure on the active map.
+    uintptr_t mbmObj = 0;
+    if (!ReadFieldObj(gameSession, 17, mbmObj) || mbmObj == 0) return;
+    SslObjHeader mh;
+    if (!ReadSslObjHeader(poolBase, mbmObj, mh) || mh.nativeSizeFn != 0) return;
+
+    uintptr_t stateDict = 0;
+    if (!ReadFieldObj(mbmObj, 4, stateDict) || stateDict == 0) return;
+    std::vector<std::pair<std::string, SslVal>> states;
+    if (!ReadSslDict(poolBase, stateDict, states, 512)) return;
+
+    if (probeLines) {
+        char hdr[256];
+        std::snprintf(hdr, sizeof(hdr),
+                      "--- Phased Buildings / Bridges (GameSession[17] %s): %zu entries ---",
+                      mh.className.c_str(), states.size());
+        probeLines->emplace_back(hdr);
+    }
+
+    size_t printed = 0;
+    for (const auto& [tag, sv] : states) {
+        if (tag.empty()) continue;
+        std::string valStr;
+        bool validVal = false;
+        if (sv.tag() == kSslTagInt) {
+            valStr = std::to_string(sv.asInt());
+            validVal = true;
+        } else if (sv.tag() == kSslTagBool) {
+            valStr = sv.asBool() ? "1" : "0";
+            validVal = true;
+        } else if (sv.tag() == kSslTagString) {
+            if (ReadSslStringObj(sv.ptr(), valStr)) {
+                validVal = true;
+            }
+        }
+        if (!validVal) continue;
+        out.livePhasedBuildings[tag] = valStr;
+        if (probeLines && printed < 48) {
+            char line[320];
+            std::snprintf(line, sizeof(line), "  %s = \"%s\" [%s]", tag.c_str(), valStr.c_str(),
+                          IsPhasedBuildingStateBuilt(valStr) ? "BUILT" : "unbuilt");
+            probeLines->emplace_back(line);
+            ++printed;
+        }
+    }
+}
+
 bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const StringTable* strings,
                          SaveState& out, CargoProbeStats* diag = nullptr,
                          std::string* statusOut = nullptr,
@@ -3277,6 +3296,7 @@ void PopulateObjectiveStatesFromDict(uintptr_t poolBase, uintptr_t objDictPtr,
 
         bool finished = false;
         ReadFieldBool(val.ptr(), 2, finished, false);
+        if (finished && !id.empty()) out.finished.insert(id);
         if (finished && id != out.tracked) continue;
 
         ObjectiveState o;
@@ -3617,26 +3637,28 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 fresh.lastLevel = std::move(liveObjLevel);
             }
 
-            // [41] objFinished: dict<string, bool>
+            // [41] objFinished: dict<string, bool> — union with SaveObject[18] finishedObjs
+            // rather than clearing, because ObjectiveStatusStorage may hold only a session/region
+            // subset while SaveObject retains all previously completed bridges and contracts.
             uintptr_t finDict = 0;
             if (ReadFieldObj(objStatusMng, 41, finDict)) {
                 std::vector<std::pair<std::string, SslVal>> finEntries;
                 if (ReadSslDict(poolBase, finDict, finEntries, 4096)) {
-                    fresh.finished.clear();
                     for (const auto& [oid, v] : finEntries) {
-                        if (v.tag() == kSslTagBool && v.asBool() && !oid.empty()) {
+                        const bool isDone = (v.tag() == kSslTagBool && v.asBool()) ||
+                                            (v.tag() == kSslTagInt && v.asInt() != 0);
+                        if (isDone && !oid.empty()) {
                             fresh.finished.insert(oid);
                         }
                     }
                 }
             }
 
-            // [45] discoveredObj: array<string>
+            // [45] discoveredObj: array<string> — union with SaveObject[19] discoveredObjs.
             uintptr_t discArr = 0;
             if (ReadFieldObj(objStatusMng, 45, discArr)) {
                 std::vector<SslVal> arr;
                 if (ReadSslArray(poolBase, discArr, arr, 4096)) {
-                    fresh.discovered.clear();
                     for (const SslVal& v : arr) {
                         if (v.tag() != kSslTagString) continue;
                         std::string s;
@@ -3659,6 +3681,7 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
 
         if (sessValid) {
             ReadIngameMarkersAndTrailer(poolBase, g_sslCache.gameSessionObj, fresh);
+            ReadLivePhasedBuildings(poolBase, g_sslCache.gameSessionObj, fresh);
         }
 
         if (activeObjStatesDict != 0) {
@@ -3911,6 +3934,14 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
             if (!markerLines.empty()) {
                 std::fprintf(f, "\n--- Persistent SSL Markers / Trailer / Resolver ---\n");
                 for (const std::string& ml : markerLines) std::fprintf(f, "%s\n", ml.c_str());
+            }
+
+            std::vector<std::string> phasedLines;
+            ReadLivePhasedBuildings(g_sslCache.poolBase, g_sslCache.gameSessionObj, markerDiag,
+                                    &phasedLines);
+            if (!phasedLines.empty()) {
+                std::fprintf(f, "\n");
+                for (const std::string& pl : phasedLines) std::fprintf(f, "%s\n", pl.c_str());
             }
         }
 

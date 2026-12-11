@@ -193,6 +193,15 @@ uint64_t ComputeSaveFingerprint(const SaveState& s) {
         ltlSum += th;
     }
     h = HashU64(HashU64(h, ltlXor), ltlSum);
+    h = HashU64(h, s.livePhasedBuildings.size());
+    uint64_t pbXor = 0, pbSum = 0;
+    for (const auto& [tag, st] : s.livePhasedBuildings) {
+        uint64_t ph = HashStr(1469598103934665603ULL, tag);
+        ph = HashStr(ph, st);
+        pbXor ^= ph;
+        pbSum += ph;
+    }
+    h = HashU64(HashU64(h, pbXor), pbSum);
     return h;
 }
 

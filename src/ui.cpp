@@ -633,8 +633,11 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
         ImVec2 p1;
         float len;
     };
-    std::vector<ClippedSeg> segs;
-    segs.reserve(worldPts.size() - 1);
+    static std::vector<ClippedSeg> segs;
+    segs.clear();
+    if (segs.capacity() < worldPts.size()) {
+        segs.reserve(worldPts.size());
+    }
 
     ImVec2 prev = WorldToMap(worldPts[0].x - camX, worldPts[0].z - camZ, c, s, mpp, mirrorX, center);
     for (size_t i = 1; i < worldPts.size(); ++i) {
@@ -686,17 +689,50 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
         return true;
     }
 
+    const float now = static_cast<float>(ImGui::GetTime());
+    const float breathe = 0.5f + 0.5f * std::sin(now * 3.1f);
+    const float haloAlpha = 0.18f + 0.14f * breathe;
+    const float haloWidth = thickness + 3.8f + 1.4f * breathe;
+
     for (const ClippedSeg& sg : segs) {
-        dl->AddLine(sg.p0, sg.p1, ScaleAlpha(col, 0.26f), thickness + 4.0f);
+        dl->AddLine(sg.p0, sg.p1, ScaleAlpha(col, haloAlpha), haloWidth);
         dl->AddLine(sg.p0, sg.p1, IM_COL32(6, 10, 16, 200), thickness + 2.2f);
     }
-    float nextChevAt = 24.0f;
+
+    // Subtle animated forward-gliding highlight & softly drifting chevrons along active leg
+    constexpr float kPulsePeriod = 135.0f;
+    constexpr float kPulseLen = 34.0f;
+    const float pulsePhase = std::fmod(now * 58.0f, kPulsePeriod);
+    const ImU32 pulseCol = IM_COL32(236, 250, 255, static_cast<int>(130.0f + 75.0f * breathe));
+
+    constexpr float kChevSpacing = 56.0f;
+    float nextChevAt = 14.0f + std::fmod(now * 22.0f, kChevSpacing);
     float accumPx = 0.0f;
     for (const ClippedSeg& sg : segs) {
         dl->AddLine(sg.p0, sg.p1, col, thickness);
+        const float ux = (sg.p1.x - sg.p0.x) / sg.len;
+        const float uy = (sg.p1.y - sg.p0.y) / sg.len;
+
+        // Gliding luminous energy dash every kPulsePeriod px along route
+        float pCursor = 0.0f;
+        while (pCursor < sg.len) {
+            const float distAlong = accumPx + pCursor;
+            float inWave = std::fmod(distAlong - pulsePhase, kPulsePeriod);
+            if (inWave < 0.0f) inWave += kPulsePeriod;
+            const float rem = sg.len - pCursor;
+            if (inWave < kPulseLen) {
+                const float span = std::min(rem, kPulseLen - inWave);
+                const ImVec2 h0(sg.p0.x + ux * pCursor, sg.p0.y + uy * pCursor);
+                const ImVec2 h1(sg.p0.x + ux * (pCursor + span),
+                                sg.p0.y + uy * (pCursor + span));
+                dl->AddLine(h0, h1, pulseCol, thickness + 0.9f);
+                pCursor += span;
+            } else {
+                pCursor += std::min(rem, kPulsePeriod - inWave);
+            }
+        }
+
         if (withChevrons) {
-            const float ux = (sg.p1.x - sg.p0.x) / sg.len;
-            const float uy = (sg.p1.y - sg.p0.y) / sg.len;
             const float px = -uy;
             const float py = ux;
             while (accumPx + sg.len >= nextChevAt) {
@@ -708,10 +744,10 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
                 dl->AddLine(rWing, tip, IM_COL32(6, 10, 16, 210), 3.0f);
                 dl->AddLine(lWing, tip, col, 1.8f);
                 dl->AddLine(rWing, tip, col, 1.8f);
-                nextChevAt += 56.0f;
+                nextChevAt += kChevSpacing;
             }
-            accumPx += sg.len;
         }
+        accumPx += sg.len;
     }
     return true;
 }
@@ -915,25 +951,42 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             prevP = curP;
         }
 
-        if (logi.route.hasRoadDetour && level.roadGrid && level.roadGrid->loaded()) {
-            std::set<std::string> labeledBlockers;
-            for (const RoadBlocker& rb : level.roadGrid->blockers()) {
-                if (!rb.questId.empty() && save.finished.count(rb.questId)) continue;
-                const ImVec2 bp =
-                    WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
-                if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
-                DrawShape(dl, bp, 5.8f * cfg.markerScale, kColWarn, MarkerShape::Diamond);
-                dl->AddLine(ImVec2(bp.x - 4.0f, bp.y - 4.0f), ImVec2(bp.x + 4.0f, bp.y + 4.0f),
-                            kColDanger, 2.0f);
-                dl->AddLine(ImVec2(bp.x + 4.0f, bp.y - 4.0f), ImVec2(bp.x - 4.0f, bp.y + 4.0f),
-                            kColDanger, 2.0f);
-                if (cfg.showMinimapLabels && !rb.questId.empty() &&
-                    labeledBlockers.insert(rb.questId).second) {
-                    const Quest* bq = level.FindQuest(rb.questId);
-                    const std::string bTitle =
-                        strings.QuestName(rb.questId, bq ? bq->name : std::string{});
-                    labels.push_back(
-                        MicroLabel{bp, "OUT: " + Shorten(bTitle, 14), kColWarn, 106});
+        if (level.roadGrid && level.roadGrid->loaded()) {
+            const uint64_t activeBlockerMask = logi.activeBlockerMask;
+            const auto& blockers = level.roadGrid->blockers();
+            if (logi.route.hasRoadDetour) {
+                std::set<std::string> labeledBlockers;
+                for (size_t bi = 0; bi < blockers.size(); ++bi) {
+                    if (bi < 64 && (activeBlockerMask & (uint64_t(1) << bi)) == 0) continue;
+                    const RoadBlocker& rb = blockers[bi];
+                    const ImVec2 bp =
+                        WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
+                    if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
+                    DrawShape(dl, bp, 5.8f * cfg.markerScale, kColWarn, MarkerShape::Diamond);
+                    dl->AddLine(ImVec2(bp.x - 4.0f, bp.y - 4.0f), ImVec2(bp.x + 4.0f, bp.y + 4.0f),
+                                kColDanger, 2.0f);
+                    dl->AddLine(ImVec2(bp.x + 4.0f, bp.y - 4.0f), ImVec2(bp.x - 4.0f, bp.y + 4.0f),
+                                kColDanger, 2.0f);
+                    if (cfg.showMinimapLabels && !rb.questId.empty() &&
+                        labeledBlockers.insert(rb.questId).second) {
+                        const Quest* bq = level.FindQuest(rb.questId);
+                        const std::string bTitle =
+                            strings.QuestName(rb.questId, bq ? bq->name : std::string{});
+                        labels.push_back(
+                            MicroLabel{bp, "OUT: " + Shorten(bTitle, 14), kColWarn, 106});
+                    }
+                }
+            }
+            if (logi.route.crossedBuiltBridge) {
+                const uint64_t builtMask = logi.builtBlockerMask;
+                for (size_t bi = 0; bi < blockers.size() && bi < 64; ++bi) {
+                    if ((builtMask & (uint64_t(1) << bi)) == 0) continue;
+                    const RoadBlocker& rb = blockers[bi];
+                    const ImVec2 bp =
+                        WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
+                    if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
+                    DrawShape(dl, bp, 4.6f * cfg.markerScale, IM_COL32(36, 206, 140, 230),
+                              MarkerShape::Diamond);
                 }
             }
         }
@@ -987,9 +1040,9 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         if (!VisibleInMap(p, center, half, useCircle, -4.0f)) continue;
 
         const ImU32 color = ZoneColor(z, cfg);
-        const bool giver = (!z.task.empty() && cfg.showTaskGiver && !save.finished.count(z.task)) ||
-                           (!z.contract.empty() && cfg.showContractGiver &&
-                            !save.finished.count(z.contract));
+        const bool giver =
+            (!z.task.empty() && cfg.showTaskGiver && !save.HasFinishedQuest(z.task)) ||
+            (!z.contract.empty() && cfg.showContractGiver && !save.HasFinishedQuest(z.contract));
         if (color == 0 && !giver) continue;
 
         float fade = isFullMap ? 0.90f
@@ -1133,24 +1186,20 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
-    if (logi.route.lowFuelForRoute && logi.nearestFuelDist < 1e29f) {
-        const Zone* bestFuel = nullptr;
-        float bestFd = 1e30f;
-        for (const Zone& z : level.zones) {
-            if (!HasType(z, "fuel") && !HasType(z, "refuel")) continue;
-            const float d = std::hypot(z.x - gs.position.x, z.z - gs.position.z);
-            if (d < bestFd) {
-                bestFd = d;
-                bestFuel = &z;
+    const bool tankLow =
+        gs.fuelValid && gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.25f;
+    if (logi.hasNearestFuel && (logi.route.lowFuelForRoute || tankLow)) {
+        const ImVec2 fp = WorldToMap(logi.nearestFuelX - camX, logi.nearestFuelZ - camZ, c, s, mpp,
+                                     mirrorX, center);
+        if (!VisibleInMap(fp, center, half, useCircle, -4.0f)) {
+            DrawEdgeChevron(dl, center, fp, half, useCircle, kColFuelYellow);
+        } else {
+            if (logi.nearestFuelIsTrailer) {
+                DrawIconFuelDrop(dl, fp, 4.6f * cfg.markerScale, kColFuelYellow);
             }
-        }
-        if (bestFuel) {
-            const ImVec2 fp = WorldToMap(bestFuel->x - camX, bestFuel->z - camZ, c, s, mpp, mirrorX,
-                                         center);
-            if (!VisibleInMap(fp, center, half, useCircle, -4.0f)) {
-                DrawEdgeChevron(dl, center, fp, half, useCircle, kColFuelYellow);
-            } else if (cfg.showMinimapLabels) {
-                labels.push_back(MicroLabel{fp, "Fuel " + FormatDistCompact(bestFd, metric),
+            if (cfg.showMinimapLabels) {
+                const std::string tag = logi.nearestFuelIsTrailer ? "Fuel Trl " : "Fuel ";
+                labels.push_back(MicroLabel{fp, tag + FormatDistCompact(logi.nearestFuelDist, metric),
                                             kColFuelYellow, 105});
             }
         }
@@ -1518,11 +1567,16 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
 
             char fBuf[24];
             if (metric) {
-                if (gs.fuelRangeKm > 0.0f) std::snprintf(fBuf, sizeof(fBuf), "%.0fkm", gs.fuelRangeKm);
-                else std::snprintf(fBuf, sizeof(fBuf), "%.0fL", gs.fuelCur);
+                if (gs.fuelRangeKm > 0.0f) {
+                    std::snprintf(fBuf, sizeof(fBuf),
+                                  gs.fuelRangeKm < 10.0f ? "%.1fkm" : "%.0fkm", gs.fuelRangeKm);
+                } else {
+                    std::snprintf(fBuf, sizeof(fBuf), "%.0fL", gs.fuelCur);
+                }
             } else {
                 if (gs.fuelRangeKm > 0.0f) {
-                    std::snprintf(fBuf, sizeof(fBuf), "%.0fmi", gs.fuelRangeKm * 0.621371f);
+                    const float mi = gs.fuelRangeKm * 0.621371f;
+                    std::snprintf(fBuf, sizeof(fBuf), mi < 10.0f ? "%.1fmi" : "%.0fmi", mi);
                 } else {
                     std::snprintf(fBuf, sizeof(fBuf), "%.0fg", gs.fuelCur * 0.264172f);
                 }
@@ -1727,28 +1781,15 @@ void DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState&
             return std::clamp(rawX, cx - halfW + 18.0f * uiScale, cx + halfW - 18.0f * uiScale);
         };
 
-        if (level && level->loaded && logi.nearestFuelDist < 1e29f) {
-            const Zone* bestFuel = nullptr;
-            float bestFd = 1e30f;
-            for (const Zone& z : level->zones) {
-                if (!HasType(z, "fuel") && !HasType(z, "refuel")) continue;
-                const float d = std::hypot(z.x - gs.position.x, z.z - gs.position.z);
-                if (d < bestFd) {
-                    bestFd = d;
-                    bestFuel = &z;
-                }
-            }
-            if (bestFuel) {
-                const float fRel = RelativeBearingRad(gs, cfg, bestFuel->x - gs.position.x,
-                                                      bestFuel->z - gs.position.z);
-                const float fx = clampTapeX(bearingToX(fRel));
-                const bool fuelWarn = logi.route.lowFuelForRoute ||
-                                      (gs.fuelValid && gs.fuelMax > 1.0f &&
-                                       gs.fuelCur / gs.fuelMax < 0.25f);
-                if (fuelWarn || std::fabs(fRel) <= kFovHalfRad * 0.90f) {
-                    DrawIconFuelDrop(dl, ImVec2(fx, baseY - 5.5f), fuelWarn ? 4.8f : 3.6f,
-                                     fuelWarn ? kColDanger : ScaleAlpha(kColFuelYellow, 0.72f));
-                }
+        if (logi.hasNearestFuel) {
+            const float fRel = logi.nearestFuelAngle;
+            const float fx = clampTapeX(bearingToX(fRel));
+            const bool fuelWarn = logi.route.lowFuelForRoute ||
+                                  (gs.fuelValid && gs.fuelMax > 1.0f &&
+                                   gs.fuelCur / gs.fuelMax < 0.25f);
+            if (fuelWarn || std::fabs(fRel) <= kFovHalfRad * 0.90f) {
+                DrawIconFuelDrop(dl, ImVec2(fx, baseY - 5.5f), fuelWarn ? 4.8f : 3.6f,
+                                 fuelWarn ? kColDanger : ScaleAlpha(kColFuelYellow, 0.72f));
             }
         }
 
@@ -2076,10 +2117,13 @@ void DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState&
         }
         if (logi.route.lowFuelForRoute) {
             std::string fmsg = "LOW FUEL FOR ROUTE";
-            if (logi.nearestFuelDist < 1e29f) {
-                fmsg += " · Fuel " + FormatDistCompact(logi.nearestFuelDist, metric);
+            if (logi.hasNearestFuel) {
+                const std::string src = logi.nearestFuelLabel.empty()
+                                            ? std::string("Fuel")
+                                            : Shorten(logi.nearestFuelLabel, 18);
+                fmsg += " · " + src + " " + FormatDistCompact(logi.nearestFuelDist, metric);
             }
-            drawAlertPill(fmsg, kColDanger, false, 0.0f);
+            drawAlertPill(fmsg, kColDanger, logi.hasNearestFuel, logi.nearestFuelAngle);
         }
         if (logi.tracked.readyNow) {
             const std::string dest = logi.tracked.readyZoneName.empty()
@@ -3058,9 +3102,10 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
         float rightW = 0.0f;
         std::string rightTxt;
         if (v.distMeters < 1e29f) rightTxt = FormatDist(v.distMeters, save.metricSystem);
-        if (v.fuelLitres > 0.0f) {
+        if (HasFuelTankDisplay(v)) {
             if (!rightTxt.empty()) rightTxt += "  ";
-            rightTxt += std::to_string(static_cast<int>(v.fuelLitres)) + " L";
+            const int pct = std::clamp(static_cast<int>(std::lround(v.fuelLitres)), 1, 100);
+            rightTxt += std::to_string(pct) + "% fuel";
         }
         if (!rightTxt.empty()) {
             const ImVec2 rs = fSmall->CalcTextSizeA(szSmall, 200.0f, 0.0f, rightTxt.c_str());
@@ -3509,7 +3554,7 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
         for (auto it = planner->selectedKeys.begin(); it != planner->selectedKeys.end();) {
             const size_t nl = it->find('\n');
             const std::string qid = (nl == std::string::npos) ? *it : it->substr(0, nl);
-            if (!qid.empty() && save.finished.count(qid)) {
+            if (!qid.empty() && save.HasFinishedQuest(qid)) {
                 it = planner->selectedKeys.erase(it);
                 ++planner->revision;
             } else {

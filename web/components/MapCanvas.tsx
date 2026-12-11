@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ZoomIn, ZoomOut, Maximize2, Layers, Truck, AlertTriangle, Navigation } from 'lucide-react';
 import type {
   LevelDetailResponse,
@@ -14,6 +14,7 @@ import {
   ZONE_COLORS,
   ZONE_LABELS,
 } from '../lib/api';
+import { createNormalizedQuestSet, isQuestIdInSet } from '../lib/missionLifecycle';
 
 export interface RouteEndpoint {
   x: number;
@@ -26,6 +27,19 @@ export interface SelectedFeature {
   zone?: ZoneEntry;
   vehicle?: WorldVehicle;
   blocker?: RoadBlockerInfo;
+}
+
+function featureToRouteEndpoint(feature: SelectedFeature): RouteEndpoint | null {
+  if (feature.kind === 'zone' && feature.zone) {
+    return { x: feature.zone.x, z: feature.zone.z, label: feature.zone.displayName };
+  }
+  if (feature.kind === 'vehicle' && feature.vehicle) {
+    return { x: feature.vehicle.x, z: feature.vehicle.z, label: feature.vehicle.displayName };
+  }
+  if (feature.kind === 'blocker' && feature.blocker) {
+    return { x: feature.blocker.x, z: feature.blocker.z, label: feature.blocker.questName };
+  }
+  return null;
 }
 
 interface MapCanvasProps {
@@ -45,6 +59,142 @@ interface MapCanvasProps {
   onMapPickPoint: (pt: RouteEndpoint) => void;
 }
 
+interface HoverInfo {
+  title: string;
+  subtitle: string;
+  wx: number;
+  wz: number;
+}
+
+function drawEndpointPin(
+  ctx: CanvasRenderingContext2D,
+  p: { x: number; y: number },
+  tag: string,
+  fill: string,
+) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 9.5, 0, Math.PI * 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.strokeStyle = '#080D1A';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#080D1A';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(tag, p.x, p.y + 0.5);
+  ctx.restore();
+}
+
+function drawRouteOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  dpr: number,
+  pts: Array<{ x: number; y: number }>,
+  crossedBuilt: boolean,
+  timeSec: number,
+  animated: boolean,
+  startScreen: { x: number; y: number } | null,
+  goalScreen: { x: number; y: number } | null,
+) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  if (pts.length >= 2) {
+    const breathe = animated ? 0.5 + 0.5 * Math.sin(timeSec * 3.1) : 0.45;
+    const primaryColor = crossedBuilt ? '#2DD4BF' : '#38BDF8';
+    const glowColor = crossedBuilt
+      ? `rgba(16, 185, 129, ${(0.22 + 0.18 * breathe).toFixed(3)})`
+      : `rgba(56, 189, 248, ${(0.20 + 0.17 * breathe).toFixed(3)})`;
+    const pulseColor = crossedBuilt
+      ? `rgba(204, 251, 241, ${(0.58 + 0.30 * breathe).toFixed(3)})`
+      : `rgba(224, 242, 254, ${(0.56 + 0.30 * breathe).toFixed(3)})`;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const tracePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+    };
+
+    // Subtle pulsing outer aura
+    ctx.strokeStyle = glowColor;
+    ctx.lineWidth = 8.5 + 3.2 * breathe;
+    tracePath();
+    ctx.stroke();
+
+    // Dark outer casing for crisp legibility on bright or dark terrain
+    ctx.strokeStyle = 'rgba(8, 13, 26, 0.92)';
+    ctx.lineWidth = 5.6;
+    tracePath();
+    ctx.stroke();
+
+    // Primary route stroke
+    ctx.strokeStyle = primaryColor;
+    ctx.lineWidth = 2.9;
+    tracePath();
+    ctx.stroke();
+
+    // Flowing luminous highlight dashes gliding forward along the route
+    if (animated) {
+      const pulsePeriod = 128;
+      const pulseDash = 30;
+      ctx.save();
+      ctx.setLineDash([pulseDash, pulsePeriod - pulseDash]);
+      ctx.lineDashOffset = -((timeSec * 64) % pulsePeriod);
+      ctx.strokeStyle = pulseColor;
+      ctx.lineWidth = 2.4;
+      tracePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Gently flowing directional chevrons along path
+    const step = 68;
+    const phaseOffset = animated ? (timeSec * 24) % step : 18;
+    let accum = 0;
+    let nextChevAt = 16 + phaseOffset;
+    ctx.strokeStyle = crossedBuilt ? '#CCFBF1' : '#E0F2FE';
+    ctx.lineWidth = 1.65;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      if (segLen < 1) continue;
+      const ux = (b.x - a.x) / segLen;
+      const uy = (b.y - a.y) / segLen;
+      const px = -uy;
+      const py = ux;
+      while (accum + segLen >= nextChevAt) {
+        const local = nextChevAt - accum;
+        const tx = a.x + ux * local;
+        const ty = a.y + uy * local;
+        ctx.beginPath();
+        ctx.moveTo(tx - ux * 5.5 + px * 4, ty - uy * 5.5 + py * 4);
+        ctx.lineTo(tx, ty);
+        ctx.lineTo(tx - ux * 5.5 - px * 4, ty - uy * 5.5 - py * 4);
+        ctx.stroke();
+        nextChevAt += step;
+      }
+      accum += segLen;
+    }
+
+    ctx.restore();
+  }
+
+  // Always render A/B endpoint pins crisply ON TOP of the route stroke
+  if (startScreen) drawEndpointPin(ctx, startScreen, 'A', '#10B981');
+  if (goalScreen) drawEndpointPin(ctx, goalScreen, 'B', '#F59E0B');
+}
+
 export function MapCanvas({
   level,
   roadMask,
@@ -62,7 +212,8 @@ export function MapCanvas({
   onMapPickPoint,
 }: MapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const routeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [size, setSize] = useState({ width: 800, height: 600 });
   const [zoom, setZoom] = useState(1);
@@ -75,12 +226,10 @@ export function MapCanvas({
   const [showBlockers, setShowBlockers] = useState(true);
   const [showZones, setShowZones] = useState(true);
 
-  const [hoverInfo, setHoverInfo] = useState<{
-    title: string;
-    subtitle: string;
-    wx: number;
-    wz: number;
-  } | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
+
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverPosRef = useRef<{ sx: number; sy: number } | null>(null);
 
   const dragRef = useRef<{
     active: boolean;
@@ -90,6 +239,15 @@ export function MapCanvas({
     origPanX: number;
     origPanY: number;
   }>({ active: false, moved: false, startClientX: 0, startClientY: 0, origPanX: 0, origPanY: 0 });
+
+  const avoidedBlockerSet = useMemo(
+    () => createNormalizedQuestSet(route?.avoidedBlockers ?? []),
+    [route?.avoidedBlockers],
+  );
+  const crossedBuiltBlockerSet = useMemo(
+    () => createNormalizedQuestSet(route?.crossedBuiltBlockers ?? []),
+    [route?.crossedBuiltBlockers],
+  );
 
   // Reset pan/zoom when switching levels
   useEffect(() => {
@@ -137,19 +295,16 @@ export function MapCanvas({
       const tier = roadMask.data[i];
       const o = i * 4;
       if (tier === 3) {
-        // Paved / primary road
         px[o] = 56;
         px[o + 1] = 189;
         px[o + 2] = 248;
         px[o + 3] = 185;
       } else if (tier === 2) {
-        // Dirt / trail
         px[o] = 245;
         px[o + 1] = 158;
         px[o + 2] = 11;
         px[o + 3] = 115;
       } else if (tier === 0) {
-        // Water / impassable tint
         px[o] = 15;
         px[o + 1] = 23;
         px[o + 2] = 42;
@@ -162,15 +317,17 @@ export function MapCanvas({
     return off;
   }, [roadMask]);
 
-  // ResizeObserver for crisp HiDPI canvas
+  // ResizeObserver for crisp HiDPI canvases
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const update = () => {
       const rect = el.getBoundingClientRect();
-      setSize({
-        width: Math.max(320, Math.floor(rect.width)),
-        height: Math.max(320, Math.floor(rect.height)),
+      setSize((prev) => {
+        const w = Math.max(320, Math.floor(rect.width));
+        const h = Math.max(320, Math.floor(rect.height));
+        if (prev.width === w && prev.height === h) return prev;
+        return { width: w, height: h };
       });
     };
     update();
@@ -178,6 +335,21 @@ export function MapCanvas({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Resize backing stores ONLY when viewport dimensions change (avoid reallocating per frame)
+  useEffect(() => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.floor(size.width * dpr);
+    const targetH = Math.floor(size.height * dpr);
+    if (baseCanvasRef.current) {
+      if (baseCanvasRef.current.width !== targetW) baseCanvasRef.current.width = targetW;
+      if (baseCanvasRef.current.height !== targetH) baseCanvasRef.current.height = targetH;
+    }
+    if (routeCanvasRef.current) {
+      if (routeCanvasRef.current.width !== targetW) routeCanvasRef.current.width = targetW;
+      if (routeCanvasRef.current.height !== targetH) routeCanvasRef.current.height = targetH;
+    }
+  }, [size]);
 
   // Visible curated zones (avoid cluttering with invisible trigger volumes)
   const visibleZones = useMemo(() => {
@@ -192,8 +364,8 @@ export function MapCanvas({
     });
   }, [level.zones, highlightedZoneId]);
 
-  // World <-> Screen projection helpers
-  const getProjection = () => {
+  // Memoized World <-> Screen projection helpers
+  const projection = useMemo(() => {
     const pad = 24;
     const baseScale = Math.min(
       (size.width - pad * 2) / Math.max(1, level.mapX),
@@ -218,15 +390,19 @@ export function MapCanvas({
       height: level.mapZ * scale,
     };
     return { scale, worldToScreen, screenToWorld, mapRect };
-  };
+  }, [size.width, size.height, level.mapX, level.mapZ, zoom, pan.x, pan.y]);
 
-  // Draw canvas frame
+  // Pre-project route points for zero-allocation rAF rendering
+  const screenRoutePoints = useMemo(() => {
+    if (!route || !route.valid || route.points.length < 2) return [];
+    return route.points.map((pt: RoutePoint) => projection.worldToScreen(pt.x, pt.z));
+  }, [route, projection]);
+
+  // Draw static base map layer (map PNG, grid, RNAV overlay, blockers, vehicles, zones, A/B pins)
   useEffect(() => {
-    const canvas = canvasRef.current;
+    const canvas = baseCanvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(size.width * dpr);
-    canvas.height = Math.floor(size.height * dpr);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -234,27 +410,23 @@ export function MapCanvas({
     ctx.fillStyle = '#080D1A';
     ctx.fillRect(0, 0, size.width, size.height);
 
-    const { scale, worldToScreen, mapRect } = getProjection();
+    const { scale, worldToScreen, mapRect } = projection;
 
-    // Draw subtle coordinate grid outside/behind map
     ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
     ctx.lineWidth = 1;
     const gridStepWorld = 200;
     const halfX = level.mapX * 0.5;
     const halfZ = level.mapZ * 0.5;
 
-    // Map border backdrop
     ctx.fillStyle = '#0F172A';
     ctx.fillRect(mapRect.left, mapRect.top, mapRect.width, mapRect.height);
 
     if (imageEl) {
       ctx.drawImage(imageEl, mapRect.left, mapRect.top, mapRect.width, mapRect.height);
-      // Slight tactical darkening wash so markers & route line read cleanly
       ctx.fillStyle = 'rgba(8, 13, 26, 0.24)';
       ctx.fillRect(mapRect.left, mapRect.top, mapRect.width, mapRect.height);
     }
 
-    // Subtle 200m tactical grid overlay inside map bounds
     ctx.save();
     ctx.beginPath();
     ctx.rect(mapRect.left, mapRect.top, mapRect.width, mapRect.height);
@@ -275,7 +447,6 @@ export function MapCanvas({
       ctx.stroke();
     }
 
-    // Optional .rnav road network overlay
     if (showRoadOverlay && roadMaskCanvas) {
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(roadMaskCanvas, mapRect.left, mapRect.top, mapRect.width, mapRect.height);
@@ -283,7 +454,6 @@ export function MapCanvas({
     }
     ctx.restore();
 
-    // Crisp map perimeter frame
     ctx.strokeStyle = '#334155';
     ctx.lineWidth = 1;
     ctx.strokeRect(mapRect.left, mapRect.top, mapRect.width, mapRect.height);
@@ -293,23 +463,37 @@ export function MapCanvas({
       for (const rb of level.rnav.blockers) {
         const p = worldToScreen(rb.x, rb.z);
         const radPx = Math.max(8, rb.radius * scale);
-        const isRepaired = finishedQuests.has(rb.questId);
+        const isRepaired = isQuestIdInSet(rb.questId, finishedQuests);
+        const isCrossedBuilt = isRepaired && isQuestIdInSet(rb.questId, crossedBuiltBlockerSet);
+        const isAvoided = !isRepaired && isQuestIdInSet(rb.questId, avoidedBlockerSet);
         const isSelected =
           selectedFeature?.kind === 'blocker' && selectedFeature.blocker?.index === rb.index;
 
         ctx.save();
         ctx.beginPath();
         ctx.arc(p.x, p.y, radPx, 0, Math.PI * 2);
-        ctx.fillStyle = isRepaired ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.18)';
+        ctx.fillStyle = isCrossedBuilt
+          ? 'rgba(16, 185, 129, 0.24)'
+          : isRepaired
+            ? 'rgba(16, 185, 129, 0.13)'
+            : isAvoided
+              ? 'rgba(245, 158, 11, 0.24)'
+              : 'rgba(239, 68, 68, 0.18)';
         ctx.fill();
-        ctx.setLineDash(isRepaired ? [4, 3] : [3, 3]);
-        ctx.strokeStyle = isRepaired ? '#10B981' : '#EF4444';
-        ctx.lineWidth = isSelected ? 2.2 : 1.4;
+        ctx.setLineDash(isCrossedBuilt ? [] : isRepaired ? [4, 3] : [3, 3]);
+        ctx.strokeStyle = isCrossedBuilt
+          ? '#34D399'
+          : isRepaired
+            ? '#10B981'
+            : isAvoided
+              ? '#F59E0B'
+              : '#EF4444';
+        ctx.lineWidth = isSelected || isCrossedBuilt || isAvoided ? 2.2 : 1.4;
         ctx.stroke();
         ctx.setLineDash([]);
 
         // Center diamond
-        ctx.fillStyle = isRepaired ? '#10B981' : '#EF4444';
+        ctx.fillStyle = isRepaired ? '#10B981' : isAvoided ? '#F59E0B' : '#EF4444';
         ctx.strokeStyle = '#080D1A';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
@@ -320,6 +504,33 @@ export function MapCanvas({
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
+
+        // Compact badge offset cleanly above bridge ring so route line never cuts through text
+        if (isCrossedBuilt || isAvoided || isSelected) {
+          ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+          const badge = isCrossedBuilt
+            ? `BUILT: ${rb.questName}`
+            : isAvoided
+              ? `DETOUR: ${rb.questName}`
+              : rb.questName;
+          const shortBadge = badge.length > 26 ? `${badge.slice(0, 24)}…` : badge;
+          const tw = ctx.measureText(shortBadge).width;
+          const boxW = tw + 10;
+          const boxH = 16;
+          const lx = Math.max(8, Math.min(size.width - boxW - 8, p.x - boxW * 0.5));
+          const ly = Math.max(22, p.y - radPx - 10);
+          ctx.fillStyle = 'rgba(11, 17, 32, 0.94)';
+          ctx.fillRect(lx, ly - 12, boxW, boxH);
+          ctx.strokeStyle = isCrossedBuilt
+            ? 'rgba(52, 211, 153, 0.65)'
+            : isAvoided
+              ? 'rgba(245, 158, 11, 0.7)'
+              : 'rgba(148, 163, 184, 0.5)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(lx, ly - 12, boxW, boxH);
+          ctx.fillStyle = isCrossedBuilt ? '#6EE7B7' : isAvoided ? '#FCD34D' : '#E2E8F0';
+          ctx.fillText(shortBadge, lx + 5, ly);
+        }
         ctx.restore();
       }
     }
@@ -383,7 +594,6 @@ export function MapCanvas({
         ctx.lineWidth = 1.6;
         ctx.stroke();
 
-        // Compact labels for major POIs or when zoomed in (flip left near right canvas edge)
         if (zoom >= 1.35 || cat === 'garage' || cat === 'gateway' || isSelected || isHighlighted) {
           ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
           const text = z.displayName.length > 22 ? `${z.displayName.slice(0, 20)}…` : z.displayName;
@@ -405,8 +615,8 @@ export function MapCanvas({
       const gp = worldToScreen(goalPoint.x, goalPoint.z);
       ctx.save();
       ctx.setLineDash([5, 5]);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.lineWidth = 1.3;
       ctx.beginPath();
       ctx.moveTo(sp.x, sp.y);
       ctx.lineTo(gp.x, gp.y);
@@ -414,84 +624,11 @@ export function MapCanvas({
       ctx.restore();
     }
 
-    // Draw real .rnav road-following route polyline
-    if (route && route.valid && route.points.length >= 2) {
-      const pts = route.points.map((pt: RoutePoint) => worldToScreen(pt.x, pt.z));
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      // Dark outer casing for crisp legibility on any map terrain
-      ctx.strokeStyle = 'rgba(8, 13, 26, 0.9)';
-      ctx.lineWidth = 5.5;
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.stroke();
-
-      // Primary route stroke
-      ctx.strokeStyle = '#38BDF8';
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.stroke();
-
-      // Direction chevrons every ~65px along path
-      let accum = 0;
-      const step = 68;
-      ctx.strokeStyle = '#E0F2FE';
-      ctx.lineWidth = 1.6;
-      for (let i = 1; i < pts.length; i++) {
-        const a = pts[i - 1];
-        const b = pts[i];
-        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
-        if (segLen < 1) continue;
-        const ux = (b.x - a.x) / segLen;
-        const uy = (b.y - a.y) / segLen;
-        const px = -uy;
-        const py = ux;
-        let d = step - accum;
-        while (d < segLen) {
-          const tx = a.x + ux * d;
-          const ty = a.y + uy * d;
-          ctx.beginPath();
-          ctx.moveTo(tx - ux * 5.5 + px * 4, ty - uy * 5.5 + py * 4);
-          ctx.lineTo(tx, ty);
-          ctx.lineTo(tx - ux * 5.5 - px * 4, ty - uy * 5.5 - py * 4);
-          ctx.stroke();
-          d += step;
-        }
-        accum = (accum + segLen) % step;
-      }
-      ctx.restore();
-    }
-
-    // Draw Start (A) and Goal (B) pins
-    const drawEndpoint = (pt: RouteEndpoint, tag: string, fill: string) => {
-      const p = worldToScreen(pt.x, pt.z);
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 9.5, 0, Math.PI * 2);
-      ctx.fillStyle = fill;
-      ctx.fill();
-      ctx.strokeStyle = '#080D1A';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.font = '700 10px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#080D1A';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(tag, p.x, p.y + 0.5);
-      ctx.restore();
-    };
-
-    if (startPoint) drawEndpoint(startPoint, 'A', '#10B981');
-    if (goalPoint) drawEndpoint(goalPoint, 'B', '#F59E0B');
+    // Straight-line baseline sits on base canvas; A/B pins render on top of routeCanvasRef
   }, [
     size,
     zoom,
-    pan,
+    projection,
     imageEl,
     level,
     visibleZones,
@@ -501,53 +638,142 @@ export function MapCanvas({
     showBlockers,
     showZones,
     finishedQuests,
+    avoidedBlockerSet,
+    crossedBuiltBlockerSet,
     selectedFeature,
     highlightedZoneId,
     startPoint,
     goalPoint,
-    route,
   ]);
 
-  const hitTest = (sx: number, sy: number): SelectedFeature | null => {
-    const { worldToScreen } = getProjection();
-    let bestDist = 14;
-    let best: SelectedFeature | null = null;
+  // Dedicated animated pulsing route + crisp top-layer A/B pins overlay canvas
+  useEffect(() => {
+    const canvas = routeCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    if (showBlockers) {
-      for (const rb of level.rnav.blockers) {
-        const p = worldToScreen(rb.x, rb.z);
-        const d = Math.hypot(p.x - sx, p.y - sy);
-        if (d < bestDist) {
-          bestDist = d;
-          best = { kind: 'blocker', blocker: rb };
-        }
-      }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const crossedBuilt = (route?.crossedBuiltBlockers?.length ?? 0) > 0;
+    const startScreen = startPoint ? projection.worldToScreen(startPoint.x, startPoint.z) : null;
+    const goalScreen = goalPoint ? projection.worldToScreen(goalPoint.x, goalPoint.z) : null;
+
+    if (screenRoutePoints.length < 2) {
+      drawRouteOverlay(
+        ctx,
+        size.width,
+        size.height,
+        dpr,
+        [],
+        crossedBuilt,
+        0,
+        false,
+        startScreen,
+        goalScreen,
+      );
+      return;
     }
 
-    if (showZones) {
-      for (const z of visibleZones) {
-        const p = worldToScreen(z.x, z.z);
-        const d = Math.hypot(p.x - sx, p.y - sy);
-        if (d < bestDist) {
-          bestDist = d;
-          best = { kind: 'zone', zone: z };
-        }
-      }
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReducedMotion) {
+      drawRouteOverlay(
+        ctx,
+        size.width,
+        size.height,
+        dpr,
+        screenRoutePoints,
+        crossedBuilt,
+        0,
+        false,
+        startScreen,
+        goalScreen,
+      );
+      return;
     }
 
-    if (showVehicles) {
-      for (const v of level.vehicles) {
-        const p = worldToScreen(v.x, v.z);
-        const d = Math.hypot(p.x - sx, p.y - sy);
-        if (d < bestDist) {
-          bestDist = d;
-          best = { kind: 'vehicle', vehicle: v };
+    let rafId = 0;
+    const renderFrame = (nowMs: number) => {
+      drawRouteOverlay(
+        ctx,
+        size.width,
+        size.height,
+        dpr,
+        screenRoutePoints,
+        crossedBuilt,
+        nowMs * 0.001,
+        true,
+        startScreen,
+        goalScreen,
+      );
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+    rafId = window.requestAnimationFrame(renderFrame);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    screenRoutePoints,
+    route?.crossedBuiltBlockers,
+    startPoint,
+    goalPoint,
+    projection,
+    size.width,
+    size.height,
+  ]);
+
+  const hitTest = useCallback(
+    (sx: number, sy: number): SelectedFeature | null => {
+      const { worldToScreen } = projection;
+      let bestDist = 14;
+      let best: SelectedFeature | null = null;
+
+      if (showBlockers) {
+        for (const rb of level.rnav.blockers) {
+          const p = worldToScreen(rb.x, rb.z);
+          const d = Math.hypot(p.x - sx, p.y - sy);
+          if (d < bestDist) {
+            bestDist = d;
+            best = { kind: 'blocker', blocker: rb };
+          }
         }
       }
-    }
 
-    return best;
-  };
+      if (showZones) {
+        for (const z of visibleZones) {
+          const p = worldToScreen(z.x, z.z);
+          const d = Math.hypot(p.x - sx, p.y - sy);
+          if (d < bestDist) {
+            bestDist = d;
+            best = { kind: 'zone', zone: z };
+          }
+        }
+      }
+
+      if (showVehicles) {
+        for (const v of level.vehicles) {
+          const p = worldToScreen(v.x, v.z);
+          const d = Math.hypot(p.x - sx, p.y - sy);
+          if (d < bestDist) {
+            bestDist = d;
+            best = { kind: 'vehicle', vehicle: v };
+          }
+        }
+      }
+
+      return best;
+    },
+    [projection, showBlockers, showZones, showVehicles, level.rnav.blockers, visibleZones, level.vehicles],
+  );
+
+  // Clean up any pending hover RAF on unmount
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        window.cancelAnimationFrame(hoverRafRef.current);
+      }
+    };
+  }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
@@ -579,41 +805,68 @@ export function MapCanvas({
       }
     }
 
-    const { screenToWorld } = getProjection();
-    const wp = screenToWorld(sx, sy);
-    const hit = hitTest(sx, sy);
-    if (hit?.kind === 'zone' && hit.zone) {
-      const cat = classifyZone(hit.zone);
-      setHoverInfo({
-        title: hit.zone.displayName,
-        subtitle: ZONE_LABELS[cat],
-        wx: hit.zone.x,
-        wz: hit.zone.z,
+    pendingHoverPosRef.current = { sx, sy };
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = window.requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const pos = pendingHoverPosRef.current;
+      if (!pos) return;
+      const { screenToWorld } = projection;
+      const wp = screenToWorld(pos.sx, pos.sy);
+      const hit = hitTest(pos.sx, pos.sy);
+
+      let next: HoverInfo | null = null;
+      if (hit?.kind === 'zone' && hit.zone) {
+        const cat = classifyZone(hit.zone);
+        next = {
+          title: hit.zone.displayName,
+          subtitle: ZONE_LABELS[cat],
+          wx: hit.zone.x,
+          wz: hit.zone.z,
+        };
+      } else if (hit?.kind === 'blocker' && hit.blocker) {
+        const isRepaired = isQuestIdInSet(hit.blocker.questId, finishedQuests);
+        next = {
+          title: hit.blocker.questName,
+          subtitle: isRepaired
+            ? isQuestIdInSet(hit.blocker.questId, crossedBuiltBlockerSet)
+              ? 'Built Bridge (Active Route Crosses)'
+              : 'Bridge / Roadblock (Built)'
+            : 'Roadblock (Blocked)',
+          wx: hit.blocker.x,
+          wz: hit.blocker.z,
+        };
+      } else if (hit?.kind === 'vehicle' && hit.vehicle) {
+        next = {
+          title: hit.vehicle.displayName,
+          subtitle: `Fuel ${Math.round(hit.vehicle.fuel)}%`,
+          wx: hit.vehicle.x,
+          wz: hit.vehicle.z,
+        };
+      } else if (Math.abs(wp.x) <= level.mapX * 0.5 && Math.abs(wp.z) <= level.mapZ * 0.5) {
+        next = {
+          title: level.name,
+          subtitle: 'Terrain',
+          wx: Math.round(wp.x),
+          wz: Math.round(wp.z),
+        };
+      }
+
+      setHoverInfo((prev) => {
+        if (prev === null && next === null) return prev;
+        if (
+          prev &&
+          next &&
+          prev.title === next.title &&
+          prev.subtitle === next.subtitle &&
+          Math.round(prev.wx) === Math.round(next.wx) &&
+          Math.round(prev.wz) === Math.round(next.wz)
+        ) {
+          return prev;
+        }
+        return next;
       });
-    } else if (hit?.kind === 'blocker' && hit.blocker) {
-      setHoverInfo({
-        title: hit.blocker.questName,
-        subtitle: finishedQuests.has(hit.blocker.questId) ? 'Bridge / Roadblock (Repaired)' : 'Roadblock (Blocked)',
-        wx: hit.blocker.x,
-        wz: hit.blocker.z,
-      });
-    } else if (hit?.kind === 'vehicle' && hit.vehicle) {
-      setHoverInfo({
-        title: hit.vehicle.displayName,
-        subtitle: `Fuel ${Math.round(hit.vehicle.fuel)}%`,
-        wx: hit.vehicle.x,
-        wz: hit.vehicle.z,
-      });
-    } else if (Math.abs(wp.x) <= level.mapX * 0.5 && Math.abs(wp.z) <= level.mapZ * 0.5) {
-      setHoverInfo({
-        title: level.name,
-        subtitle: 'Terrain',
-        wx: wp.x,
-        wz: wp.z,
-      });
-    } else {
-      setHoverInfo(null);
-    }
+    });
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -629,31 +882,20 @@ export function MapCanvas({
 
     if (hit && pickMode === 'auto') {
       onSelectFeature(hit);
-      // Shift+click on a feature also sets it as route point immediately
       if (e.shiftKey) {
-        if (hit.kind === 'zone' && hit.zone) {
-          onMapPickPoint({ x: hit.zone.x, z: hit.zone.z, label: hit.zone.displayName });
-        } else if (hit.kind === 'vehicle' && hit.vehicle) {
-          onMapPickPoint({ x: hit.vehicle.x, z: hit.vehicle.z, label: hit.vehicle.displayName });
-        } else if (hit.kind === 'blocker' && hit.blocker) {
-          onMapPickPoint({ x: hit.blocker.x, z: hit.blocker.z, label: hit.blocker.questName });
-        }
+        const endpoint = featureToRouteEndpoint(hit);
+        if (endpoint) onMapPickPoint(endpoint);
       }
       return;
     }
 
     if (hit && pickMode !== 'auto') {
-      if (hit.kind === 'zone' && hit.zone) {
-        onMapPickPoint({ x: hit.zone.x, z: hit.zone.z, label: hit.zone.displayName });
-      } else if (hit.kind === 'vehicle' && hit.vehicle) {
-        onMapPickPoint({ x: hit.vehicle.x, z: hit.vehicle.z, label: hit.vehicle.displayName });
-      } else if (hit.kind === 'blocker' && hit.blocker) {
-        onMapPickPoint({ x: hit.blocker.x, z: hit.blocker.z, label: hit.blocker.questName });
-      }
+      const endpoint = featureToRouteEndpoint(hit);
+      if (endpoint) onMapPickPoint(endpoint);
       return;
     }
 
-    const { screenToWorld } = getProjection();
+    const { screenToWorld } = projection;
     const wp = screenToWorld(sx, sy);
     if (Math.abs(wp.x) <= level.mapX * 0.5 && Math.abs(wp.z) <= level.mapZ * 0.5) {
       onMapPickPoint({
@@ -676,10 +918,11 @@ export function MapCanvas({
       data-testid="tactical-map-viewport"
       data-level-id={level.id}
       data-route-valid={route?.valid ? 'true' : 'false'}
+      data-crossed-built={(route?.crossedBuiltBlockers?.length ?? 0) > 0 ? 'true' : 'false'}
       className="relative flex-1 min-w-0 min-h-0 bg-[#080D1A] overflow-hidden select-none"
     >
       <canvas
-        ref={canvasRef}
+        ref={baseCanvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -688,6 +931,11 @@ export function MapCanvas({
         className={`w-full h-full block ${
           pickMode !== 'auto' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
         }`}
+      />
+      <canvas
+        ref={routeCanvasRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 w-full h-full block"
       />
 
       {/* Top-left compact map identity & pick mode toolbar */}
@@ -861,12 +1109,12 @@ export function MapCanvas({
             Fuel
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-[#22D3EE]" />
-            Gateway
+            <span className="h-2 w-2 rotate-45 bg-[#10B981]" />
+            Built
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rotate-45 bg-[#EF4444]" />
-            Blocker
+            Blocked
           </span>
         </div>
       </div>
