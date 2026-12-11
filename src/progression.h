@@ -98,6 +98,14 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
 // True if a world vehicle carries refuelable fuel (fuel tankers & maintenance trailers, excluding water tanks).
 bool IsRefuelableWorldVehicle(const WorldVehicleEntry& v);
 
+// True if a world vehicle is a water tanker trailer/semi (distinct from fuel tankers).
+bool IsWaterTankVehicle(const WorldVehicleEntry& v);
+
+// True if a world vehicle is a free, non-mission cargo trailer (excludes fuel/oil tankers,
+// water tankers, service/radar/generator/farming/scout/mission-bound trailers, and log carriers
+// unless `needLogs` is true).
+bool IsUsableFreeCargoTrailer(const WorldVehicleEntry& v, bool needLogs = false);
+
 // True if a world vehicle has a real fuel tank worth displaying on the Vehicle Board
 // (trucks, fuel trailers, and maintenance trailers — excludes bare flatbed/sideboard/log trailers).
 bool HasFuelTankDisplay(const WorldVehicleEntry& v);

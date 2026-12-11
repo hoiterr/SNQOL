@@ -83,9 +83,7 @@ bool HasType(const Zone& z, const char* type) {
 }
 
 std::string Shorten(const std::string& value, size_t limit) {
-    if (value.size() <= limit) return value;
-    if (limit < 4) return value.substr(0, limit);
-    return value.substr(0, limit - 3) + "...";
+    return ShortenUtf8(value, limit);
 }
 
 std::string FitText(ImFont* font, float fontSize, const std::string& text, float maxWidth) {
@@ -94,18 +92,41 @@ std::string FitText(ImFont* font, float fontSize, const std::string& text, float
     const char* ell = "...";
     const float ellW = font->CalcTextSizeA(fontSize, 1e6f, 0.0f, ell).x;
     if (ellW >= maxWidth) return {};
+    // Collect valid UTF-8 codepoint boundary offsets so binary search never splits a multi-byte glyph.
+    std::vector<size_t> bounds;
+    bounds.reserve(text.size() + 1);
+    bounds.push_back(0);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t next = Utf8SafePrefixBytes(text, pos + 1);
+        if (next > pos) {
+            pos = next;
+        } else {
+            // Advance across the multi-byte sequence starting at pos.
+            const unsigned char c = static_cast<unsigned char>(text[pos]);
+            size_t step = 1;
+            if ((c & 0xE0) == 0xC0) step = 2;
+            else if ((c & 0xF0) == 0xE0) step = 3;
+            else if ((c & 0xF8) == 0xF0) step = 4;
+            if (pos + step > text.size()) break;
+            const size_t verified = Utf8SafePrefixBytes(text, pos + step);
+            if (verified <= pos) break;
+            pos = verified;
+        }
+        bounds.push_back(pos);
+    }
     size_t lo = 0;
-    size_t hi = text.size();
+    size_t hi = bounds.size() - 1;
     while (lo < hi) {
         const size_t mid = (lo + hi + 1) / 2;
-        const std::string cand = text.substr(0, mid);
+        const std::string cand = text.substr(0, bounds[mid]);
         if (font->CalcTextSizeA(fontSize, 1e6f, 0.0f, cand.c_str()).x + ellW <= maxWidth) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    return lo == 0 ? std::string{} : (text.substr(0, lo) + ell);
+    return bounds[lo] == 0 ? std::string{} : (text.substr(0, bounds[lo]) + ell);
 }
 
 std::string FormatDist(float meters, bool metric) {
@@ -483,11 +504,15 @@ void DrawDashedClippedLine(ImDrawList* dl, const ImVec2& a, const ImVec2& b, con
     float dist = t0 * segLen;
     const float endDist = t1 * segLen;
     const float step = std::max(2.0f, dashLen + gapLen);
-    while (dist < endDist) {
+    if (!std::isfinite(dist) || !std::isfinite(endDist) || !std::isfinite(step)) return;
+    constexpr int kMaxDashes = 512;
+    for (int iter = 0; iter < kMaxDashes && dist < endDist; ++iter) {
         const float dEnd = std::min(endDist, dist + dashLen);
         dl->AddLine(ImVec2(a.x + ux * dist, a.y + uy * dist),
                     ImVec2(a.x + ux * dEnd, a.y + uy * dEnd), color, thickness);
-        dist += step;
+        const float next = dist + step;
+        if (!(next > dist)) break;
+        dist = next;
     }
 }
 
@@ -661,29 +686,18 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
     if (dashed) {
         constexpr float kDashLen = 6.5f;
         constexpr float kGapLen = 5.0f;
-        constexpr float kPeriod = kDashLen + kGapLen;
         float phase = 0.0f;
+        std::vector<DashInterval> dashSegs;
+        dashSegs.reserve(64);
         for (const ClippedSeg& sg : segs) {
             const float ux = (sg.p1.x - sg.p0.x) / sg.len;
             const float uy = (sg.p1.y - sg.p0.y) / sg.len;
-            float cursor = 0.0f;
-            while (cursor < sg.len) {
-                const float rem = sg.len - cursor;
-                const float inCycle = std::fmod(phase, kPeriod);
-                if (inCycle < kDashLen) {
-                    const float drawLen = std::min(rem, kDashLen - inCycle);
-                    const ImVec2 d0(sg.p0.x + ux * cursor, sg.p0.y + uy * cursor);
-                    const ImVec2 d1(sg.p0.x + ux * (cursor + drawLen),
-                                    sg.p0.y + uy * (cursor + drawLen));
-                    dl->AddLine(d0, d1, IM_COL32(6, 10, 16, 150), thickness + 1.8f);
-                    dl->AddLine(d0, d1, col, thickness);
-                    cursor += drawLen;
-                    phase += drawLen;
-                } else {
-                    const float skipLen = std::min(rem, kPeriod - inCycle);
-                    cursor += skipLen;
-                    phase += skipLen;
-                }
+            StepDashSegment(sg.len, phase, kDashLen, kGapLen, dashSegs);
+            for (const DashInterval& iv : dashSegs) {
+                const ImVec2 d0(sg.p0.x + ux * iv.start, sg.p0.y + uy * iv.start);
+                const ImVec2 d1(sg.p0.x + ux * iv.end, sg.p0.y + uy * iv.end);
+                dl->AddLine(d0, d1, IM_COL32(6, 10, 16, 150), thickness + 1.8f);
+                dl->AddLine(d0, d1, col, thickness);
             }
         }
         return true;
@@ -739,10 +753,12 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
             pCursor = next;
         }
 
-        if (withChevrons) {
+        if (withChevrons && std::isfinite(accumPx) && std::isfinite(sg.len) &&
+            std::isfinite(nextChevAt)) {
             const float px = -uy;
             const float py = ux;
-            while (accumPx + sg.len >= nextChevAt) {
+            constexpr int kMaxChevsPerSeg = 128;
+            for (int ci = 0; ci < kMaxChevsPerSeg && accumPx + sg.len >= nextChevAt; ++ci) {
                 const float local = nextChevAt - accumPx;
                 const ImVec2 tip(sg.p0.x + ux * local, sg.p0.y + uy * local);
                 const ImVec2 lWing(tip.x - ux * 5.8f + px * 4.0f, tip.y - uy * 5.8f + py * 4.0f);
@@ -751,7 +767,9 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
                 dl->AddLine(rWing, tip, IM_COL32(6, 10, 16, 210), 3.0f);
                 dl->AddLine(lWing, tip, col, 1.8f);
                 dl->AddLine(rWing, tip, col, 1.8f);
-                nextChevAt += kChevSpacing;
+                const float next = nextChevAt + kChevSpacing;
+                if (!(next > nextChevAt)) break;
+                nextChevAt = next;
             }
         }
         accumPx += sg.len;
@@ -879,8 +897,9 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
-    auto routeStopColor = [](RouteStopKind kind) -> ImU32 {
-        switch (kind) {
+    auto routeStopColor = [](const RouteStop& st) -> ImU32 {
+        if (st.isCraft) return kColViolet;
+        switch (st.kind) {
             case RouteStopKind::Pickup: return kColEmerald;
             case RouteStopKind::Dropoff: return kColAmber;
             case RouteStopKind::Accept: return kColCyan;
@@ -947,7 +966,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             const ImVec2 curP =
                 WorldToMap(st.x - camX, st.z - camZ, c, s, mpp, mirrorX, center);
             const bool isLeg0 = (i == firstIdx);
-            const ImU32 legCol = isLeg0 ? routeStopColor(st.kind) : ScaleAlpha(kColCyan, 0.80f);
+            const ImU32 legCol = isLeg0 ? routeStopColor(st) : ScaleAlpha(kColCyan, 0.80f);
             if (st.legPoints.size() >= 2) {
                 DrawClippedRoadPolyline(dl, st.legPoints, camX, camZ, c, s, mpp, mirrorX, center,
                                         half - 4.0f, useCircle, legCol, isLeg0 ? 2.6f : 1.9f,
@@ -1236,7 +1255,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         for (size_t i = firstIdx; i < logi.route.stops.size(); ++i) {
             const RouteStop& st = logi.route.stops[i];
             const bool isNext = (i == firstIdx);
-            const ImU32 col = routeStopColor(st.kind);
+            const ImU32 col = routeStopColor(st);
             const ImVec2 p = WorldToMap(st.x - camX, st.z - camZ, c, s, mpp, mirrorX, center);
             if (!VisibleInMap(p, center, half, useCircle, -4.0f)) {
                 if (isNext || i <= firstIdx + 2) {
@@ -1257,12 +1276,15 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             dl->AddText(fSmall, nsz, ImVec2(p.x - ts.x * 0.5f, p.y - ts.y * 0.5f), col, numBuf);
 
             if (cfg.showMinimapLabels && (isNext || i == firstIdx + 1 || isFullMap)) {
-                const char* verb = st.kind == RouteStopKind::Pickup
-                                       ? "PICKUP "
-                                       : (st.kind == RouteStopKind::Dropoff
-                                              ? "DROP "
-                                              : (st.kind == RouteStopKind::Accept ? "ACCEPT "
-                                                                                  : "VISIT "));
+                const char* verb = st.isCraft
+                                       ? "CRAFT "
+                                       : (st.kind == RouteStopKind::Pickup
+                                              ? "PICKUP "
+                                              : (st.kind == RouteStopKind::Dropoff
+                                                     ? "DROP "
+                                                     : (st.kind == RouteStopKind::Accept
+                                                            ? "ACCEPT "
+                                                            : "VISIT ")));
                 labels.push_back(MicroLabel{
                     p, std::to_string(st.stepNumber) + ". " + verb + Shorten(st.zoneName, 14), col,
                     isNext ? 112 : 98});
@@ -1508,9 +1530,10 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
 
         // Left Rim Arc (centered at PI = 9 o'clock)
-        const float absRoll = std::fabs(gs.rollDeg);
-        const bool tiltDanger = absRoll >= 22.0f || std::fabs(gs.rollRateDegPerSec) > 35.0f;
-        const bool tiltWarn = !tiltDanger && absRoll >= 12.0f;
+        const TiltStability tilt =
+            EvaluateTiltStability(gs.rollDeg, gs.rollRateDegPerSec, gs.pitchDeg);
+        const bool tiltDanger = tilt.danger;
+        const bool tiltWarn = tilt.warn;
         const ImU32 tiltCol =
             tiltDanger ? ScaleAlpha(kColDanger, pulse)
                        : (tiltWarn ? kColAmber : IM_COL32(203, 213, 225, 115));
@@ -1535,9 +1558,15 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             ImVec2(center.x + std::cos(needleA) * arcR, center.y + std::sin(needleA) * arcR),
             (tiltDanger ? 4.0f : 3.2f) * uiScale, tiltCol, 10);
 
-        char tBuf[24];
-        std::snprintf(tBuf, sizeof(tBuf), "%+.0f°", gs.rollDeg);
-        const ImVec2 ts = fSmall->CalcTextSizeA(rSz, 80.0f, 0.0f, tBuf);
+        char tBuf[32];
+        if (tilt.dynamicTipPredicted) {
+            std::snprintf(tBuf, sizeof(tBuf), "%+.0f° TIP!", gs.rollDeg);
+        } else if (tilt.pitchHazard && std::fabs(gs.rollDeg) < 12.0f) {
+            std::snprintf(tBuf, sizeof(tBuf), "%+.0f° PITCH", gs.pitchDeg);
+        } else {
+            std::snprintf(tBuf, sizeof(tBuf), "%+.0f°", gs.rollDeg);
+        }
+        const ImVec2 ts = fSmall->CalcTextSizeA(rSz, 120.0f, 0.0f, tBuf);
         const float tx = std::max(8.0f, center.x - arcR - ts.x - 6.0f * uiScale);
         DrawShadowText(dl, fSmall, rSz, ImVec2(tx, center.y - rSz * 0.5f),
                        (tiltDanger || tiltWarn) ? tiltCol : ScaleAlpha(kColTextMuted, 0.72f),
@@ -1665,6 +1694,11 @@ ImU32 StopKindColor(RouteStopKind kind) {
     return kColAmber;
 }
 
+ImU32 StopKindColor(const RouteStop& st) {
+    if (st.isCraft) return kColViolet;
+    return StopKindColor(st.kind);
+}
+
 const char* StopKindVerb(RouteStopKind kind) {
     switch (kind) {
         case RouteStopKind::Pickup: return "PICKUP";
@@ -1673,6 +1707,11 @@ const char* StopKindVerb(RouteStopKind kind) {
         case RouteStopKind::Visit: return "VISIT";
     }
     return "GO";
+}
+
+const char* StopKindVerb(const RouteStop& st) {
+    if (st.isCraft) return st.completed ? "CRAFTED" : "CRAFT";
+    return StopKindVerb(st.kind);
 }
 
 // --- Component A: Top-Center Live Scrolling Horizon Compass + Rally Co-Driver Cue ---
@@ -1813,13 +1852,13 @@ void DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState&
                 const RouteStop& st2 = logi.route.stops[firstIdx + 1];
                 if (std::fabs(st2.relAngleFromPlayer) <= kFovHalfRad * 0.90f) {
                     const float x2 = clampTapeX(bearingToX(st2.relAngleFromPlayer));
-                    DrawShape(dl, ImVec2(x2, baseY - 5.5f), 4.6f, StopKindColor(st2.kind),
+                    DrawShape(dl, ImVec2(x2, baseY - 5.5f), 4.6f, StopKindColor(st2),
                               MarkerShape::Diamond);
                 }
             }
             const RouteStop& st1 = logi.route.stops[firstIdx];
             const float x1 = clampTapeX(bearingToX(st1.relAngleFromPlayer));
-            const ImU32 c1 = StopKindColor(st1.kind);
+            const ImU32 c1 = StopKindColor(st1);
             const float tagW = 16.0f * uiScale;
             const float tagH = 15.0f * uiScale;
             const ImVec2 tmin(x1 - tagW * 0.5f, baseY - tagH - 1.5f);
@@ -1861,8 +1900,8 @@ void DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState&
         if (hasRoute && gs.valid) {
             drawPill = true;
             const RouteStop& st = logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
-            accentCol = StopKindColor(st.kind);
-            verbStr = StopKindVerb(st.kind);
+            accentCol = StopKindColor(st);
+            verbStr = StopKindVerb(st);
             zoneStr = st.zoneName;
             distStr = FormatDistCompact(st.distFromPlayer, metric);
             fallbackAngle = st.relAngleFromPlayer;
@@ -2388,46 +2427,48 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                      ImVec2(lx + 38.0f * uiScale, midY + 14.0f * uiScale), s_bayAlpha, atlasTex);
     lx += 40.0f * uiScale;
 
-    size_t spanIdx = 0;
-    auto drawSlotRack = [&](int count, float startX) -> float {
+    std::vector<int> spanSlots;
+    spanSlots.reserve(packedSpans.size());
+    for (const CarriedSpan& sp : packedSpans) spanSlots.push_back(sp.slots);
+    const RackAssignment rackAssign = AssignCargoSpansToRacks(spanSlots, shownBed, shownTrl);
+
+    auto drawSlotRack = [&](int count, float startX, const std::vector<size_t>& indices) -> float {
         float x = startX;
         int rem = count;
+        for (size_t idx : indices) {
+            const CarriedSpan& sp = packedSpans[idx];
+            if (sp.slots > rem) continue;
+            const float bw = sp.slots * slotW + (sp.slots - 1) * slotGap;
+            const ImVec2 s0(x, midY - slotH * 0.5f);
+            const ImVec2 s1(x + bw, midY + slotH * 0.5f);
+            DrawChamferedPanel(dl, s0, s1, ChamferSpec{3.0f, 3.0f, 3.0f, 3.0f},
+                               PanelMaterial::Carbon, s_bayAlpha, kColSlateBlue, false, 0,
+                               atlasTex, io.DisplaySize, false, true);
+            dl->AddRect(s0, s1, ScaleAlpha(kColSlateBlue, 0.72f * s_bayAlpha), 2.0f, 0, 1.1f);
+            DrawCargoSprite(dl, sp.sprite, ImVec2(s0.x + 2.0f, s0.y + 1.5f),
+                            ImVec2(s1.x - 2.0f, s1.y - 1.5f), s_bayAlpha, atlasTex);
+            x += bw + slotGap;
+            rem -= sp.slots;
+        }
         while (rem > 0) {
-            if (spanIdx < packedSpans.size() && packedSpans[spanIdx].slots <= rem) {
-                const CarriedSpan& sp = packedSpans[spanIdx++];
-                const float bw = sp.slots * slotW + (sp.slots - 1) * slotGap;
-                const ImVec2 s0(x, midY - slotH * 0.5f);
-                const ImVec2 s1(x + bw, midY + slotH * 0.5f);
-                DrawChamferedPanel(dl, s0, s1, ChamferSpec{3.0f, 3.0f, 3.0f, 3.0f},
-                                   PanelMaterial::Carbon, s_bayAlpha, kColSlateBlue, false, 0,
-                                   atlasTex, io.DisplaySize, false, true);
-                dl->AddRect(s0, s1, ScaleAlpha(kColSlateBlue, 0.72f * s_bayAlpha), 2.0f, 0, 1.1f);
-                DrawCargoSprite(dl, sp.sprite, ImVec2(s0.x + 2.0f, s0.y + 1.5f),
-                                ImVec2(s1.x - 2.0f, s1.y - 1.5f), s_bayAlpha, atlasTex);
-                x += bw + slotGap;
-                rem -= sp.slots;
-            } else {
-                const ImVec2 s0(x, midY - slotH * 0.5f);
-                const ImVec2 s1(x + slotW, midY + slotH * 0.5f);
-                dl->AddRectFilled(s0, s1, ScaleAlpha(IM_COL32(8, 10, 13, 232), s_bayAlpha), 2.5f);
-                dl->AddLine(ImVec2(s0.x + 2.0f, s0.y + 1.5f),
-                            ImVec2(s1.x - 2.0f, s0.y + 1.5f),
-                            ScaleAlpha(IM_COL32(0, 0, 0, 180), s_bayAlpha), 1.5f);
-                dl->AddRect(s0, s1, ScaleAlpha(kColBorderStrong, 0.65f * s_bayAlpha), 2.5f, 0,
-                            1.0f);
-                x += slotW + slotGap;
-                --rem;
-            }
+            const ImVec2 s0(x, midY - slotH * 0.5f);
+            const ImVec2 s1(x + slotW, midY + slotH * 0.5f);
+            dl->AddRectFilled(s0, s1, ScaleAlpha(IM_COL32(8, 10, 13, 232), s_bayAlpha), 2.5f);
+            dl->AddLine(ImVec2(s0.x + 2.0f, s0.y + 1.5f), ImVec2(s1.x - 2.0f, s0.y + 1.5f),
+                        ScaleAlpha(IM_COL32(0, 0, 0, 180), s_bayAlpha), 1.5f);
+            dl->AddRect(s0, s1, ScaleAlpha(kColBorderStrong, 0.65f * s_bayAlpha), 2.5f, 0, 1.0f);
+            x += slotW + slotGap;
+            --rem;
         }
         return x;
     };
 
-    lx = drawSlotRack(shownBed, lx);
+    lx = drawSlotRack(shownBed, lx, rackAssign.bedIndices);
     if (shownTrl > 0) {
         dl->AddLine(ImVec2(lx, midY), ImVec2(lx + 7.0f * uiScale, midY),
                     ScaleAlpha(kColTextMuted, s_bayAlpha), 2.0f);
         lx += 9.0f * uiScale;
-        lx = drawSlotRack(shownTrl, lx);
+        lx = drawSlotRack(shownTrl, lx, rackAssign.trailerIndices);
     }
 
     dl->AddText(fBold, cntSz, ImVec2(lx + 5.0f, midY - capSz.y * 0.5f),
@@ -2790,7 +2831,7 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
                 ++j;
             }
             const size_t groupCount = j - i;
-            const ImU32 sc = ScaleAlpha(StopKindColor(st.kind), ease);
+            const ImU32 sc = ScaleAlpha(StopKindColor(st), ease);
             const std::string dstr = FormatDistCompact(st.distFromPlayer, metric);
             const ImVec2 ds = fBold->CalcTextSizeA(subSz, 70.0f, 0.0f, dstr.c_str());
             dl->AddText(fBold, subSz, ImVec2(rx - ds.x, cy), ScaleAlpha(kColTextMuted, ease),
@@ -2810,7 +2851,7 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
                                      : std::to_string(st.stepNumber);
             dl->AddText(fBold, subSz, ImVec2(lx + 15.0f, cy), sc, numTxt.c_str());
             const float numW = fBold->CalcTextSizeA(subSz, 50.0f, 0.0f, numTxt.c_str()).x;
-            std::string line = std::string(StopKindVerb(st.kind)) + "  " + st.zoneName;
+            std::string line = std::string(StopKindVerb(st)) + "  " + st.zoneName;
             if (groupCount > 1) line += " (" + std::to_string(groupCount) + "x)";
             const float lineX = lx + 15.0f + numW + 8.0f;
             dl->AddText(fSmall, subSz, ImVec2(lineX, cy), ScaleAlpha(kColTextSecondary, ease),
@@ -2855,8 +2896,12 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
         std::string needs;
         for (size_t i = 0; i < ga.needs.size() && i < 2; ++i) {
             if (i > 0) needs += " · ";
-            needs += ga.needs[i].cargoName + " x" + std::to_string(ga.needs[i].totalNeeded) +
-                     (ga.needs[i].availableHere ? " (here)" : " (other)");
+            needs += ga.needs[i].cargoName + " x" + std::to_string(ga.needs[i].totalNeeded);
+            if (!ga.needs[i].viaDeeperMapName.empty()) {
+                needs += " (for " + ga.needs[i].viaDeeperMapName + ")";
+            } else {
+                needs += ga.needs[i].availableHere ? " (here)" : " (other)";
+            }
         }
         dl->AddText(fSmall, subSz, ImVec2(lx + 24.0f, cy), ScaleAlpha(kColTextSecondary, ease),
                     FitText(fSmall, subSz, needs, rx - (lx + 24.0f)).c_str());
@@ -2983,18 +3028,20 @@ ImU32 InfraColor(const std::string& infra) {
     return kColTextSecondary;
 }
 
-const char* VehicleKindBadge(const std::string& kind) {
-    if (kind == "fuel_trailer") return "FUEL TRAILER";
-    if (kind == "service_trailer") return "SERVICE TRAILER";
-    if (kind == "truck") return "WORLD TRUCK";
-    if (kind == "trailer") return "TRAILER";
+const char* VehicleKindBadge(const WorldVehicleEntry& v) {
+    if (IsWaterTankVehicle(v)) return "WATER TANKER";
+    if (v.kind == "fuel_trailer") return "FUEL TRAILER";
+    if (v.kind == "service_trailer") return "SERVICE TRAILER";
+    if (v.kind == "truck") return "WORLD TRUCK";
+    if (v.kind == "trailer") return "TRAILER";
     return "VEHICLE";
 }
 
-ImU32 VehicleKindColor(const std::string& kind) {
-    if (kind == "fuel_trailer") return kColFuelYellow;
-    if (kind == "service_trailer") return kColEmerald;
-    if (kind == "truck") return kColCyan;
+ImU32 VehicleKindColor(const WorldVehicleEntry& v) {
+    if (IsWaterTankVehicle(v)) return kColCyan;
+    if (v.kind == "fuel_trailer") return kColFuelYellow;
+    if (v.kind == "service_trailer") return kColEmerald;
+    if (v.kind == "truck") return kColCyan;
     return kColTextSecondary;
 }
 
@@ -3103,9 +3150,9 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
     for (size_t i = begin; i < end; ++i) {
         const WorldVehicleEntry& v = vehicles[i];
         if (ry + szReg + szSmall + 16.0f > yMax) break;
-        const ImU32 vc = VehicleKindColor(v.kind);
+        const ImU32 vc = VehicleKindColor(v);
         const ImVec2 bs = DrawBadge(dl, fSmall, bsz, ImVec2(x0, ry + 1.0f),
-                                    VehicleKindBadge(v.kind), kColBgPill, vc, ScaleAlpha(vc, 0.5f));
+                                    VehicleKindBadge(v), kColBgPill, vc, ScaleAlpha(vc, 0.5f));
         float rightW = 0.0f;
         std::string rightTxt;
         if (v.distMeters < 1e29f) rightTxt = FormatDist(v.distMeters, save.metricSystem);
@@ -3267,8 +3314,9 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
                             tag.c_str());
                 ix += 58.0f;
             }
-            if (logi.loadPlan.overCapacity) {
-                std::string warn = "NEEDS TRAILER";
+            if (logi.loadPlan.overCapacity || logi.loadPlan.needsLogTrailer) {
+                std::string warn =
+                    logi.loadPlan.overCapacity ? "NEEDS TRAILER" : "NEEDS LOG TRAILER";
                 if (!logi.loadPlan.trailerName.empty()) {
                     warn += " · " + logi.loadPlan.trailerName;
                     if (logi.loadPlan.trailerDist > 0.0f && logi.loadPlan.trailerDist < 1e29f) {

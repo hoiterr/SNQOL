@@ -148,8 +148,21 @@ bool LoadLevel(const fs::path& dataDir, const std::string& id, LevelInfo& lv) {
         zn.x = GetFlt(z, "x");
         zn.z = GetFlt(z, "z");
         zn.types = GetStrs(GetArr(z, "types"));
+        zn.gatewayToMap = GetStr(z, "gwTo");
         for (const auto& ld : GetArr(z, "loads")) {
             if (ld.is_object()) zn.loads.push_back(ZoneCargo{GetStr(ld, "c"), GetInt(ld, "n", -1)});
+        }
+        for (const auto& cr : GetArr(z, "crafts")) {
+            if (!cr.is_object()) continue;
+            CraftRecipe rec;
+            rec.output = GetStr(cr, "out");
+            rec.outCount = GetInt(cr, "n", 1);
+            for (const auto& in : GetArr(cr, "in")) {
+                if (!in.is_object()) continue;
+                ZoneCargo zc{GetStr(in, "c"), GetInt(in, "n", 1)};
+                if (!zc.cargo.empty()) rec.inputs.push_back(std::move(zc));
+            }
+            if (!rec.output.empty()) zn.crafts.push_back(std::move(rec));
         }
         lv.zones.push_back(std::move(zn));
     }
@@ -1161,6 +1174,799 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] C++20 Fuel & Refueling Intelligence (Island Lake trailer="
                   << static_cast<int>(ilLogi.nearestFuelDist)
                   << "m, Maine unlock, despawn+water-tank filter, Vehicle Board & FuelRangeEstimator) verified\n";
+    }
+
+    // 16. Live Spatial Fuel/Low-Fuel Refresh, UTF-8 Safe Truncation, Bounded Polyline Dash Stepper,
+    //     ConfigAutoSaver Debouncing & Rig Cargo Bay Bin-Packing
+    {
+        // 16a. P1: RefreshLogisticsSpatial updates nearestFuelDist/Angle & live lowFuelForRoute
+        MapLogistics sp;
+        sp.hasNearestFuel = true;
+        sp.nearestFuelX = 0.0f;
+        sp.nearestFuelZ = 500.0f;
+        sp.nearestFuelDist = 500.0f;
+        sp.nearestFuelAngle = 0.0f;
+        sp.route.active = true;
+        sp.route.activeStopIndex = 0;
+        sp.route.lowFuelForRoute = false;
+        RouteStop s0;
+        s0.x = 0.0f;
+        s0.z = 2000.0f;
+        s0.distFromPlayer = 2000.0f;
+        sp.route.stops.push_back(s0);
+
+        GameState gs;
+        gs.valid = true;
+        gs.position = {0.0f, 0.0f, 300.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        gs.fuelValid = true;
+        gs.fuelCur = 36.0f;
+        gs.fuelMax = 300.0f;
+        gs.fuelRangeKm = 0.8f;
+        Config cfg;
+        RefreshLogisticsSpatial(sp, gs, cfg);
+        assert(std::fabs(sp.nearestFuelDist - 200.0f) < 0.5f);
+        assert(std::fabs(sp.nearestFuelAngle - RelativeBearingRad(gs, cfg, 0.0f, 200.0f)) < 1e-3f);
+        assert(sp.route.lowFuelForRoute);
+        // Refueling clears lowFuelForRoute immediately even without background rebuild
+        gs.fuelCur = 290.0f;
+        gs.fuelRangeKm = 12.0f;
+        RefreshLogisticsSpatial(sp, gs, cfg);
+        assert(!sp.route.lowFuelForRoute);
+
+        // 16b. P2: UTF-8 safe truncation across real data/strings.json & HUD separators
+        auto isValidUtf8 = [](const std::string& s) -> bool {
+            size_t i = 0;
+            while (i < s.size()) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                if (c < 0x80) { ++i; continue; }
+                size_t need = 0;
+                if ((c & 0xE0) == 0xC0) need = 1;
+                else if ((c & 0xF0) == 0xE0) need = 2;
+                else if ((c & 0xF8) == 0xF0) need = 3;
+                else return false;
+                if (i + need >= s.size()) return false;
+                for (size_t k = 1; k <= need; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+                }
+                i += need + 1;
+            }
+            return true;
+        };
+        const std::vector<std::string> utf8Samples = {
+            "Georesearch — Starting Point",
+            "Rescuer — the North Tributary",
+            "Hunter Bob's Вridge",
+            "LOW FUEL · Fuel Trailer 180m",
+            "LOCKED ON: Georesearch — Starting Point · Alt+L",
+        };
+        for (const std::string& s : utf8Samples) {
+            for (size_t lim = 1; lim <= s.size() + 2; ++lim) {
+                const std::string t = ShortenUtf8(s, lim);
+                assert(t.size() <= lim);
+                assert(isValidUtf8(t));
+            }
+        }
+
+        // 16c. P2: StepDashSegment terminates cleanly on adversarial floats (1e8, -1e-7, NaN, 1e9)
+        std::vector<DashInterval> ivs;
+        float phLarge = 1e8f;
+        StepDashSegment(200.0f, phLarge, 6.5f, 5.0f, ivs);
+        assert(!ivs.empty() && phLarge >= 0.0f && phLarge < 11.5f);
+        float phNeg = -1e-7f;
+        StepDashSegment(200.0f, phNeg, 6.5f, 5.0f, ivs);
+        assert(!ivs.empty() && phNeg >= 0.0f && phNeg < 11.5f);
+        float phNan = std::nanf("");
+        StepDashSegment(std::nanf(""), phNan, 6.5f, 5.0f, ivs);
+        assert(ivs.empty());
+        float phHuge = 0.0f;
+        StepDashSegment(1e9f, phHuge, 6.5f, 5.0f, ivs, 512);
+        assert(ivs.size() <= 512);
+
+        // 16d. P3: ConfigAutoSaver debouncing + Rig Cargo Bay best-fit-decreasing bin-packing
+        ConfigAutoSaver saver;
+        assert(!saver.ShouldFlush(10.0));
+        saver.MarkDirty(10.0);
+        saver.MarkDirty(10.5);
+        assert(!saver.ShouldFlush(11.5));  // only 1.0s since last tap (< 1.5s debounce)
+        assert(saver.ShouldFlush(12.1));   // >= 1.5s since last tap -> flush once
+        saver.MarkFlushed();
+        assert(!saver.ShouldFlush(20.0));
+        saver.MarkDirty(21.0);
+        saver.Clear();  // F7 reload cancels pending auto-save
+        assert(!saver.ShouldFlush(30.0, true));
+
+        const RackAssignment ra1 = AssignCargoSpansToRacks({4, 1, 1}, 2, 4);
+        assert(ra1.bedIndices.size() == 2 && ra1.trailerIndices.size() == 1);
+        assert(ra1.trailerIndices[0] == 0);  // 4-slot goes to trailer, two 1-slots fill bed
+        const RackAssignment ra2 = AssignCargoSpansToRacks({2, 2, 1, 1}, 2, 4);
+        assert(ra2.bedIndices.size() + ra2.trailerIndices.size() == 4);
+
+        std::cout << "[PASS] C++20 P1+P2+P3 (Live spatial fuel/low-fuel refresh, UTF-8 safe truncation, "
+                     "bounded dash stepper, ConfigAutoSaver & Rig Cargo Bay bin-packing) verified\n";
+    }
+
+    // 17. Multi-stage crafting chain planner (P1), World Vehicles hygiene (P2),
+    //     and slow-speed crane / long-haul HeldCargoTracker (P3)
+    {
+        // 17a. P1: Real Amur Urska River (RU_04_01_BRIDGE_01_TSK) needs 2x CargoMetalPlanks
+        //      crafted at RU_04_01_CRAFT_METAL from 2x CargoMetalRoll each (= 4x Metal Rolls).
+        LevelInfo amur;
+        assert(LoadLevel(dataDir, "level_ru_04_01", amur));
+        GameState gs;
+        gs.valid = true;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {0.0f, 0.0f, 1.0f};
+        Config cfg;
+        SaveState save;
+        save.valid = true;
+        save.revision = 101;
+        save.tracked = "RU_04_01_BRIDGE_01_TSK";
+        save.trackedMap = amur.id;
+        save.trackedMaps.insert(amur.id);
+        ObjectiveState obj;
+        obj.id = "RU_04_01_BRIDGE_01_TSK";
+        obj.map = amur.id;
+        obj.cargos.push_back(CargoNeed{amur.id, "RU_04_01_BRIDGE_01_TSK", "CargoMetalPlanks", 0, 2});
+        save.active.push_back(obj);
+
+        RoutePlannerState planner;
+        planner.levelId = amur.id;
+        planner.autoBundle = false;
+        planner.slotBudget = 0;
+
+        const MapLogistics emptyTruckLogi =
+            BuildMapLogistics(amur, gs, save, cfg, strings, {}, &planner);
+        assert(emptyTruckLogi.route.active);
+        assert(emptyTruckLogi.route.stops.size() >= 3);
+        const RouteStop& s0 = emptyTruckLogi.route.stops[0];
+        const RouteStop& s1 = emptyTruckLogi.route.stops[1];
+        const RouteStop& s2 = emptyTruckLogi.route.stops[2];
+        assert(s0.kind == RouteStopKind::Pickup && !s0.isCraft);
+        assert(!s0.items.empty() && s0.items[0].cargoId == "CargoMetalRoll" && s0.items[0].count == 4);
+        assert(s1.kind == RouteStopKind::Pickup && s1.isCraft);
+        assert(s1.zoneId == "RU_04_01_CRAFT_METAL");
+        assert(s1.headline.rfind("CRAFT @ ", 0) == 0);
+        assert(s2.kind == RouteStopKind::Dropoff && s2.zoneId == "RU_04_01_BRIDGE_01_TSK");
+
+        // Already carrying all 4x Metal Rolls -> skip warehouse pickup, go straight to CRAFT -> DROP OFF
+        save.revision = 102;
+        save.cargoTelemetryValid = true;
+        save.carriedCargos["CargoMetalRoll"] = CarriedCargo{"CargoMetalRoll", 4, 0, 0.0f};
+        const MapLogistics rawOnboardLogi =
+            BuildMapLogistics(amur, gs, save, cfg, strings, {}, &planner);
+        assert(rawOnboardLogi.route.active && rawOnboardLogi.route.stops.size() == 2);
+        assert(rawOnboardLogi.route.stops[0].isCraft);
+        assert(rawOnboardLogi.route.stops[0].headline.rfind("CRAFT @ ", 0) == 0);
+        assert(rawOnboardLogi.route.stops[1].kind == RouteStopKind::Dropoff);
+
+        // 17b. P2: World Vehicles Board filters completed task vehicles, matches live positions
+        //      case-insensitively, and distinguishes Water Tankers from Fuel Trailers.
+        std::unordered_map<std::string, std::vector<WorldVehicleEntry>> allVehs;
+        assert(LoadWorldVehiclesJson(ReadText(dataDir / "roads" / "trucks.json"), allVehs));
+        const auto amurVehIt = allVehs.find("level_ru_04_01");
+        assert(amurVehIt != allVehs.end() && !amurVehIt->second.empty());
+        SaveState vSave;
+        vSave.valid = true;
+        vSave.revision = 201;
+        std::string firstTaskId;
+        for (const WorldVehicleEntry& v : amurVehIt->second) {
+            if (!v.task.empty()) {
+                firstTaskId = v.task;
+                break;
+            }
+        }
+        assert(!firstTaskId.empty());
+        // Case-mismatched live position update before quest completion
+        std::string upperTask = firstTaskId;
+        for (char& c : upperTask) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (upperTask == firstTaskId) {
+            for (char& c : upperTask) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        vSave.liveObjectivePositions[upperTask] = Vec3{444.0f, 0.0f, -555.0f};
+        const MapProgressionSummary progBefore =
+            BuildMapProgression(amur, gs, vSave, strings, {}, &amurVehIt->second);
+        bool foundMovedTaskVeh = false;
+        for (const WorldVehicleEntry& v : progBefore.vehicles) {
+            if (v.task == firstTaskId && std::fabs(v.x - 444.0f) < 0.5f &&
+                std::fabs(v.z - (-555.0f)) < 0.5f) {
+                foundMovedTaskVeh = true;
+            }
+        }
+        assert(foundMovedTaskVeh);
+
+        // Completing the task removes that mission vehicle from the World Vehicles board
+        vSave.revision = 202;
+        vSave.finished.insert(firstTaskId);
+        const MapProgressionSummary progAfter =
+            BuildMapProgression(amur, gs, vSave, strings, {}, &amurVehIt->second);
+        for (const WorldVehicleEntry& v : progAfter.vehicles) {
+            assert(v.task != firstTaskId);
+        }
+
+        WorldVehicleEntry waterSemi;
+        waterSemi.id = "semitrailer_watertank";
+        waterSemi.kind = "fuel_trailer";
+        waterSemi.fuelLitres = 100.0f;
+        WorldVehicleEntry fuelSemi;
+        fuelSemi.id = "semitrailer_oiltank";
+        fuelSemi.kind = "fuel_trailer";
+        fuelSemi.fuelLitres = 100.0f;
+        assert(IsWaterTankVehicle(waterSemi) && !IsRefuelableWorldVehicle(waterSemi));
+        assert(!IsWaterTankVehicle(fuelSemi) && IsRefuelableWorldVehicle(fuelSemi));
+
+        // 17c. P3: HeldCargoTracker detects Low-gear crane crawls (2.0 km/h), stays alive past 90s
+        //      while driving, ignores stationary 0 km/h deletes, and expires when parked.
+        HeldCargoTracker hct;
+        const std::unordered_map<std::string, int> w1{{"CargoWoodenPlanks", 1}};
+        const std::unordered_map<std::string, int> w0{{"CargoWoodenPlanks", 0}};
+        const std::unordered_map<std::string, int> none;
+        hct.Update(w1, none, none, 0.0f, 10.0);
+        hct.Update(w0, none, none, 2.0f, 11.0);  // Low-gear crane haul
+        assert(hct.held["CargoWoodenPlanks"] == 1);
+        hct.Update(w0, none, none, 2.0f, 70.0);
+        hct.Update(w0, none, none, 2.0f, 120.0);  // Still driving > 90s -> stays tracked!
+        assert(hct.held["CargoWoodenPlanks"] == 1);
+        hct.Update(w0, none, none, 0.0f, 220.0);  // Parked > 90s -> expires cleanly
+        assert(hct.held["CargoWoodenPlanks"] == 0);
+
+        HeldCargoTracker hctStatic;
+        hctStatic.Update(w1, none, none, 0.0f, 10.0);
+        hctStatic.Update(w0, none, none, 0.0f, 11.0);  // Stationary menu delete -> ignored
+        assert(hctStatic.held["CargoWoodenPlanks"] == 0);
+
+        std::cout << "[PASS] C++20 P1+P2+P3 (Crafting material chains, World Vehicles hygiene & "
+                     "Water Tanker badge, Low-gear/long-haul HeldCargoTracker) verified\n";
+    }
+
+    // 18. Finite-stock multi-warehouse split routing (P1), directional predictive tip-over &
+    //     pitch stability (P2), and LoadPlan free cargo trailer hygiene (P3)
+    {
+        // 18a. P1: Amur Chernokamensk RU_04_04_GARAGE_REPAIR needs 4x CargoPipesSmall, while no
+        //      single warehouse stocks 4 (split across 3 + 1).
+        LevelInfo cherno;
+        assert(LoadLevel(dataDir, "level_ru_04_04", cherno));
+        GameState gs;
+        gs.valid = true;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {0.0f, 0.0f, 1.0f};
+        Config cfg;
+        SaveState save;
+        save.valid = true;
+        save.revision = 301;
+        save.tracked = "RU_04_04_GARAGE_REPAIR";
+        save.trackedMap = cherno.id;
+        save.trackedMaps.insert(cherno.id);
+        ObjectiveState obj;
+        obj.id = "RU_04_04_GARAGE_REPAIR";
+        obj.map = cherno.id;
+        obj.cargos.push_back(CargoNeed{cherno.id, "RU_04_04_GARAGE_REPAIR", "CargoPipesSmall", 0, 4});
+        save.active.push_back(obj);
+
+        RoutePlannerState planner;
+        planner.levelId = cherno.id;
+        planner.autoBundle = false;
+        planner.slotBudget = 0;
+
+        const MapLogistics splitLogi =
+            BuildMapLogistics(cherno, gs, save, cfg, strings, {}, &planner);
+        assert(splitLogi.route.active);
+        int pipePickStops = 0;
+        int pipePickTotal = 0;
+        int pipeDropTotal = 0;
+        for (const RouteStop& st : splitLogi.route.stops) {
+            if (st.kind == RouteStopKind::Pickup && !st.isCraft) {
+                int here = 0;
+                for (const auto& it : st.items) {
+                    if (it.cargoId == "CargoPipesSmall") here += it.count;
+                }
+                if (here > 0) {
+                    ++pipePickStops;
+                    pipePickTotal += here;
+                    // Never over-ask a warehouse beyond its actual stock
+                    const Zone* wz = cherno.FindZone(st.zoneId);
+                    assert(wz != nullptr);
+                    int stockHere = -1;
+                    for (const auto& ld : wz->loads) {
+                        if (ld.cargo == "CargoPipesSmall") stockHere = ld.count;
+                    }
+                    assert(stockHere < 0 || here <= stockHere);
+                }
+            } else if (st.kind == RouteStopKind::Dropoff) {
+                for (const auto& it : st.items) {
+                    if (it.cargoId == "CargoPipesSmall") pipeDropTotal += it.count;
+                }
+            }
+        }
+        assert(pipePickStops == 2 && pipePickTotal == 4 && pipeDropTotal == 4);
+
+        // 18b. P2: Directional predictive tip-over + pitch stability guard
+        const TiltStability calm = EvaluateTiltStability(3.0f, 0.0f, 4.0f);
+        assert(!calm.warn && !calm.danger && !calm.dynamicTipPredicted);
+        // Recovering back upright from +18 deg at -42 deg/s must NOT false-alarm red danger!
+        const TiltStability recovering = EvaluateTiltStability(18.0f, -42.0f, 0.0f);
+        assert(!recovering.danger && recovering.warn && !recovering.dynamicTipPredicted);
+        // Fast side-slope tip-over (+18 deg worsening at +25 deg/s -> +28 deg in 0.40s) predicts danger early
+        const TiltStability tipping = EvaluateTiltStability(18.0f, 25.0f, 0.0f);
+        assert(tipping.danger && tipping.dynamicTipPredicted);
+        // Steep nose-down cliff pitch (34 deg) triggers pitch danger even at level roll
+        const TiltStability steepPitch = EvaluateTiltStability(2.0f, 0.0f, 34.0f);
+        assert(steepPitch.danger && steepPitch.pitchHazard);
+        // NaN safety
+        const TiltStability nanSafe =
+            EvaluateTiltStability(std::nanf(""), std::nanf(""), std::nanf(""));
+        assert(!nanSafe.warn && !nanSafe.danger);
+
+        // 18c. P3: LoadPlan cargo trailer recommender rejects oil tankers, log carriers,
+        //      farming/special trailers, and task-locked trailers across real trucks.json
+        WorldVehicleEntry oilSemi{"semitrailer_oiltank", "Semitrailer Oiltank", "fuel_trailer", "",
+                                  cherno.id, 10.0f, 10.0f, 0.0f, 100.0f};
+        WorldVehicleEntry logTr{"trailer_log", "Trailer Log", "trailer", "",
+                                cherno.id, 15.0f, 15.0f, 0.0f, 0.0f};
+        WorldVehicleEntry farmTr{"trailer_harvester", "Trailer Harvester", "trailer", "",
+                                 cherno.id, 18.0f, 18.0f, 0.0f, 0.0f};
+        WorldVehicleEntry taskTr{"trailer_flatbed_special_2", "Trailer Flatbed Special 2",
+                                 "trailer", "SOME_QUEST", cherno.id, 20.0f, 20.0f, 0.0f, 0.0f};
+        WorldVehicleEntry freeBed{"trailer_sideboard_2", "Trailer Sideboard 2", "trailer", "",
+                                  cherno.id, 120.0f, 0.0f, 0.0f, 0.0f};
+        assert(!IsUsableFreeCargoTrailer(oilSemi, false));
+        assert(!IsUsableFreeCargoTrailer(logTr, false));
+        assert(IsUsableFreeCargoTrailer(logTr, true));
+        assert(!IsUsableFreeCargoTrailer(farmTr, false));
+        assert(!IsUsableFreeCargoTrailer(taskTr, false));
+        assert(IsUsableFreeCargoTrailer(freeBed, false));
+
+        // End-to-end LoadPlan test: overloaded 2-slot truck picks freeBed (120m), ignoring closer
+        // oilSemi (14m), logTr (21m), farmTr (25m), and taskTr (28m).
+        const std::vector<WorldVehicleEntry> vehs{oilSemi, logTr, farmTr, taskTr, freeBed};
+        SaveState lpSave = save;
+        lpSave.revision = 302;
+        lpSave.cargoCapacityValid = true;
+        lpSave.truckCargoCapacity = 2;
+        lpSave.trailerCargoCapacity = 0;
+        RoutePlannerState lpPlan;
+        lpPlan.levelId = cherno.id;
+        lpPlan.slotBudget = 2;
+        const MapLogistics lpLogi =
+            BuildMapLogistics(cherno, gs, lpSave, cfg, strings, {}, &lpPlan, &vehs);
+        assert(lpLogi.loadPlan.valid && lpLogi.loadPlan.overCapacity);
+        assert(lpLogi.loadPlan.trailerName == "Trailer Sideboard 2");
+
+        std::cout << "[PASS] C++20 P1+P2+P3 (Multi-warehouse finite-stock split routing, "
+                     "directional tip-over & pitch stability, LoadPlan free cargo trailer hygiene) verified\n";
+    }
+
+    // 19. Onboard-aware GatewayAlert cargo deduplication (P1), WarehouseAlert depleted-warehouse
+    //     skip & finite-stock capping (P2), and case-insensitive watchpoint/upgrade tracking +
+    //     ApplyLockedPlan stationary yard-stock guard (P3)
+    {
+        // 19a. P1: Real Michigan Black River -> Smithville Dam gateway fires GatewayAlert when
+        //      empty, trims partially loaded cargo, and clears completely when fully loaded.
+        LevelInfo blackRiver;
+        assert(LoadLevel(dataDir, "level_us_01_01", blackRiver));
+        const Zone* gwZone = nullptr;
+        for (const Zone& z : blackRiver.zones) {
+            if (!z.gatewayToMap.empty()) {
+                gwZone = &z;
+                break;
+            }
+        }
+        assert(gwZone != nullptr);
+        LevelInfo destLevel;
+        assert(LoadLevel(dataDir, gwZone->gatewayToMap, destLevel));
+        const std::vector<LevelInfo> gwSiblings{destLevel};
+
+        GameState gs;
+        gs.valid = true;
+        gs.position = {gwZone->x + 15.0f, 0.0f, gwZone->z};
+        gs.forward = {0.0f, 0.0f, 1.0f};
+        Config cfg;
+        SaveState gwSave;
+        gwSave.valid = true;
+        gwSave.revision = 401;
+
+        const MapLogistics gwEmpty =
+            BuildMapLogistics(blackRiver, gs, gwSave, cfg, strings, gwSiblings);
+        assert(gwEmpty.gatewayAlert.active && !gwEmpty.gatewayAlert.needs.empty());
+        const std::string firstCid = gwEmpty.gatewayAlert.needs[0].cargoId;
+        const int firstNeed = gwEmpty.gatewayAlert.needs[0].totalNeeded;
+        assert(firstNeed >= 1);
+
+        // Carrying 1 unit of the first needed cargo trims it (or removes it if firstNeed == 1)
+        gwSave.revision = 402;
+        gwSave.cargoTelemetryValid = true;
+        gwSave.carriedCargos[firstCid] = CarriedCargo{firstCid, 1, 0, 0.0f};
+        const MapLogistics gwPartial =
+            BuildMapLogistics(blackRiver, gs, gwSave, cfg, strings, gwSiblings);
+        int partialCount = 0;
+        for (const GatewayNeed& gn : gwPartial.gatewayAlert.needs) {
+            if (gn.cargoId == firstCid) partialCount = gn.totalNeeded;
+        }
+        assert(partialCount == firstNeed - 1);
+
+        // Carrying all requested destination cargos clears GatewayAlert completely
+        gwSave.revision = 403;
+        for (const GatewayNeed& gn : gwEmpty.gatewayAlert.needs) {
+            gwSave.carriedCargos[gn.cargoId] =
+                CarriedCargo{gn.cargoId, gn.totalNeeded, 0, 0.0f};
+        }
+        const MapLogistics gwFull =
+            BuildMapLogistics(blackRiver, gs, gwSave, cfg, strings, gwSiblings);
+        assert(!gwFull.gatewayAlert.active);
+
+        // 19b. P2: Depleted warehouse (stock=0) must NOT shadow an adjacent stocked warehouse
+        //      (stock=1), and WarehouseAlert must cap countNeeded to the warehouse's finite stock.
+        LevelInfo synth;
+        synth.id = "level_test_wh_cap";
+        synth.loaded = true;
+        Zone depletedWh;
+        depletedWh.name = "WH_DEPLETED";
+        depletedWh.label = "Depleted Yard";
+        depletedWh.x = 0.0f;
+        depletedWh.z = 0.0f;
+        depletedWh.types = {"loading"};
+        depletedWh.loads = {{"CargoPipesSmall", 0}};
+        Zone stockedWh;
+        stockedWh.name = "WH_STOCKED";
+        stockedWh.label = "Stocked Depot";
+        stockedWh.x = 20.0f;
+        stockedWh.z = 0.0f;
+        stockedWh.types = {"loading"};
+        stockedWh.loads = {{"CargoPipesSmall", 1}};
+        Zone dropZ;
+        dropZ.name = "DROP_SITE";
+        dropZ.label = "Drop Site";
+        dropZ.x = 300.0f;
+        dropZ.z = 0.0f;
+        dropZ.types = {"unload"};
+        synth.zones = {depletedWh, stockedWh, dropZ};
+        for (size_t i = 0; i < synth.zones.size(); ++i) synth.zoneIndex[synth.zones[i].name] = i;
+
+        Quest qCap;
+        qCap.id = "TEST_FINITE_STOCK_CAP";
+        qCap.name = "Pipe Hauler";
+        qCap.kind = "task";
+        QuestStage stCap;
+        stCap.deliveries.push_back(StageDelivery{synth.id, "DROP_SITE", "CargoPipesSmall", 4});
+        qCap.stages.push_back(stCap);
+        synth.quests.push_back(qCap);
+        synth.questIndex[qCap.id] = 0;
+
+        GameState whGs;
+        whGs.valid = true;
+        whGs.position = {5.0f, 0.0f, 0.0f};  // Closer to WH_DEPLETED (5m) than WH_STOCKED (15m)
+        whGs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState whSave;
+        whSave.valid = true;
+        whSave.revision = 410;
+        ObjectiveState whObj;
+        whObj.id = qCap.id;
+        whObj.map = synth.id;
+        whObj.cargos.push_back(CargoNeed{synth.id, "DROP_SITE", "CargoPipesSmall", 0, 4});
+        whSave.active.push_back(whObj);
+
+        const MapLogistics whLogi = BuildMapLogistics(synth, whGs, whSave, cfg, strings);
+        assert(whLogi.warehouseAlert.active);
+        assert(whLogi.warehouseAlert.zoneId == "WH_STOCKED");
+        assert(whLogi.warehouseAlert.matches.size() == 1);
+        assert(whLogi.warehouseAlert.matches[0].countNeeded == 1);
+
+        // 19c. P3a: Case-insensitive watchpoint & upgrade matching across real Michigan Black River
+        SaveState wpSave;
+        wpSave.valid = true;
+        wpSave.revision = 420;
+        std::string upperMap = blackRiver.id;
+        for (char& c : upperMap) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int expectedWps = 0;
+        int expectedUpgs = 0;
+        const Zone* firstUpg = nullptr;
+        auto hasType = [](const Zone& z, const char* t) {
+            return std::find(z.types.begin(), z.types.end(), t) != z.types.end();
+        };
+        for (const Zone& z : blackRiver.zones) {
+            std::string upperName = z.name;
+            for (char& c : upperName) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            if (hasType(z, "watchpoint")) {
+                ++expectedWps;
+                wpSave.discoveredWatchpoints[upperMap].insert(upperName);
+            }
+            if (hasType(z, "upgrade")) {
+                ++expectedUpgs;
+                if (!firstUpg) firstUpg = &z;
+                wpSave.collectedUpgrades[upperMap].insert(upperName);
+            }
+        }
+        assert(expectedWps > 0 && expectedUpgs > 0 && firstUpg != nullptr);
+        GameState upgGs;
+        upgGs.valid = true;
+        upgGs.position = {firstUpg->x + 5.0f, 0.0f, firstUpg->z};
+        upgGs.forward = {1.0f, 0.0f, 0.0f};
+        const MapLogistics wpLogi = BuildMapLogistics(blackRiver, upgGs, wpSave, cfg, strings);
+        assert(wpLogi.watchpointsDone == expectedWps && wpLogi.watchpointsTotal == expectedWps);
+        assert(wpLogi.upgradesDone == expectedUpgs && wpLogi.upgradesTotal == expectedUpgs);
+        assert(!wpLogi.hasNearbyUpgrade);
+
+        // 19d. P3b: ApplyLockedPlan rejects stationary off-bed warehouse yard stock (>6.5m away)
+        //      while still completing pickups once the player moves or packs the cargo.
+        SaveState lpBaseSave = whSave;
+        lpBaseSave.revision = 430;
+        lpBaseSave.tracked = qCap.id;
+        lpBaseSave.trackedMap = synth.id;
+        lpBaseSave.trackedMaps.insert(synth.id);
+        RoutePlannerState lpPlanner;
+        lpPlanner.levelId = synth.id;
+        const MapLogistics initialPlan =
+            BuildMapLogistics(synth, whGs, lpBaseSave, cfg, strings, {}, &lpPlanner);
+        assert(initialPlan.route.active && !initialPlan.route.stops.empty());
+        assert(initialPlan.route.stops[0].kind == RouteStopKind::Pickup);
+        const LockedPlan locked = CaptureLockedPlan(initialPlan, synth.id);
+
+        // Parked at WH_STOCKED with empty truck bed, loose warehouse yard stock 11m away
+        GameState parkedGs = whGs;
+        parkedGs.position = {20.0f, 0.0f, 0.0f};
+        parkedGs.speedKmh = 0.0f;
+        SaveState yardSave = lpBaseSave;
+        yardSave.revision = 431;
+        yardSave.cargoTelemetryValid = true;
+        yardSave.carriedCargos["CargoPipesSmall"] = CarriedCargo{"CargoPipesSmall", 0, 1, 11.0f};
+        MapLogistics lockedAtYard = initialPlan;
+        ApplyLockedPlan(lockedAtYard, locked, yardSave, &lpPlanner, &synth, &strings, &parkedGs);
+        assert(!lockedAtYard.route.stops[0].completed);
+
+        // Once packed on the bed, the locked pickup completes cleanly
+        SaveState packedSave = lpBaseSave;
+        packedSave.revision = 432;
+        packedSave.cargoTelemetryValid = true;
+        packedSave.carriedCargos["CargoPipesSmall"] = CarriedCargo{"CargoPipesSmall", 1, 0, 0.5f};
+        MapLogistics lockedPacked = initialPlan;
+        ApplyLockedPlan(lockedPacked, locked, packedSave, &lpPlanner, &synth, &strings, &parkedGs);
+        assert(lockedPacked.route.stops[0].completed);
+
+        // Moving away from the yard (>3.5 km/h) with loose cargo on crane/flatbed also completes
+        GameState movingGs = parkedGs;
+        movingGs.speedKmh = 8.0f;
+        SaveState looseHaulSave = lpBaseSave;
+        looseHaulSave.revision = 433;
+        looseHaulSave.cargoTelemetryValid = true;
+        looseHaulSave.carriedCargos["CargoPipesSmall"] = CarriedCargo{"CargoPipesSmall", 0, 1, 11.0f};
+        MapLogistics lockedMoving = initialPlan;
+        ApplyLockedPlan(lockedMoving, locked, looseHaulSave, &lpPlanner, &synth, &strings, &movingGs);
+        assert(lockedMoving.route.stops[0].completed);
+
+        std::cout << "[PASS] C++20 P1+P2+P3 (Onboard-aware GatewayAlert dedup, WarehouseAlert "
+                     "depleted skip & finite-stock cap, case-insensitive watchpoints/upgrades & "
+                     "ApplyLockedPlan yard-stock guard) verified\n";
+    }
+
+    // 20. Multi-hop region GatewayAlert lookahead (P1), LoadPlan multi-cargo hub aggregation &
+    //     active-stage priority + log-trailer hygiene (P2), and RefreshLogisticsSpatial live
+    //     LoadPlan/CargoDemand distances + proximity banner hysteresis + BuildMinimalLogistics
+    //     yard-stock guard (P3)
+    {
+        Config cfg;
+        auto makeZone = [](const std::string& name, const std::string& label, float x, float z,
+                           std::vector<std::string> types, std::vector<ZoneCargo> loads = {},
+                           std::string gwTo = {}) {
+            Zone zn;
+            zn.name = name;
+            zn.label = label;
+            zn.x = x;
+            zn.z = z;
+            zn.types = std::move(types);
+            zn.loads = std::move(loads);
+            zn.gatewayToMap = std::move(gwTo);
+            return zn;
+        };
+
+        // 20a. P1: 3-map chain (Hub -> Mid -> Deep). Deep needs Metal Beams (only on Hub) and
+        //      Bricks (available on Mid). Hub gateway -> Mid must alert for Metal Beams with
+        //      viaDeeperMapName populated, omit Bricks, and clear once Metal Beams are onboard.
+        LevelInfo hub;
+        hub.id = "level_test_hub";
+        hub.loaded = true;
+        hub.zones = {
+            makeZone("WH_HUB", "Hub Steel Mill", 500.0f, 0.0f, {"loading"}, {{"CargoMetalBeams", -1}}),
+            makeZone("GW_TO_MID", "Tunnel to Mid", 0.0f, 0.0f, {"gateway"}, {}, "level_test_mid"),
+        };
+        for (size_t i = 0; i < hub.zones.size(); ++i) hub.zoneIndex[hub.zones[i].name] = i;
+
+        LevelInfo mid;
+        mid.id = "level_test_mid";
+        mid.loaded = true;
+        mid.zones = {
+            makeZone("WH_MID", "Mid Brickyard", 200.0f, 0.0f, {"loading"}, {{"CargoBricks", -1}}),
+            makeZone("GW_TO_DEEP", "Tunnel to Deep", 400.0f, 0.0f, {"gateway"}, {}, "level_test_deep"),
+        };
+        for (size_t i = 0; i < mid.zones.size(); ++i) mid.zoneIndex[mid.zones[i].name] = i;
+
+        LevelInfo deep;
+        deep.id = "level_test_deep";
+        deep.loaded = true;
+        deep.zones = {makeZone("DEEP_DROP", "Deep Outpost", 100.0f, 0.0f, {"unload"})};
+        deep.zoneIndex[deep.zones[0].name] = 0;
+        Quest deepQ;
+        deepQ.id = "TEST_DEEP_CHAIN_Q";
+        deepQ.name = "Deep Supply";
+        deepQ.kind = "task";
+        QuestStage deepSt;
+        deepSt.deliveries.push_back(StageDelivery{deep.id, "DEEP_DROP", "CargoMetalBeams", 2});
+        deepSt.deliveries.push_back(StageDelivery{deep.id, "DEEP_DROP", "CargoBricks", 2});
+        deepQ.stages.push_back(deepSt);
+        deep.quests.push_back(deepQ);
+        deep.questIndex[deepQ.id] = 0;
+
+        const std::vector<LevelInfo> chainSibs{mid, deep};
+        GameState gwGs;
+        gwGs.valid = true;
+        gwGs.position = {10.0f, 0.0f, 0.0f};
+        gwGs.forward = {-1.0f, 0.0f, 0.0f};
+        SaveState gwSave;
+        gwSave.valid = true;
+        gwSave.revision = 501;
+
+        const MapLogistics chainEmpty =
+            BuildMapLogistics(hub, gwGs, gwSave, cfg, strings, chainSibs);
+        assert(chainEmpty.gatewayAlert.active);
+        assert(chainEmpty.gatewayAlert.needs.size() == 1);
+        assert(chainEmpty.gatewayAlert.needs[0].cargoId == "CargoMetalBeams");
+        assert(chainEmpty.gatewayAlert.needs[0].totalNeeded == 2);
+        assert(chainEmpty.gatewayAlert.needs[0].availableHere);
+        assert(!chainEmpty.gatewayAlert.needs[0].viaDeeperMapName.empty());
+
+        // Carrying the 2 Metal Beams clears the multi-hop GatewayAlert cleanly
+        gwSave.revision = 502;
+        gwSave.cargoTelemetryValid = true;
+        gwSave.carriedCargos["CargoMetalBeams"] = CarriedCargo{"CargoMetalBeams", 2, 0, 0.0f};
+        const MapLogistics chainLoaded =
+            BuildMapLogistics(hub, gwGs, gwSave, cfg, strings, chainSibs);
+        assert(!chainLoaded.gatewayAlert.active);
+
+        // 20b. P2: LoadPlan aggregates co-stocked cargos at hub warehouses, refuses future-only
+        //      hijacking, and recommends a free log trailer for log-only bulk loads.
+        LevelInfo lpLv;
+        lpLv.id = "level_test_loadplan";
+        lpLv.loaded = true;
+        lpLv.zones = {
+            makeZone("MILL_A", "Sawmill", 100.0f, 0.0f, {"loading"}, {{"CargoWoodenPlanks", -1}}),
+            makeZone("HUB_B", "Logistics Hub", 300.0f, 0.0f, {"loading"},
+                     {{"CargoMetalBeams", -1}, {"CargoWoodenPlanks", -1}}),
+            makeZone("FUT_C", "Future Depot", 80.0f, 0.0f, {"loading"}, {{"CargoConcreteBlocks", -1}}),
+            makeZone("DROP_Z", "Build Site", 600.0f, 0.0f, {"unload"}),
+        };
+        for (size_t i = 0; i < lpLv.zones.size(); ++i) lpLv.zoneIndex[lpLv.zones[i].name] = i;
+
+        // Current open quest needs Planks x2 + Beams x2; locked future quest needs 10 Concrete Blocks
+        Quest openQ;
+        openQ.id = "TEST_LP_OPEN";
+        openQ.name = "Active Build";
+        openQ.kind = "task";
+        QuestStage openSt;
+        openSt.deliveries.push_back(StageDelivery{lpLv.id, "DROP_Z", "CargoWoodenPlanks", 2});
+        openSt.deliveries.push_back(StageDelivery{lpLv.id, "DROP_Z", "CargoMetalBeams", 2});
+        openQ.stages.push_back(openSt);
+
+        Quest lockedQ;
+        lockedQ.id = "TEST_LP_FUTURE";
+        lockedQ.name = "Locked Future";
+        lockedQ.kind = "contract";
+        lockedQ.blockers = {"TEST_LP_OPEN"};
+        QuestStage futSt;
+        futSt.deliveries.push_back(StageDelivery{lpLv.id, "DROP_Z", "CargoConcreteBlocks", 10});
+        lockedQ.stages.push_back(futSt);
+
+        lpLv.quests = {openQ, lockedQ};
+        for (size_t i = 0; i < lpLv.quests.size(); ++i) lpLv.questIndex[lpLv.quests[i].id] = i;
+
+        GameState lpGs;
+        lpGs.valid = true;
+        lpGs.position = {0.0f, 0.0f, 0.0f};
+        lpGs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState lpSave;
+        lpSave.valid = true;
+        lpSave.revision = 510;
+        RoutePlannerState lpPlan;
+        lpPlan.levelId = lpLv.id;
+        lpPlan.slotBudget = 0;
+        lpPlan.slotBudgetManual = true;
+
+        MapLogistics lpLogi = BuildMapLogistics(lpLv, lpGs, lpSave, cfg, strings, {}, &lpPlan);
+        assert(lpLogi.loadPlan.valid);
+        assert(lpLogi.loadPlan.zoneId == "HUB_B");
+        assert(lpLogi.loadPlan.items.size() == 2);
+        assert(lpLogi.loadPlan.units == 4);
+
+        // Log-only map recommends nearest free log trailer instead of closer flatbed trailer
+        LevelInfo logLv;
+        logLv.id = "level_test_logs";
+        logLv.loaded = true;
+        logLv.zones = {
+            makeZone("LOG_STATION", "Log Station", 250.0f, 0.0f, {"loading"}, {{"CargoLogsMedium", -1}}),
+            makeZone("LOG_DROP", "Sawmill", 700.0f, 0.0f, {"unload"}),
+        };
+        for (size_t i = 0; i < logLv.zones.size(); ++i) logLv.zoneIndex[logLv.zones[i].name] = i;
+        Quest logQ;
+        logQ.id = "TEST_LOG_RUN";
+        logQ.name = "Timber Run";
+        logQ.kind = "task";
+        QuestStage logStage;
+        logStage.deliveries.push_back(StageDelivery{logLv.id, "LOG_DROP", "CargoLogsMedium", 2});
+        logQ.stages.push_back(logStage);
+        logLv.quests = {logQ};
+        logLv.questIndex[logQ.id] = 0;
+
+        WorldVehicleEntry nearBed{"trailer_sideboard_2", "Sideboard Trailer", "trailer", "",
+                                  logLv.id, 40.0f, 0.0f, 0.0f, 0.0f};
+        WorldVehicleEntry freeLog{"trailer_log_medium", "Log Carrier", "trailer", "",
+                                  logLv.id, 180.0f, 0.0f, 0.0f, 0.0f};
+        const std::vector<WorldVehicleEntry> logVehs{nearBed, freeLog};
+        SaveState logSave;
+        logSave.valid = true;
+        logSave.revision = 515;
+        RoutePlannerState logPlan;
+        logPlan.levelId = logLv.id;
+        logPlan.slotBudget = 2;
+        logPlan.slotBudgetManual = true;
+        const MapLogistics logLogi =
+            BuildMapLogistics(logLv, lpGs, logSave, cfg, strings, {}, &logPlan, &logVehs);
+        assert(logLogi.loadPlan.valid && logLogi.loadPlan.hasLogs && logLogi.loadPlan.needsLogTrailer);
+        assert(logLogi.loadPlan.trailerName == "Log Carrier");
+        assert(logLogi.loadPlan.hasTrailerPos && std::fabs(logLogi.loadPlan.trailerDist - 180.0f) < 1.0f);
+
+        // 20c. P3: RefreshLogisticsSpatial updates LoadPlan/CargoDemand distances & dismisses
+        //      stale proximity banners when driving far away; BuildMinimalLogistics filters
+        //      stationary off-bed warehouse yard stock cleanly.
+        GameState atHubGs = lpGs;
+        atHubGs.position = {305.0f, 0.0f, 0.0f};
+        atHubGs.speedKmh = 0.0f;
+        MapLogistics liveSnap = BuildMapLogistics(lpLv, atHubGs, lpSave, cfg, strings, {}, &lpPlan);
+        assert(liveSnap.warehouseAlert.active);
+        assert(liveSnap.loadPlan.valid && liveSnap.loadPlan.dist < 10.0f);
+
+        GameState farGs = atHubGs;
+        farGs.position = {1300.0f, 0.0f, 0.0f};
+        RefreshLogisticsSpatial(liveSnap, farGs, cfg);
+        assert(!liveSnap.warehouseAlert.active);
+        assert(std::fabs(liveSnap.loadPlan.dist - 1000.0f) < 1.5f);
+        bool demandDistUpdated = false;
+        for (const CargoDemandRow& cr : liveSnap.cargoDemand) {
+            if (cr.cargoId == "CargoMetalBeams" && cr.hasLocalSource &&
+                std::fabs(cr.sourceDist - 1000.0f) < 1.5f) {
+                demandDistUpdated = true;
+            }
+        }
+        assert(demandDistUpdated);
+
+        // GatewayAlert also auto-dismisses when player drives far past gatewayAlertMeters * 1.15
+        MapLogistics gwSnap = chainEmpty;
+        assert(gwSnap.gatewayAlert.active);
+        GameState farGwGs = gwGs;
+        farGwGs.position = {1000.0f, 0.0f, 0.0f};
+        RefreshLogisticsSpatial(gwSnap, farGwGs, cfg);
+        assert(!gwSnap.gatewayAlert.active);
+
+        // BuildMinimalLogistics ignores stationary yard stock (>6.5m) while keeping packed cargo
+        SaveState minYardSave;
+        minYardSave.valid = true;
+        minYardSave.cargoTelemetryValid = true;
+        minYardSave.carriedCargos["CargoMetalBeams"] =
+            CarriedCargo{"CargoMetalBeams", 0, 1, 11.0f};
+        const MapLogistics minYard = BuildMinimalLogistics(&lpLv, minYardSave, strings, &atHubGs);
+        assert(!minYard.onboardHold);
+
+        SaveState minPackedSave;
+        minPackedSave.valid = true;
+        minPackedSave.cargoTelemetryValid = true;
+        minPackedSave.carriedCargos["CargoMetalBeams"] =
+            CarriedCargo{"CargoMetalBeams", 1, 0, 0.5f};
+        const MapLogistics minPacked =
+            BuildMinimalLogistics(&lpLv, minPackedSave, strings, &atHubGs);
+        assert(minPacked.onboardHold && minPacked.onboardUnits == 1);
+
+        std::cout << "[PASS] C++20 P1+P2+P3 (Multi-hop GatewayAlert lookahead, LoadPlan hub "
+                     "aggregation + active priority + log-trailer hygiene, RefreshLogisticsSpatial "
+                     "& BuildMinimalLogistics yard-stock guard) verified\n";
     }
 
     ImGui::DestroyContext();

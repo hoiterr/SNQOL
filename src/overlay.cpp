@@ -55,6 +55,22 @@ std::string g_minimalLevel;
 uint64_t g_minimalSaveRev = ~0ULL;
 std::chrono::steady_clock::time_point g_lastToastTick = std::chrono::steady_clock::now();
 std::string g_captureLevel;
+ConfigAutoSaver g_configAutoSaver{};
+
+double NowSteadySec() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void MarkConfigDirty() { g_configAutoSaver.MarkDirty(NowSteadySec()); }
+
+void FlushConfigIfDue() {
+    if (!g_configAutoSaver.ShouldFlush(NowSteadySec())) return;
+    Config toSave = g_config;
+    toSave.showLogisticsBoard = false;  // transient full-screen board should not reopen on boot
+    SaveConfig(g_modDir, toSave);
+    g_configAutoSaver.MarkFlushed();
+}
 
 void PushToast(const std::string& msg, ImU32 accent = IM_COL32(64, 198, 255, 255)) {
     g_toast.text = msg;
@@ -218,6 +234,7 @@ void HandleHotkeys() {
                 g_routePlanner.slotBudgetManual = true;
                 g_routePlanner.slotBudget = kBudgets[0];
                 g_config.routeSlotBudget = kBudgets[0];
+                MarkConfigDirty();
                 ++g_routePlanner.revision;
                 PushToast("Route Slot Budget: 2 slots", IM_COL32(64, 198, 255, 255));
                 Log("route: slot budget=2 (manual)");
@@ -233,6 +250,7 @@ void HandleHotkeys() {
                     g_routePlanner.slotBudgetManual = false;
                     g_routePlanner.slotBudget = 4;
                     g_config.routeSlotBudget = 4;
+                    MarkConfigDirty();
                     ++g_routePlanner.revision;
                     PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
                     Log("route: slot budget=auto");
@@ -240,6 +258,7 @@ void HandleHotkeys() {
                     const int next = (idx >= 0) ? kBudgets[idx + 1] : 4;
                     g_routePlanner.slotBudget = next;
                     g_config.routeSlotBudget = next;
+                    MarkConfigDirty();
                     ++g_routePlanner.revision;
                     PushToast(next > 0
                                   ? ("Route Slot Budget: " + std::to_string(next) + " slots")
@@ -277,16 +296,20 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyToggleMinimap)) {
         g_config.minimapEnabled = !g_config.minimapEnabled;
+        MarkConfigDirty();
         Log("hotkey: minimap %s", g_config.minimapEnabled ? "on" : "off");
     }
     if (Pressed(g_config.hotkeyToggleStatus)) {
         g_config.showStatus = !g_config.showStatus;
+        MarkConfigDirty();
     }
     if (Pressed(g_config.hotkeyToggleQuest)) {
         g_config.showQuestPanel = !g_config.showQuestPanel;
+        MarkConfigDirty();
     }
     if (Pressed(g_config.hotkeyToggleNearby)) {
         g_config.showNearbyNeeds = !g_config.showNearbyNeeds;
+        MarkConfigDirty();
     }
     if (Pressed(g_config.hotkeyToggleBoard)) {
         g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
@@ -298,12 +321,14 @@ void HandleHotkeys() {
         if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
             g_config.boardTab = (g_config.boardTab + 1) % 3;
             g_boardPage = 0;
+            MarkConfigDirty();
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
             Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
         }
         if (Pressed(g_config.hotkeyBoardPrevTab)) {
             g_config.boardTab = (g_config.boardTab + 2) % 3;
             g_boardPage = 0;
+            MarkConfigDirty();
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
             Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
         }
@@ -317,12 +342,14 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyCyclePreset)) {
         g_config.hudPreset = (g_config.hudPreset + 1) % 4;
+        MarkConfigDirty();
         static constexpr const char* kPresetNames[4] = {"Full", "Focused", "Minimal", "Hidden"};
         PushToast(std::string("HUD Preset: ") + kPresetNames[g_config.hudPreset]);
         Log("hotkey: hud preset=%s", kPresetNames[g_config.hudPreset]);
     }
     if (Pressed(g_config.hotkeyCycleCorner)) {
         g_config.minimapCorner = (g_config.minimapCorner + 1) % 4;
+        MarkConfigDirty();
         static constexpr const char* kCornerNames[4] = {"Top-Right", "Top-Left", "Bottom-Right",
                                                         "Bottom-Left"};
         PushToast(std::string("Minimap Corner: ") + kCornerNames[g_config.minimapCorner]);
@@ -330,14 +357,17 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyToggleRotate)) {
         g_config.rotateWithPlayer = !g_config.rotateWithPlayer;
+        MarkConfigDirty();
         PushToast(g_config.rotateWithPlayer ? "Minimap: Heading-Up" : "Minimap: North-Up");
         Log("hotkey: rotate %s", g_config.rotateWithPlayer ? "on" : "off");
     }
     if (Pressed(g_config.hotkeyToggleHud)) {
         g_config.showMinimapHud = !g_config.showMinimapHud;
+        MarkConfigDirty();
     }
     if (Pressed(g_config.hotkeyCycleZoom)) {
         g_config.minimapZoomStep = (g_config.minimapZoomStep + 1) % 3;
+        MarkConfigDirty();
         static constexpr const char* kZoomNames[3] = {
             "Cruising", "Regional (520m)", "Full-Map Tactical"};
         PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
@@ -347,18 +377,22 @@ void HandleHotkeys() {
     if (Pressed(g_config.hotkeyZoomIn) || Pressed(VK_ADD)) {
         if (g_config.minimapZoomStep > 0) {
             --g_config.minimapZoomStep;
+            MarkConfigDirty();
             static constexpr const char* kZoomNames[3] = {
                 "Cruising", "Regional (520m)", "Full-Map Tactical"};
             PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
         } else {
             g_config.zoomMeters = std::clamp(g_config.zoomMeters * 0.8f, 40.0f, 1200.0f);
+            MarkConfigDirty();
         }
     }
     if (Pressed(g_config.hotkeyZoomOut) || Pressed(VK_SUBTRACT)) {
         if (g_config.minimapZoomStep == 0 && g_config.zoomMeters < 420.0f) {
             g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
+            MarkConfigDirty();
         } else if (g_config.minimapZoomStep < 2) {
             ++g_config.minimapZoomStep;
+            MarkConfigDirty();
             static constexpr const char* kZoomNames[3] = {
                 "Cruising", "Regional (520m)", "Full-Map Tactical"};
             PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
@@ -366,6 +400,7 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyReload)) {
         g_config = LoadConfig(g_modDir);
+        g_configAutoSaver.Clear();
         g_overpackRadiusMeters.store(g_config.overpackRadiusMeters, std::memory_order_relaxed);
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
         ++g_routePlanner.revision;
@@ -504,6 +539,7 @@ void DrawFrame() {
     if (g_toast.remainingSec > 0.0f) {
         g_toast.remainingSec = std::max(0.0f, g_toast.remainingSec - dtSec);
     }
+    FlushConfigIfDue();
 
     // Submit logistics computation to background worker (O(1) non-blocking, coalesced).
     // Gate submission on visible HUD consumers AND skip background scanning while Alt+L
@@ -574,7 +610,7 @@ void DrawFrame() {
                 } else {
                     if (g_frameLogiGen != 0 || g_minimalLevel != level->id ||
                         g_minimalSaveRev != save.revision) {
-                        g_frameLogi = BuildMinimalLogistics(level, save, g_data.strings());
+                        g_frameLogi = BuildMinimalLogistics(level, save, g_data.strings(), &gs);
                         g_frameLogiGen = 0;
                         g_frameLogiLevel.clear();
                         g_minimalLevel = level->id;
@@ -589,7 +625,7 @@ void DrawFrame() {
                     g_lockedPlannerRev != g_routePlanner.revision ||
                     g_frameLogiLevel != level->id) {
                     ApplyLockedPlan(g_frameLogi, g_lockedPlan, save, &g_routePlanner, level,
-                                    &g_data.strings());
+                                    &g_data.strings(), &gs);
                     g_lockedPlanApplied = true;
                     g_lockedSaveRev = save.revision;
                     g_lockedPlannerRev = g_routePlanner.revision;
@@ -601,7 +637,7 @@ void DrawFrame() {
         }
     } else if (hudVisible) {
         if (g_frameLogiGen != 0 || !g_minimalLevel.empty() || g_minimalSaveRev != save.revision) {
-            g_frameLogi = BuildMinimalLogistics(nullptr, save, g_data.strings());
+            g_frameLogi = BuildMinimalLogistics(nullptr, save, g_data.strings(), &gs);
             g_frameLogiGen = 0;
             g_frameLogiLevel.clear();
             g_minimalLevel.clear();

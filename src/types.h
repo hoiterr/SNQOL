@@ -361,6 +361,142 @@ struct FuelRangeEstimator {
     }
 };
 
+// Returns the largest byte length <= maxBytes that ends cleanly on a valid UTF-8 codepoint boundary.
+inline size_t Utf8SafePrefixBytes(std::string_view text, size_t maxBytes) {
+    const size_t limit = std::min(maxBytes, text.size());
+    size_t pos = 0;
+    while (pos < limit) {
+        const unsigned char c = static_cast<unsigned char>(text[pos]);
+        size_t len = 1;
+        if (c < 0x80) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else break;
+        if (pos + len > limit) break;
+        bool ok = true;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(text[pos + k]) & 0xC0) != 0x80) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        pos += len;
+    }
+    return pos;
+}
+
+inline std::string ShortenUtf8(std::string_view value, size_t limit) {
+    if (value.size() <= limit) return std::string(value);
+    if (limit < 4) return std::string(value.substr(0, Utf8SafePrefixBytes(value, limit)));
+    const size_t cut = Utf8SafePrefixBytes(value, limit - 3);
+    std::string out(value.substr(0, cut));
+    out += "...";
+    return out;
+}
+
+// Bounded, infinite-loop-proof dash stepper for DX11 minimap polylines.
+// Keeps `phase` normalized in [0, dashLen + gapLen), guards non-finite inputs, and breaks if
+// floating-point ULP prevents cursor progress or `maxIters` is reached.
+struct DashInterval {
+    float start = 0.0f;
+    float end = 0.0f;
+};
+
+inline void StepDashSegment(float segLen, float& phase, float dashLen, float gapLen,
+                            std::vector<DashInterval>& out, int maxIters = 512) {
+    out.clear();
+    if (!std::isfinite(segLen) || segLen <= 0.0f || !std::isfinite(dashLen) ||
+        !std::isfinite(gapLen) || dashLen <= 0.0f || gapLen < 0.0f) {
+        return;
+    }
+    const float period = dashLen + gapLen;
+    if (!std::isfinite(period) || period <= 0.0f) return;
+    if (!std::isfinite(phase)) phase = 0.0f;
+    phase = std::fmod(phase, period);
+    if (phase < 0.0f) phase += period;
+    if (phase >= period) phase = 0.0f;
+
+    float cursor = 0.0f;
+    for (int iter = 0; iter < maxIters && cursor < segLen; ++iter) {
+        const float rem = segLen - cursor;
+        float step = 0.0f;
+        if (phase < dashLen) {
+            step = std::min(rem, dashLen - phase);
+            if (step > 0.0f) {
+                out.push_back(DashInterval{cursor, cursor + step});
+            }
+        } else {
+            step = std::min(rem, period - phase);
+        }
+        const float nextCursor = cursor + step;
+        if (!(nextCursor > cursor)) break;  // no representable float progress left
+        cursor = nextCursor;
+        phase = std::fmod(phase + step, period);
+        if (phase < 0.0f) phase += period;
+        if (phase >= period) phase = 0.0f;
+    }
+}
+
+// Debounces rapid in-game hotkey edits (e.g. zoom +/- taps) into a single atomic config flush.
+struct ConfigAutoSaver {
+    bool dirty = false;
+    double lastDirtySec = 0.0;
+    double debounceSec = 1.5;
+
+    void MarkDirty(double nowSec) {
+        dirty = true;
+        lastDirtySec = nowSec;
+    }
+    void Clear() { dirty = false; }
+    bool ShouldFlush(double nowSec, bool force = false) const {
+        if (!dirty) return false;
+        return force || (nowSec - lastDirtySec >= debounceSec) || (nowSec < lastDirtySec);
+    }
+    void MarkFlushed() { dirty = false; }
+};
+
+// Best-fit-decreasing rack assignment for the Rig Cargo Bay schematic so mixed truck+trailer loads
+// (e.g. a 4-slot trailer cargo + two 1-slot bed cargos) always display every packed cargo item.
+struct RackAssignment {
+    std::vector<size_t> bedIndices;
+    std::vector<size_t> trailerIndices;
+};
+
+inline RackAssignment AssignCargoSpansToRacks(const std::vector<int>& spanSlots, int bedSlots,
+                                              int trailerSlots) {
+    RackAssignment out;
+    std::vector<size_t> order(spanSlots.size());
+    for (size_t i = 0; i < spanSlots.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return spanSlots[a] > spanSlots[b];
+    });
+    int bedRem = std::max(0, bedSlots);
+    int trlRem = std::max(0, trailerSlots);
+    for (size_t idx : order) {
+        const int sz = std::max(1, spanSlots[idx]);
+        const bool fitsBed = (sz <= bedRem);
+        const bool fitsTrl = (sz <= trlRem);
+        if (fitsBed && fitsTrl) {
+            if (bedRem <= trlRem) {
+                out.bedIndices.push_back(idx);
+                bedRem -= sz;
+            } else {
+                out.trailerIndices.push_back(idx);
+                trlRem -= sz;
+            }
+        } else if (fitsBed) {
+            out.bedIndices.push_back(idx);
+            bedRem -= sz;
+        } else if (fitsTrl) {
+            out.trailerIndices.push_back(idx);
+            trlRem -= sz;
+        }
+    }
+    return out;
+}
+
 struct CargoNeed {
     std::string map;
     std::string zone;
@@ -641,6 +777,49 @@ inline bool IsPhasedBuildingStateBuilt(std::string_view rawState) noexcept {
         }
     }
     return false;
+}
+
+// Directional roll/pitch stability evaluation for the HUD tilt gauge.
+// Predicts roll 0.40s ahead ONLY when angular velocity is worsening tilt (moving away
+// from upright), avoiding false red flashes while counter-steering/winching back level,
+// while catching fast side-slope tip-overs early and flagging steep nose/tail pitch hazards.
+struct TiltStability {
+    bool warn = false;
+    bool danger = false;
+    bool dynamicTipPredicted = false;
+    bool pitchHazard = false;
+    float predictedRollDeg = 0.0f;
+};
+
+inline TiltStability EvaluateTiltStability(float rollDeg, float rollRateDegPerSec,
+                                           float pitchDeg) noexcept {
+    TiltStability out;
+    if (!std::isfinite(rollDeg)) rollDeg = 0.0f;
+    if (!std::isfinite(rollRateDegPerSec)) rollRateDegPerSec = 0.0f;
+    if (!std::isfinite(pitchDeg)) pitchDeg = 0.0f;
+    constexpr float kLookaheadSec = 0.40f;
+    const float absRoll = std::fabs(rollDeg);
+    const float absPitch = std::fabs(pitchDeg);
+    const float pred = rollDeg + rollRateDegPerSec * kLookaheadSec;
+    out.predictedRollDeg = pred;
+    const float absPred = std::fabs(pred);
+    const bool worsening = (absPred > absRoll + 0.5f) &&
+                           ((rollDeg * rollRateDegPerSec >= 0.0f) || absPred >= 25.0f);
+    const bool staticRollDanger = absRoll >= 22.0f;
+    const bool dynamicRollDanger =
+        worsening && absPred >= 25.0f && std::fabs(rollRateDegPerSec) >= 12.0f;
+    const bool pitchDanger = absPitch >= 30.0f;
+    out.danger = staticRollDanger || dynamicRollDanger || pitchDanger;
+    out.dynamicTipPredicted = dynamicRollDanger && !staticRollDanger;
+    out.pitchHazard = pitchDanger || (!out.danger && absPitch >= 20.0f);
+    if (!out.danger) {
+        const bool staticRollWarn = absRoll >= 12.0f;
+        const bool dynamicRollWarn =
+            worsening && absPred >= 16.0f && std::fabs(rollRateDegPerSec) >= 10.0f;
+        const bool pitchWarn = absPitch >= 20.0f;
+        out.warn = staticRollWarn || dynamicRollWarn || pitchWarn;
+    }
+    return out;
 }
 
 // Display-only prettifier: strips trailing _DESC/_REWARD/_CNT/_OBJ/_TSK suffixes

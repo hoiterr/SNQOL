@@ -72,6 +72,8 @@ struct TrackedCargoRow {
     bool hasLocalSource = false;
     bool sourceIsCraft = false;
     std::string craftRecipeHint;
+    std::vector<ZoneCargo> craftInputs;
+    int craftOutCount = 1;
     std::string sourceZoneId;
     std::string sourceZoneName;
     float sourceX = 0.0f;
@@ -184,6 +186,7 @@ struct GatewayNeed {
     int jobCount = 0;
     int slots = 1;
     bool availableHere = false;
+    std::string viaDeeperMapName;  // non-empty when needed on a deeper map reached via this gateway
 };
 
 struct GatewayAlert {
@@ -216,6 +219,8 @@ struct CargoDemandRow {
     std::string craftRecipeHint;
     std::string sourceZoneId;
     std::string sourceZoneName;
+    float sourceX = 0.0f;
+    float sourceZ = 0.0f;
     float sourceDist = 0.0f;
     int sourceStock = -1;
     int localSpawnUnits = 0;
@@ -247,6 +252,8 @@ struct LoadPlan {
     bool valid = false;
     std::string zoneId;
     std::string zoneName;
+    float zoneX = 0.0f;
+    float zoneZ = 0.0f;
     float dist = 0.0f;
     int units = 0;
     int slots = 0;             // slots actually planned after the cap
@@ -255,7 +262,11 @@ struct LoadPlan {
     bool overCapacity = false; // requiredSlots > slotBudget: the truck alone cannot take it
     bool overpack = false;     // Alt+O: carry the excess loose on top instead of leaving it
     bool hasLogs = false;      // includes dedicated log-carrier loads (not counted in flatbed slots)
-    std::string trailerName;   // nearest trailer / attach point when overCapacity
+    bool needsLogTrailer = false;  // log-only bulk load: recommend nearest free log trailer/store
+    std::string trailerName;   // nearest trailer / attach point when overCapacity or needsLogTrailer
+    bool hasTrailerPos = false;
+    float trailerX = 0.0f;
+    float trailerZ = 0.0f;
     float trailerDist = 0.0f;
     std::vector<LoadPlanItem> items;
 };
@@ -385,9 +396,11 @@ struct RouteStop {
     int onTruckUnits = 0;
     int onTruckLooseUnits = 0;
     bool completedByManual = false;
+    bool isCraft = false;
+    std::string craftRecipeHint;
     std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
     std::vector<RouteStopItem> items;
-    std::string headline;  // e.g. "PICK UP @ Lumber Mill"
+    std::string headline;  // e.g. "PICK UP @ Lumber Mill" or "CRAFT @ Steel Mill"
     std::string reason;    // why this stop exists: "load for <contract>" / "deliver for <contract>"
     std::string detail;    // e.g. "Planks x2 [2s] (Tracked) + x1 [1s] (Bridge)"
 };
@@ -519,7 +532,7 @@ LockedPlan CaptureLockedPlan(const MapLogistics& logi, const std::string& levelI
 // accept stops complete monotonically and activeStopIndex advances to the next unfinished stop.
 void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveState& save,
                      const RoutePlannerState* planner, const LevelInfo* level = nullptr,
-                     const StringTable* strings = nullptr);
+                     const StringTable* strings = nullptr, const GameState* gs = nullptr);
 
 // Relative bearing from player heading: 0 = straight ahead, +pi/2 = right, -pi/2 = left.
 float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float dz);
@@ -550,7 +563,7 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
 // Build a minimal O(1) placeholder snapshot for frame 1 on a newly loaded level while the
 // background logistics worker finishes its initial pass.
 MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save,
-                                   const StringTable& strings);
+                                   const StringTable& strings, const GameState* gs = nullptr);
 
 // Infers how many units of each cargo sit on the truck. SnowRunner destroys the
 // SpawnedCargoData when a unit is packed, so packed cargo leaves the level-wide world dict

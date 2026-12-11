@@ -243,7 +243,8 @@ Config LoadConfig(const std::wstring& dir) {
 
 void SaveConfig(const std::wstring& dir, const Config& cfg) {
     const auto path = ConfigPath(dir);
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    const auto tmpPath = path + L".tmp";
+    std::ofstream out(tmpPath, std::ios::out | std::ios::trunc);
     if (!out.is_open()) return;
     out << "# VXNQR SnowRunner QoL mod\n"
         << "# Hotkeys are Windows virtual-key codes (F6=0x75, F7=0x76, F8=0x77, F9=0x78, F10=0x79, F11=0x7A, F12=0x7B).\n"
@@ -322,6 +323,17 @@ void SaveConfig(const std::wstring& dir, const Config& cfg) {
         << "MapOffsetX=" << cfg.mapOffsetX << '\n'
         << "MapOffsetZ=" << cfg.mapOffsetZ << '\n'
         << "HeadingOffsetDeg=" << cfg.headingOffsetDeg << '\n';
+    out.flush();
+    const bool writeOk = out.good();
+    out.close();
+    if (writeOk) {
+        if (!MoveFileExW(tmpPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmpPath.c_str());
+        }
+    } else {
+        DeleteFileW(tmpPath.c_str());
+    }
 }
 
 bool Sha256File(const std::wstring& path, std::string& outHex) {

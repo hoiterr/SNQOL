@@ -118,6 +118,8 @@ struct LocalSource {
     float dist = 1e30f;
     float relAngle = 0.0f;
     std::string craftHint;
+    std::vector<ZoneCargo> craftInputs;
+    int craftOutCount = 1;
 };
 
 struct EffectiveLevelSources {
@@ -271,7 +273,7 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
             const int stock = LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count);
             if (stock == 0) return;  // depleted warehouse
             res.availableCargos.insert(ld.cargo);
-            const LocalSource src{&z, zDisplay, false, stock, d, ang, {}};
+            const LocalSource src{&z, zDisplay, false, stock, d, ang, {}, {}, 1};
             auto& vec = res.all[ld.cargo];
             bool dupZone = false;
             for (LocalSource& ex : vec) {
@@ -289,7 +291,15 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
         };
         auto addCraft = [&](const CraftRecipe& cr) {
             res.availableCargos.insert(cr.output);
-            const LocalSource src{&z, zDisplay, true, -1, d, ang, FormatCraftHint(cr, strings)};
+            const LocalSource src{&z,
+                                  zDisplay,
+                                  true,
+                                  -1,
+                                  d,
+                                  ang,
+                                  FormatCraftHint(cr, strings),
+                                  cr.inputs,
+                                  std::max(1, cr.outCount)};
             auto& vec = res.all[cr.output];
             bool dupZone = false;
             for (const LocalSource& ex : vec) {
@@ -906,8 +916,21 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
 
     const auto& discoveredWp = save.DiscoveredWatchpoints();
     const auto& collectedUpg = save.CollectedUpgrades();
-    const auto wpIt = discoveredWp.find(level.id);
-    const auto upgIt = collectedUpg.find(level.id);
+    const std::string levelIdLower = LowerAscii(level.id);
+    std::unordered_set<std::string> discoveredWpLower;
+    for (const auto& [lvlKey, zset] : discoveredWp) {
+        if (LowerAscii(lvlKey) != levelIdLower) continue;
+        for (const std::string& zn : zset) {
+            if (!zn.empty()) discoveredWpLower.insert(LowerAscii(zn));
+        }
+    }
+    std::unordered_set<std::string> collectedUpgLower;
+    for (const auto& [lvlKey, zset] : collectedUpg) {
+        if (LowerAscii(lvlKey) != levelIdLower) continue;
+        for (const std::string& zn : zset) {
+            if (!zn.empty()) collectedUpgLower.insert(LowerAscii(zn));
+        }
+    }
     float bestNearbyUpgDist = 350.0f;
     float bestFuelScore = 1e30f;
 
@@ -953,14 +976,13 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         }
         if (HasZoneBit(z, kZoneBitWatchpoint, "watchpoint")) {
             ++out.watchpointsTotal;
-            if (wpIt != discoveredWp.end() && wpIt->second.count(z.name)) {
+            if (discoveredWpLower.count(LowerAscii(z.name)) != 0) {
                 ++out.watchpointsDone;
             }
         }
         if (HasZoneBit(z, kZoneBitUpgrade, "upgrade")) {
             ++out.upgradesTotal;
-            const bool collected =
-                upgIt != collectedUpg.end() && upgIt->second.count(z.name);
+            const bool collected = collectedUpgLower.count(LowerAscii(z.name)) != 0;
             if (collected) {
                 ++out.upgradesDone;
             } else if (gs.valid && d <= bestNearbyUpgDist) {
@@ -1747,6 +1769,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 row.hasLocalSource = true;
                 row.sourceIsCraft = chosen->isCraft;
                 row.craftRecipeHint = chosen->craftHint;
+                row.craftInputs = chosen->craftInputs;
+                row.craftOutCount = chosen->craftOutCount;
                 row.sourceZoneId = chosen->zone->name;
                 row.sourceZoneName = chosen->zoneDisplayName;
                 row.sourceX = chosen->zone->x;
@@ -3598,13 +3622,35 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         }
     }
 
-    // Warehouse / Supply proximity alert (including dynamically unlocked loads/crafts)
+    // Warehouse / Supply proximity alert (including dynamically unlocked loads/crafts).
+    // Skip completely depleted loading yards (0 remaining stock and no crafts) so an empty
+    // warehouse never shadows a nearby stocked loading zone.
     const Zone* nearSupply = nullptr;
     float nearSupplyDist = cfg.warehouseAlertMeters;
     for (const Zone& z : level.zones) {
-        const bool hasDyn = sources.dynamicZoneLoads.count(z.name) ||
-                            sources.dynamicZoneCrafts.count(z.name);
-        if (z.loads.empty() && z.crafts.empty() && !hasDyn) continue;
+        const auto dynLoadIt = sources.dynamicZoneLoads.find(z.name);
+        const auto dynCraftIt = sources.dynamicZoneCrafts.find(z.name);
+        const bool hasDynLoads = dynLoadIt != sources.dynamicZoneLoads.end();
+        const bool hasDynCrafts = dynCraftIt != sources.dynamicZoneCrafts.end();
+        if (z.loads.empty() && z.crafts.empty() && !hasDynLoads && !hasDynCrafts) continue;
+        bool hasAnySupply = !z.crafts.empty() || hasDynCrafts;
+        if (!hasAnySupply) {
+            for (const ZoneCargo& ld : z.loads) {
+                if (LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count) != 0) {
+                    hasAnySupply = true;
+                    break;
+                }
+            }
+        }
+        if (!hasAnySupply && hasDynLoads) {
+            for (const ZoneCargo& ld : dynLoadIt->second) {
+                if (LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count) != 0) {
+                    hasAnySupply = true;
+                    break;
+                }
+            }
+        }
+        if (!hasAnySupply) continue;
         const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
         if (d <= nearSupplyDist) {
             nearSupplyDist = d;
@@ -3613,20 +3659,29 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     }
     if (nearSupply) {
         std::set<std::string> supplied;
-        auto collectLoad = [&](const ZoneCargo& ld) {
-            if (LookupZoneStock(save, level.id, nearSupply->name, ld.cargo, ld.count) != 0) {
-                supplied.insert(ld.cargo);
+        std::unordered_map<std::string, int> suppliedStock;  // -1 = unlimited/craft, >0 = finite
+        auto recordSuppliedStock = [&](const std::string& cid, int stock) {
+            supplied.insert(cid);
+            auto it = suppliedStock.find(cid);
+            if (it == suppliedStock.end()) {
+                suppliedStock.emplace(cid, stock);
+            } else if (stock < 0 || (it->second >= 0 && stock > it->second)) {
+                it->second = stock;
             }
+        };
+        auto collectLoad = [&](const ZoneCargo& ld) {
+            const int st = LookupZoneStock(save, level.id, nearSupply->name, ld.cargo, ld.count);
+            if (st != 0) recordSuppliedStock(ld.cargo, st);
         };
         for (const ZoneCargo& ld : nearSupply->loads) collectLoad(ld);
         if (auto it = sources.dynamicZoneLoads.find(nearSupply->name);
             it != sources.dynamicZoneLoads.end()) {
             for (const ZoneCargo& ld : it->second) collectLoad(ld);
         }
-        for (const CraftRecipe& cr : nearSupply->crafts) supplied.insert(cr.output);
+        for (const CraftRecipe& cr : nearSupply->crafts) recordSuppliedStock(cr.output, -1);
         if (auto it = sources.dynamicZoneCrafts.find(nearSupply->name);
             it != sources.dynamicZoneCrafts.end()) {
-            for (const CraftRecipe& cr : it->second) supplied.insert(cr.output);
+            for (const CraftRecipe& cr : it->second) recordSuppliedStock(cr.output, -1);
         }
 
         if (!supplied.empty()) {
@@ -3794,6 +3849,23 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         }
                         matches = std::move(trimmed);
                     }
+                    // Cap each warehouse match to the finite stock physically available here
+                    // so we never promise 4 units at a warehouse that only stocks 1.
+                    {
+                        std::unordered_map<std::string, int> stockPool = suppliedStock;
+                        std::vector<WarehouseMatchJob> capped;
+                        capped.reserve(matches.size());
+                        for (WarehouseMatchJob& m : matches) {
+                            const auto sit = stockPool.find(m.cargoId);
+                            if (sit != stockPool.end() && sit->second >= 0) {
+                                const int takeHere = std::min(m.countNeeded, sit->second);
+                                sit->second -= takeHere;
+                                m.countNeeded = takeHere;
+                            }
+                            if (m.countNeeded > 0) capped.push_back(std::move(m));
+                        }
+                        matches = std::move(capped);
+                    }
                     if (!matches.empty() || !futHints.empty()) {
                         out.warehouseAlert.matches = std::move(matches);
                         out.warehouseAlert.futureNeeds = std::move(futHints);
@@ -3837,6 +3909,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             struct GwAcc {
                 int total = 0;
                 std::set<std::string> jobs;
+                bool directNeeded = false;
+                std::string deeperMapName;
             };
             std::unordered_map<std::string, GwAcc> gwNeedMap;
             std::set<std::string> seenDestQuests;
@@ -3856,6 +3930,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         auto& g = gwNeedMap[cn.cargo];
                         g.total += rem;
                         g.jobs.insert(q.id);
+                        g.directNeeded = true;
                     }
                 } else if (q.kind != "contest" && !QuestBlocked(q, save) && !q.stages.empty()) {
                     for (const StageDelivery& sd : q.stages.front().deliveries) {
@@ -3865,37 +3940,161 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         auto& g = gwNeedMap[sd.cargo];
                         g.total += sd.count;
                         g.jobs.insert(q.id);
+                        g.directNeeded = true;
+                    }
+                }
+            }
+
+            // Multi-hop region lookahead: also check deeper chained maps whose shortest
+            // unlocked gateway path from `level.id` exits via `destLevel->id`. Surface
+            // cargos needed on those deeper maps that are unavailable along the chain
+            // (neither on the deeper map nor on intermediate maps) and available HERE.
+            if (siblings.size() >= 2) {
+                std::unordered_map<std::string, std::vector<std::string>> gwAdj;
+                for (const auto& [dest, gref] : gatewaysByDest) {
+                    if (gref.zone) gwAdj[level.id].push_back(dest);
+                }
+                std::unordered_map<std::string, const LevelInfo*> sibById;
+                for (const LevelInfo& sib : siblings) {
+                    sibById[sib.id] = &sib;
+                    if (sib.id == level.id) continue;
+                    for (const Zone& z : sib.zones) {
+                        std::string dest = z.gatewayToMap;
+                        if (dest.empty()) {
+                            const auto uit = unlockedGatewayDest.find(z.name);
+                            if (uit != unlockedGatewayDest.end()) dest = uit->second;
+                        }
+                        if (!dest.empty()) gwAdj[sib.id].push_back(dest);
+                    }
+                }
+                std::unordered_map<std::string, std::string> firstHopOf;
+                std::unordered_map<std::string, std::string> parentOf;
+                std::unordered_map<std::string, int> hopDist;
+                std::vector<std::string> bfsQ;
+                hopDist[level.id] = 0;
+                bfsQ.push_back(level.id);
+                for (size_t qi = 0; qi < bfsQ.size(); ++qi) {
+                    const std::string cur = bfsQ[qi];
+                    const auto ait = gwAdj.find(cur);
+                    if (ait == gwAdj.end()) continue;
+                    for (const std::string& nxt : ait->second) {
+                        if (hopDist.count(nxt)) continue;
+                        hopDist[nxt] = hopDist[cur] + 1;
+                        parentOf[nxt] = cur;
+                        firstHopOf[nxt] = (cur == level.id) ? nxt : firstHopOf[cur];
+                        bfsQ.push_back(nxt);
+                    }
+                }
+
+                for (const LevelInfo& sib : siblings) {
+                    if (sib.id == level.id || sib.id == destLevel->id) continue;
+                    const auto hit = hopDist.find(sib.id);
+                    if (hit == hopDist.end() || hit->second < 2) continue;
+                    const auto fit = firstHopOf.find(sib.id);
+                    if (fit == firstHopOf.end() || fit->second != destLevel->id) continue;
+
+                    // Collect cargos available anywhere along the onward chain (dest -> ... -> sib).
+                    auto isSuppliedOnChain = [&](const std::string& cid) -> bool {
+                        std::string cur = sib.id;
+                        int guard = 0;
+                        while (!cur.empty() && cur != level.id && guard++ < 8) {
+                            const auto sit = siblingSources.find(cur);
+                            if (sit != siblingSources.end() &&
+                                sit->second.availableCargos.count(cid) != 0) {
+                                return true;
+                            }
+                            const auto pit = parentOf.find(cur);
+                            cur = (pit != parentOf.end()) ? pit->second : std::string{};
+                        }
+                        return false;
+                    };
+
+                    const std::string deepName = strings.LevelName(sib.id);
+                    std::set<std::string> seenDeepQuests;
+                    for (const Quest& q : sib.quests) {
+                        if (!seenDeepQuests.insert(q.id).second) continue;
+                        if (save.HasFinishedQuest(q.id)) continue;
+                        const auto aIt = activeById.find(q.id);
+                        if (aIt != activeById.end()) {
+                            std::set<int> seenAction;
+                            for (const CargoNeed& cn : aIt->second->cargos) {
+                                if (!cn.map.empty() && cn.map != sib.id) continue;
+                                if (cn.actionId > 0 && !seenAction.insert(cn.actionId).second) {
+                                    continue;
+                                }
+                                const int rem = std::max(0, cn.aim - cn.cur);
+                                if (rem <= 0) continue;
+                                if (sources.availableCargos.count(cn.cargo) == 0) continue;
+                                if (isSuppliedOnChain(cn.cargo)) continue;
+                                auto& g = gwNeedMap[cn.cargo];
+                                g.total += rem;
+                                g.jobs.insert(q.id);
+                                if (!g.directNeeded && g.deeperMapName.empty()) {
+                                    g.deeperMapName = deepName;
+                                }
+                            }
+                        } else if (q.kind != "contest" && !QuestBlocked(q, save) &&
+                                   !q.stages.empty()) {
+                            for (const StageDelivery& sd : q.stages.front().deliveries) {
+                                if (!sd.map.empty() && sd.map != sib.id) continue;
+                                if (sd.count <= 0) continue;
+                                if (sources.availableCargos.count(sd.cargo) == 0) continue;
+                                if (isSuppliedOnChain(sd.cargo)) continue;
+                                auto& g = gwNeedMap[sd.cargo];
+                                g.total += sd.count;
+                                g.jobs.insert(q.id);
+                                if (!g.directNeeded && g.deeperMapName.empty()) {
+                                    g.deeperMapName = deepName;
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             if (!gwNeedMap.empty()) {
-                out.gatewayAlert.active = true;
-                out.gatewayAlert.zoneId = nearGw->name;
-                out.gatewayAlert.gatewayZoneName = strings.ZoneName(*nearGw);
-                out.gatewayAlert.destMapId = destLevel->id;
-                out.gatewayAlert.destMapName = strings.LevelName(destLevel->id);
-                out.gatewayAlert.x = nearGw->x;
-                out.gatewayAlert.z = nearGw->z;
-                out.gatewayAlert.dist = nearGwDist;
-                out.gatewayAlert.relAngle = RelativeBearingRad(
-                    gs, cfg, nearGw->x - gs.position.x, nearGw->z - gs.position.z);
+                // Subtract cargo already carried on the truck so the "Don't Go Empty-Handed"
+                // gateway alert only prompts for units still missing before crossing maps.
+                std::vector<GatewayNeed> filteredNeeds;
+                filteredNeeds.reserve(gwNeedMap.size());
                 for (const auto& [cid, acc] : gwNeedMap) {
+                    const int carried = save.cargoTelemetryValid ? getEffCarried(cid) : 0;
+                    const int remNeed = std::max(0, acc.total - carried);
+                    if (remNeed <= 0) continue;
                     GatewayNeed gn;
                     gn.cargoId = cid;
                     gn.cargoName = strings.CargoName(cid);
-                    gn.totalNeeded = acc.total;
+                    gn.totalNeeded = remNeed;
                     gn.jobCount = static_cast<int>(acc.jobs.size());
                     gn.slots = strings.CargoSlots(cid);
                     gn.availableHere = sources.availableCargos.count(cid) != 0;
-                    out.gatewayAlert.needs.push_back(std::move(gn));
+                    if (!acc.directNeeded) gn.viaDeeperMapName = acc.deeperMapName;
+                    filteredNeeds.push_back(std::move(gn));
                 }
-                std::sort(out.gatewayAlert.needs.begin(), out.gatewayAlert.needs.end(),
-                          [](const GatewayNeed& a, const GatewayNeed& b) {
-                              if (a.availableHere != b.availableHere) return a.availableHere;
-                              if (a.totalNeeded != b.totalNeeded) return a.totalNeeded > b.totalNeeded;
-                              return a.cargoName < b.cargoName;
-                          });
+                if (!filteredNeeds.empty()) {
+                    std::sort(filteredNeeds.begin(), filteredNeeds.end(),
+                              [](const GatewayNeed& a, const GatewayNeed& b) {
+                                  if (a.availableHere != b.availableHere) return a.availableHere;
+                                  const bool aDirect = a.viaDeeperMapName.empty();
+                                  const bool bDirect = b.viaDeeperMapName.empty();
+                                  if (aDirect != bDirect) return aDirect;
+                                  if (a.totalNeeded != b.totalNeeded) {
+                                      return a.totalNeeded > b.totalNeeded;
+                                  }
+                                  return a.cargoName < b.cargoName;
+                              });
+                    out.gatewayAlert.active = true;
+                    out.gatewayAlert.zoneId = nearGw->name;
+                    out.gatewayAlert.gatewayZoneName = strings.ZoneName(*nearGw);
+                    out.gatewayAlert.destMapId = destLevel->id;
+                    out.gatewayAlert.destMapName = strings.LevelName(destLevel->id);
+                    out.gatewayAlert.x = nearGw->x;
+                    out.gatewayAlert.z = nearGw->z;
+                    out.gatewayAlert.dist = nearGwDist;
+                    out.gatewayAlert.relAngle = RelativeBearingRad(
+                        gs, cfg, nearGw->x - gs.position.x, nearGw->z - gs.position.z);
+                    out.gatewayAlert.needs = std::move(filteredNeeds);
+                }
             }
         }
     }
@@ -4051,6 +4250,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             row.craftRecipeHint = bulkLocal->craftHint;
             row.sourceZoneId = bulkLocal->zone->name;
             row.sourceZoneName = bulkLocal->zoneDisplayName;
+            row.sourceX = bulkLocal->zone->x;
+            row.sourceZ = bulkLocal->zone->z;
             row.sourceDist = bulkLocal->dist;
             row.sourceStock = bulkLocal->stock;
         } else {
@@ -4098,41 +4299,96 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                   return a.cargoName < b.cargoName;
               });
 
-    // Collapse every shortfall into the single best loading stop: the zone that covers the
-    // most units for the least detour. This is what turns "you need 6 things across 3 jobs"
-    // into one action.
+    // Collapse every shortfall into the single best loading stop: aggregate ALL shortfall
+    // cargos across EVERY non-craft warehouse that physically stocks them (so multi-cargo
+    // hubs never omit co-stocked items), prioritizing tracked & current-stage jobs over
+    // future-stage filler before breaking ties by total units and nearest distance.
     {
-        std::unordered_map<std::string, std::vector<const CargoDemandRow*>> byZone;
-        for (const CargoDemandRow& row : out.cargoDemand) {
-            if (row.shortfall <= 0 || !row.hasLocalSource || row.sourceIsCraft) continue;
-            if (row.sourceZoneId.empty()) continue;
-            byZone[row.sourceZoneId].push_back(&row);
-        }
-        const std::vector<const CargoDemandRow*>* best = nullptr;
-        int bestUnits = -1;
-        float bestDist = 1e30f;
-        for (const auto& [zoneId, rows] : byZone) {
-            int units = 0;
+        struct BulkZoneItem {
+            const CargoDemandRow* row = nullptr;
+            int stock = -1;
+        };
+        struct BulkZoneCandidate {
+            const Zone* zone = nullptr;
+            std::string zoneName;
             float dist = 1e30f;
-            for (const CargoDemandRow* r : rows) {
-                units += (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
-                                              : r->shortfall;
-                dist = std::min(dist, r->sourceDist);
-            }
-            if (units > bestUnits || (units == bestUnits && dist < bestDist)) {
-                best = &rows;
-                bestUnits = units;
-                bestDist = dist;
+            int trackedUnits = 0;
+            int nowUnits = 0;
+            int totalUnits = 0;
+            std::vector<BulkZoneItem> items;
+            std::unordered_set<std::string> seenCargos;
+        };
+        std::unordered_map<std::string, BulkZoneCandidate> byZone;
+        for (const CargoDemandRow& row : out.cargoDemand) {
+            if (row.shortfall <= 0) continue;
+            const auto ait = sources.all.find(row.cargoId);
+            if (ait == sources.all.end() || ait->second.empty()) continue;
+            const int trackedShort = std::max(0, row.trackedNeeded - row.onTruck);
+            const int nowShort = std::max(0, row.totalNeeded - row.onTruck);
+            for (const LocalSource& src : ait->second) {
+                if (src.isCraft || !src.zone || src.stock == 0) continue;
+                auto& cand = byZone[src.zone->name];
+                if (!cand.zone) {
+                    cand.zone = src.zone;
+                    cand.zoneName = src.zoneDisplayName;
+                    cand.dist = src.dist;
+                } else {
+                    cand.dist = std::min(cand.dist, src.dist);
+                }
+                if (!cand.seenCargos.insert(row.cargoId).second) continue;
+                auto capTake = [&](int need) {
+                    return (src.stock > 0) ? std::min(need, src.stock) : need;
+                };
+                cand.trackedUnits += capTake(trackedShort);
+                cand.nowUnits += capTake(nowShort);
+                cand.totalUnits += capTake(row.shortfall);
+                cand.items.push_back(BulkZoneItem{&row, src.stock});
             }
         }
-        if (best != nullptr && !best->empty()) {
+
+        const BulkZoneCandidate* best = nullptr;
+        for (const auto& [_, cand] : byZone) {
+            if (cand.items.empty() || cand.totalUnits <= 0) continue;
+            if (!best) {
+                best = &cand;
+                continue;
+            }
+            const bool candHasTracked = cand.trackedUnits > 0;
+            const bool bestHasTracked = best->trackedUnits > 0;
+            if (candHasTracked != bestHasTracked) {
+                if (candHasTracked) best = &cand;
+                continue;
+            }
+            if (candHasTracked && cand.trackedUnits != best->trackedUnits) {
+                if (cand.trackedUnits > best->trackedUnits) best = &cand;
+                continue;
+            }
+            const bool candHasNow = cand.nowUnits > 0;
+            const bool bestHasNow = best->nowUnits > 0;
+            if (candHasNow != bestHasNow) {
+                if (candHasNow) best = &cand;
+                continue;
+            }
+            if (cand.nowUnits != best->nowUnits) {
+                if (cand.nowUnits > best->nowUnits) best = &cand;
+                continue;
+            }
+            if (cand.totalUnits != best->totalUnits) {
+                if (cand.totalUnits > best->totalUnits) best = &cand;
+                continue;
+            }
+            if (cand.dist < best->dist) best = &cand;
+        }
+        if (best != nullptr && best->zone != nullptr && !best->items.empty()) {
             out.loadPlan.valid = true;
-            out.loadPlan.zoneId = (*best)[0]->sourceZoneId;
-            out.loadPlan.zoneName = (*best)[0]->sourceZoneName;
-            out.loadPlan.dist = bestDist;
+            out.loadPlan.zoneId = best->zone->name;
+            out.loadPlan.zoneName = best->zoneName;
+            out.loadPlan.zoneX = best->zone->x;
+            out.loadPlan.zoneZ = best->zone->z;
+            out.loadPlan.dist = best->dist;
             // Respect the same slot budget the route planner uses (Alt+S), so the load stop
             // never suggests more than the truck/trailer can carry. Rows arrive sorted
-            // now-demand first, so the budget is spent on the current stage before later ones.
+            // tracked & now-demand first, so the budget is spent on active stages before later ones.
             const bool manualBudget = (planner != nullptr) && planner->slotBudgetManual;
             const int budget =
                 (out.tracked.capacityKnown && out.tracked.capacitySlots > 0 && !manualBudget)
@@ -4142,9 +4398,10 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
             out.loadPlan.slotBudget = budget;
             out.loadPlan.overpack = overpack;
-            for (const CargoDemandRow* r : *best) {
-                const int take = (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
-                                                      : r->shortfall;
+            for (const BulkZoneItem& bzi : best->items) {
+                const CargoDemandRow* r = bzi.row;
+                const int take = (bzi.stock > 0) ? std::min(r->shortfall, bzi.stock)
+                                                 : r->shortfall;
                 if (take <= 0) continue;
                 if (r->slots < 0) {
                     out.loadPlan.hasLogs = true;
@@ -4155,28 +4412,30 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             }
             out.loadPlan.overCapacity =
                 budget > 0 && (out.loadPlan.requiredSlots + out.tracked.occupiedSlots) > budget;
-            if (out.loadPlan.overCapacity) {
-                // Point at the nearest cargo trailer or trailer store so the player knows how
-                // to carry the remainder instead of silently truncating the load.
+            out.loadPlan.needsLogTrailer =
+                !out.loadPlan.overCapacity && out.loadPlan.hasLogs &&
+                out.loadPlan.requiredSlots == 0;
+            if (out.loadPlan.overCapacity || out.loadPlan.needsLogTrailer) {
+                // Point at the nearest suitable free trailer or trailer store so the player knows
+                // how to carry the overflow or log load instead of silently truncating it.
+                const bool wantLogOnly = out.loadPlan.needsLogTrailer;
                 float bestTrailerDist = 1e30f;
+                float bestTrailerX = 0.0f;
+                float bestTrailerZ = 0.0f;
                 std::string bestTrailer;
                 if (worldVehicles != nullptr) {
                     for (const WorldVehicleEntry& v : *worldVehicles) {
-                        if (v.kind.find("trailer") == std::string::npos) continue;
-                        const std::string vLow = LowerAscii(v.id + " " + v.displayName);
-                        if (vLow.find("fuel") != std::string::npos ||
-                            vLow.find("service") != std::string::npos ||
-                            vLow.find("maint") != std::string::npos ||
-                            vLow.find("repair") != std::string::npos ||
-                            vLow.find("radar") != std::string::npos ||
-                            vLow.find("gen") != std::string::npos ||
-                            vLow.find("water") != std::string::npos ||
-                            vLow.find("scout") != std::string::npos) {
-                            continue;
+                        if (!v.levelId.empty() && v.levelId != level.id) continue;
+                        if (!IsUsableFreeCargoTrailer(v, wantLogOnly)) continue;
+                        if (wantLogOnly) {
+                            const std::string idLow = LowerAscii(v.id);
+                            if (idLow.find("log") == std::string::npos) continue;
                         }
                         const float d = Dist2D(v.x - gs.position.x, v.z - gs.position.z);
                         if (d < bestTrailerDist) {
                             bestTrailerDist = d;
+                            bestTrailerX = v.x;
+                            bestTrailerZ = v.z;
                             bestTrailer = v.displayName.empty() ? v.id : v.displayName;
                         }
                     }
@@ -4187,25 +4446,30 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         const float d = Dist2D(z.x - gs.position.x, z.z - gs.position.z);
                         if (d < bestTrailerDist) {
                             bestTrailerDist = d;
+                            bestTrailerX = z.x;
+                            bestTrailerZ = z.z;
                             bestTrailer = strings.ZoneName(z);
                         }
                     }
                 }
                 if (!bestTrailer.empty()) {
                     out.loadPlan.trailerName = std::move(bestTrailer);
+                    out.loadPlan.hasTrailerPos = true;
+                    out.loadPlan.trailerX = bestTrailerX;
+                    out.loadPlan.trailerZ = bestTrailerZ;
                     out.loadPlan.trailerDist = bestTrailerDist;
                 }
             }
             int remainingSlots =
                 cap > 0 ? std::max(0, cap - out.tracked.occupiedSlots) : -1;
-            for (const CargoDemandRow* r : *best) {
+            for (const BulkZoneItem& bzi : best->items) {
+                const CargoDemandRow* r = bzi.row;
                 LoadPlanItem it;
                 it.cargoId = r->cargoId;
                 it.cargoName = r->cargoName;
-                it.stock = r->sourceStock;
+                it.stock = bzi.stock;
                 it.slotsPerUnit = r->slots;
-                it.take = (r->sourceStock > 0) ? std::min(r->shortfall, r->sourceStock)
-                                               : r->shortfall;
+                it.take = (bzi.stock > 0) ? std::min(r->shortfall, bzi.stock) : r->shortfall;
                 const bool isLog = (r->slots < 0);
                 const int perUnit = isLog ? 0 : std::max(1, r->slots);
                 if (!isLog && remainingSlots >= 0) {
@@ -4712,6 +4976,10 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             bool needsAccept = false;
             bool mustAcceptBeforePickup = false;
             bool skipDropoffItem = false;
+            bool isCraftPickup = false;
+            bool isCraftInput = false;
+            std::string craftRecipeHint;
+            std::string craftTargetZoneId;
             RouteStopKind dropKind = RouteStopKind::Dropoff;
             std::string acceptZoneId;
             std::string acceptZoneName;
@@ -4733,6 +5001,20 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         std::unordered_map<std::string, int> remainingCarried;
         for (const auto& [cid, cc] : effectiveCarried) {
             if (cc.total() > 0) remainingCarried[cid] = cc.total();
+        }
+
+        // Track remaining finite stock per (zoneId, cargoId) across tracked legs so split
+        // pickups and multi-row missions never over-ask a limited-stock warehouse.
+        std::unordered_map<std::string, int> remainingZoneStock;
+        for (const auto& [cid, vec] : sources.all) {
+            for (const LocalSource& src : vec) {
+                if (!src.zone || src.isCraft || src.stock < 0) continue;
+                const std::string sk = src.zone->name + "|" + cid;
+                auto it = remainingZoneStock.find(sk);
+                if (it == remainingZoneStock.end() || src.stock > it->second) {
+                    remainingZoneStock[sk] = src.stock;
+                }
+            }
         }
 
         // 1. Tracked mission legs on the current map
@@ -4960,6 +5242,134 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 if (row.hasLocalSource && tripPick > 0) {
                     if (const Zone* pz = level.FindZone(row.sourceZoneId);
                         pz && pz->name != dz->name) {
+                        // Finite-stock multi-warehouse split routing: when the chosen warehouse
+                        // has fewer units in stock than `tripPick`, cap the stop to its real
+                        // stock and chain additional local warehouses until `tripPick` is met.
+                        bool emittedSplitWarehouses = false;
+                        if (!row.sourceIsCraft) {
+                            const std::string primaryStockKey = pz->name + "|" + row.cargoId;
+                            const auto pStockIt = remainingZoneStock.find(primaryStockKey);
+                            const int primaryAvail =
+                                (pStockIt != remainingZoneStock.end()) ? pStockIt->second : -1;
+                            if (primaryAvail >= 0 && primaryAvail < tripPick) {
+                                struct StockPick {
+                                    const Zone* zone = nullptr;
+                                    std::string name;
+                                    int take = 0;
+                                    bool finite = false;
+                                };
+                                std::vector<StockPick> picks;
+                                std::set<std::string> usedWh;
+                                int remPick = tripPick;
+                                float curX = gs.position.x, curZ = gs.position.z;
+
+                                auto pullFromZone = [&](const Zone* wz, const std::string& wname,
+                                                        int avail) {
+                                    if (!wz || wz->name == dz->name || remPick <= 0) return;
+                                    if (!usedWh.insert(wz->name).second) return;
+                                    const bool finite = (avail >= 0);
+                                    const int take = finite ? std::min(remPick, avail) : remPick;
+                                    if (take <= 0) return;
+                                    picks.push_back(StockPick{wz, wname, take, finite});
+                                    remPick -= take;
+                                    curX = wz->x;
+                                    curZ = wz->z;
+                                };
+
+                                if (primaryAvail > 0) {
+                                    pullFromZone(pz, strings.ZoneName(*pz), primaryAvail);
+                                }
+                                if (const auto ait = sources.all.find(row.cargoId);
+                                    ait != sources.all.end()) {
+                                    while (remPick > 0) {
+                                        const LocalSource* nextSrc = nullptr;
+                                        int nextAvail = 0;
+                                        float bestScore = 1e30f;
+                                        for (const LocalSource& cand : ait->second) {
+                                            if (!cand.zone || cand.isCraft) continue;
+                                            if (cand.zone->name == dz->name) continue;
+                                            if (usedWh.count(cand.zone->name)) continue;
+                                            const std::string cKey =
+                                                cand.zone->name + "|" + row.cargoId;
+                                            const auto cit = remainingZoneStock.find(cKey);
+                                            const int cAvail =
+                                                (cit != remainingZoneStock.end()) ? cit->second : -1;
+                                            if (cAvail == 0) continue;
+                                            float sc = Dist2D(cand.zone->x - curX,
+                                                              cand.zone->z - curZ) +
+                                                       Dist2D(dz->x - cand.zone->x,
+                                                              dz->z - cand.zone->z) *
+                                                           0.5f;
+                                            if (trackedPickupZones.count(cand.zone->name)) {
+                                                sc -= 350.0f;
+                                            }
+                                            if (sc < bestScore) {
+                                                bestScore = sc;
+                                                nextSrc = &cand;
+                                                nextAvail = cAvail;
+                                            }
+                                        }
+                                        if (!nextSrc) break;
+                                        pullFromZone(nextSrc->zone, nextSrc->zoneDisplayName,
+                                                     nextAvail);
+                                    }
+                                }
+
+                                if (!picks.empty()) {
+                                    int totalPicked = 0;
+                                    for (const StockPick& sp : picks) totalPicked += sp.take;
+                                    for (size_t si = 0; si < picks.size(); ++si) {
+                                        const StockPick& sp = picks[si];
+                                        if (sp.finite) {
+                                            int& remSt =
+                                                remainingZoneStock[sp.zone->name + "|" + row.cargoId];
+                                            remSt = std::max(0, remSt - sp.take);
+                                        }
+                                        trackedPickupZones.insert(sp.zone->name);
+                                        LegSpec whLeg;
+                                        whLeg.hasPickup = true;
+                                        whLeg.pickupCount = sp.take;
+                                        whLeg.pickupZoneId = sp.zone->name;
+                                        whLeg.pickupZoneName = sp.name;
+                                        whLeg.pickupX = sp.zone->x;
+                                        whLeg.pickupZ = sp.zone->z;
+                                        whLeg.dropKind = RouteStopKind::Dropoff;
+                                        whLeg.dropoffZoneId = dz->name;
+                                        whLeg.dropoffZoneName = strings.ZoneName(*dz);
+                                        whLeg.dropoffX = dz->x;
+                                        whLeg.dropoffZ = dz->z;
+                                        whLeg.item.cargoId = row.cargoId;
+                                        whLeg.item.cargoName = row.cargoName;
+                                        whLeg.item.hasLogs = rowIsLogs;
+                                        whLeg.item.questId = out.tracked.questId;
+                                        whLeg.item.questTitle = out.tracked.title;
+                                        whLeg.item.isTracked = true;
+                                        whLeg.item.stageIndex = out.tracked.stageIndex;
+                                        whLeg.item.actionId = row.actionId;
+                                        if (si == 0) {
+                                            whLeg.item.count = covered + totalPicked;
+                                            whLeg.item.baselineCarried = covered;
+                                            whLeg.item.slots =
+                                                rowIsLogs ? 0 : rowPerUnit * whLeg.item.count;
+                                            whLeg.skipDropoffItem = false;
+                                        } else {
+                                            whLeg.item.count = sp.take;
+                                            whLeg.item.slots = rowIsLogs ? 0 : rowPerUnit * sp.take;
+                                            whLeg.skipDropoffItem = true;
+                                        }
+                                        legs.push_back(std::move(whLeg));
+                                    }
+                                    emittedSplitWarehouses = true;
+                                }
+                            } else if (pStockIt != remainingZoneStock.end()) {
+                                pStockIt->second = std::max(0, pStockIt->second - tripPick);
+                            }
+                        }
+                        if (emittedSplitWarehouses) {
+                            addedTrackedLeg = true;
+                            continue;
+                        }
+
                         leg.hasPickup = true;
                         leg.pickupCount = tripPick;
                         leg.item.baselineCarried = covered;
@@ -4967,6 +5377,117 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                         leg.pickupZoneName = strings.ZoneName(*pz);
                         leg.pickupX = pz->x;
                         leg.pickupZ = pz->z;
+
+                        // Multi-stage crafting chain: when this cargo must be crafted at `pz`,
+                        // select the best recipe (preferring already-onboard or locally supplied
+                        // raw materials) and prepend prerequisite PICK UP stops for missing inputs
+                        // so the route orders: Raw Material Pickup -> CRAFT @ Factory -> DROP OFF.
+                        if (row.sourceIsCraft) {
+                            leg.isCraftPickup = true;
+                            leg.craftRecipeHint = row.craftRecipeHint;
+                            std::vector<CraftRecipe> candRecipes;
+                            for (const CraftRecipe& cr : pz->crafts) {
+                                if (cr.output == row.cargoId && !cr.inputs.empty()) {
+                                    candRecipes.push_back(cr);
+                                }
+                            }
+                            if (const auto dcit = sources.dynamicZoneCrafts.find(pz->name);
+                                dcit != sources.dynamicZoneCrafts.end()) {
+                                for (const CraftRecipe& cr : dcit->second) {
+                                    if (cr.output == row.cargoId && !cr.inputs.empty()) {
+                                        candRecipes.push_back(cr);
+                                    }
+                                }
+                            }
+                            if (candRecipes.empty() && !row.craftInputs.empty()) {
+                                CraftRecipe fallbackRec;
+                                fallbackRec.output = row.cargoId;
+                                fallbackRec.outCount = std::max(1, row.craftOutCount);
+                                fallbackRec.inputs = row.craftInputs;
+                                candRecipes.push_back(std::move(fallbackRec));
+                            }
+                            const CraftRecipe* bestRec = nullptr;
+                            float bestRecScore = 1e30f;
+                            for (const CraftRecipe& cr : candRecipes) {
+                                const int outCnt = std::max(1, cr.outCount);
+                                const int batches = (tripPick + outCnt - 1) / outCnt;
+                                int missingLocal = 0;
+                                float rawDist = 0.0f;
+                                int missingUnits = 0;
+                                std::unordered_map<std::string, int> simCarried = remainingCarried;
+                                for (const ZoneCargo& inp : cr.inputs) {
+                                    const int needIn = std::max(1, inp.count) * batches;
+                                    int& availIn = simCarried[inp.cargo];
+                                    const int haveIn = std::min(needIn, availIn);
+                                    availIn -= haveIn;
+                                    const int pickIn = needIn - haveIn;
+                                    if (pickIn <= 0) continue;
+                                    missingUnits += pickIn;
+                                    const LocalSource* inSrc = chooseBestSource(
+                                        inp.cargo, true, pz->x, pz->z, pickIn, trackedPickupZones,
+                                        false);
+                                    if (!inSrc || !inSrc->zone || inSrc->zone->name == pz->name ||
+                                        inSrc->isCraft) {
+                                        ++missingLocal;
+                                    } else {
+                                        rawDist += inSrc->dist +
+                                                   Dist2D(pz->x - inSrc->zone->x,
+                                                          pz->z - inSrc->zone->z);
+                                    }
+                                }
+                                const float score = static_cast<float>(missingLocal) * 100000.0f +
+                                                    static_cast<float>(missingUnits) * 250.0f +
+                                                    rawDist;
+                                if (score < bestRecScore) {
+                                    bestRecScore = score;
+                                    bestRec = &cr;
+                                }
+                            }
+                            if (bestRec != nullptr) {
+                                leg.craftRecipeHint = FormatCraftHint(*bestRec, strings);
+                                const int outCnt = std::max(1, bestRec->outCount);
+                                const int batches = (tripPick + outCnt - 1) / outCnt;
+                                for (const ZoneCargo& inp : bestRec->inputs) {
+                                    const int needIn = std::max(1, inp.count) * batches;
+                                    int& availIn = remainingCarried[inp.cargo];
+                                    const int haveIn = std::min(needIn, availIn);
+                                    availIn -= haveIn;
+                                    const int pickIn = needIn - haveIn;
+                                    if (pickIn <= 0) continue;
+                                    const LocalSource* inSrc = chooseBestSource(
+                                        inp.cargo, true, pz->x, pz->z, pickIn, trackedPickupZones,
+                                        false);
+                                    if (!inSrc || !inSrc->zone || inSrc->zone->name == pz->name ||
+                                        inSrc->isCraft) {
+                                        continue;
+                                    }
+                                    trackedPickupZones.insert(inSrc->zone->name);
+                                    const int inSlots = strings.CargoSlots(inp.cargo);
+                                    LegSpec inLeg;
+                                    inLeg.hasPickup = true;
+                                    inLeg.isCraftInput = true;
+                                    inLeg.craftTargetZoneId = pz->name;
+                                    inLeg.pickupCount = pickIn;
+                                    inLeg.pickupZoneId = inSrc->zone->name;
+                                    inLeg.pickupZoneName = inSrc->zoneDisplayName;
+                                    inLeg.pickupX = inSrc->zone->x;
+                                    inLeg.pickupZ = inSrc->zone->z;
+                                    inLeg.item.cargoId = inp.cargo;
+                                    inLeg.item.cargoName = strings.CargoName(inp.cargo);
+                                    inLeg.item.count = pickIn;
+                                    inLeg.item.baselineCarried = haveIn;
+                                    inLeg.item.hasLogs = (inSlots < 0);
+                                    inLeg.item.slots =
+                                        inLeg.item.hasLogs ? 0 : (std::max(1, inSlots) * pickIn);
+                                    inLeg.item.questId = out.tracked.questId;
+                                    inLeg.item.questTitle = out.tracked.title;
+                                    inLeg.item.isTracked = true;
+                                    inLeg.item.stageIndex = out.tracked.stageIndex;
+                                    inLeg.item.note = "Craft input -> " + strings.ZoneName(*pz);
+                                    legs.push_back(std::move(inLeg));
+                                }
+                            }
+                        }
                     }
                 }
                 legs.push_back(std::move(leg));
@@ -5390,6 +5911,8 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 bool completed = false;
                 bool completedByManual = false;
                 bool spawnsAfterAccept = false;
+                bool isCraft = false;
+                std::string craftRecipeHint;
                 std::string visitKey;
                 std::string zoneId;
                 std::string zoneName;
@@ -5430,6 +5953,12 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             };
 
             float separateTripsMeters = 0.0f;
+            struct CraftInputLink {
+                int inputStopIdx = -1;
+                std::string craftZoneId;
+                int inputSlots = 0;
+            };
+            std::vector<CraftInputLink> craftInputLinks;
             for (const LegSpec& leg : legs) {
                 int pkIdx = -1;
                 int accIdx = -1;
@@ -5470,18 +5999,33 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     RawStop& pkStop = rawStops[static_cast<size_t>(pkIdx)];
                     pkStop.items.push_back(pickupItem);
                     pkStop.deltaSlots += pickupItem.slots;
+                    if (leg.isCraftPickup) {
+                        pkStop.isCraft = true;
+                        if (pkStop.craftRecipeHint.empty() && !leg.craftRecipeHint.empty()) {
+                            pkStop.craftRecipeHint = leg.craftRecipeHint;
+                        }
+                    }
+                    if (leg.isCraftInput && !leg.craftTargetZoneId.empty()) {
+                        craftInputLinks.push_back(
+                            CraftInputLink{pkIdx, leg.craftTargetZoneId, pickupItem.slots});
+                    }
                     if (leg.mustAcceptBeforePickup) {
                         pkStop.spawnsAfterAccept = true;
                         if (accIdx >= 0 && accIdx != pkIdx) {
                             pkStop.prereqIndices.insert(accIdx);
                         }
                     }
-                    separateTripsMeters +=
-                        roadOrStraightDist(gs.position.x, gs.position.z, leg.pickupX, leg.pickupZ,
-                                           false) +
-                        roadOrStraightDist(leg.pickupX, leg.pickupZ, leg.dropoffX, leg.dropoffZ,
-                                           true);
-                } else {
+                    if (!leg.dropoffZoneId.empty()) {
+                        separateTripsMeters +=
+                            roadOrStraightDist(gs.position.x, gs.position.z, leg.pickupX,
+                                               leg.pickupZ, false) +
+                            roadOrStraightDist(leg.pickupX, leg.pickupZ, leg.dropoffX,
+                                               leg.dropoffZ, true);
+                    } else {
+                        separateTripsMeters += roadOrStraightDist(
+                            gs.position.x, gs.position.z, leg.pickupX, leg.pickupZ, false);
+                    }
+                } else if (!leg.dropoffZoneId.empty()) {
                     separateTripsMeters += roadOrStraightDist(
                         gs.position.x, gs.position.z, leg.dropoffX, leg.dropoffZ, false);
                 }
@@ -5501,6 +6045,19 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     if (accIdx >= 0 && accIdx != dpIdx) {
                         rawStops[static_cast<size_t>(dpIdx)].prereqIndices.insert(accIdx);
                     }
+                }
+            }
+            for (const CraftInputLink& link : craftInputLinks) {
+                const std::string craftKey =
+                    std::to_string(static_cast<int>(RouteStopKind::Pickup)) + "|" +
+                    link.craftZoneId;
+                if (const auto cit = stopMap.find(craftKey);
+                    cit != stopMap.end() && cit->second != link.inputStopIdx) {
+                    RawStop& craftStop = rawStops[static_cast<size_t>(cit->second)];
+                    craftStop.prereqIndices.insert(link.inputStopIdx);
+                    // Raw material slots are consumed during crafting rather than stacked on top
+                    // of the crafted output slots.
+                    craftStop.deltaSlots -= link.inputSlots;
                 }
             }
 
@@ -5854,13 +6411,17 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 st.onTruckUnits = rs.onTruckUnits;
                 st.onTruckLooseUnits = rs.onTruckLooseUnits;
                 st.completedByManual = rs.completedByManual;
+                st.isCraft = rs.isCraft;
+                st.craftRecipeHint = rs.craftRecipeHint;
                 st.items = rs.items;
 
                 const bool isVehStop = (rs.zoneId.rfind("__veh_", 0) == 0);
                 const char* verb = "VISIT";
                 if (rs.kind == RouteStopKind::Pickup) {
-                    verb = isVehStop ? (rs.completed ? "TOWED" : "TOW")
-                                     : (rs.completed ? "LOADED" : "PICK UP");
+                    verb = isVehStop
+                               ? (rs.completed ? "TOWED" : "TOW")
+                               : (rs.isCraft ? (rs.completed ? "CRAFTED" : "CRAFT")
+                                             : (rs.completed ? "LOADED" : "PICK UP"));
                 } else if (rs.kind == RouteStopKind::Dropoff) {
                     verb = "DROP OFF";
                 } else if (rs.kind == RouteStopKind::Accept) {
@@ -5885,6 +6446,20 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                     if (!why.empty()) {
                         if (isVehStop) {
                             st.reason = (rs.completed ? "towed for " : "hitch trailer for ") + why;
+                        } else if (rs.kind == RouteStopKind::Pickup && rs.isCraft && primaryItem &&
+                                   !primaryItem->cargoId.empty() && primaryItem->count > 0) {
+                            st.reason = "craft " + std::to_string(primaryItem->count) + " " +
+                                        primaryItem->cargoName;
+                            if (!rs.craftRecipeHint.empty()) {
+                                st.reason += " (" + rs.craftRecipeHint + ")";
+                            }
+                            st.reason += " · " + why;
+                        } else if (rs.kind == RouteStopKind::Pickup && primaryItem &&
+                                   primaryItem->note.rfind("Craft input -> ", 0) == 0 &&
+                                   !primaryItem->cargoId.empty() && primaryItem->count > 0) {
+                            st.reason = primaryItem->note + " (" +
+                                        std::to_string(primaryItem->count) + " " +
+                                        primaryItem->cargoName + ") · " + why;
                         } else if (rs.kind == RouteStopKind::Pickup && primaryItem &&
                                    !primaryItem->cargoId.empty() && primaryItem->count > 0) {
                             const int have = getEffCarried(primaryItem->cargoId);
@@ -6102,9 +6677,7 @@ LockedPlan CaptureLockedPlan(const MapLogistics& logi, const std::string& levelI
 
 void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveState& save,
                      const RoutePlannerState* planner, const LevelInfo* level,
-                     const StringTable* strings) {
-    (void)level;
-    (void)strings;
+                     const StringTable* strings, const GameState* gs) {
     if (!locked.valid) return;
 
     // Preserve monotonic step completion from the current frame when staying inside the same
@@ -6175,6 +6748,37 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         return false;
     };
 
+    // Filter stationary off-bed warehouse yard stock (packed=0, loose>0, >6.5m away while
+    // parked near a loading zone for this cargo) so locking a route and parking empty at a
+    // warehouse yard does not falsely complete the pickup stop as LOADED.
+    auto isLockedYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
+        if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
+        if (cc.minDistMeters <= 6.5f) return false;
+        if (gs != nullptr && gs->valid && gs->speedKmh >= 3.0f) return false;
+        if (level == nullptr) return false;
+        for (const Zone& z : level->zones) {
+            bool supplies = false;
+            for (const ZoneCargo& ld : z.loads) {
+                if (ld.cargo == cid) {
+                    supplies = true;
+                    break;
+                }
+            }
+            if (!supplies) continue;
+            if (gs == nullptr || !gs->valid ||
+                Dist2D(z.x - gs->position.x, z.z - gs->position.z) <= 35.0f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::map<std::string, CarriedCargo> effectiveLockedCarried;
+    for (const auto& [cid, cc] : save.carriedCargos) {
+        if (cc.total() <= 0) continue;
+        if (isLockedYardStock(cid, cc)) continue;
+        effectiveLockedCarried.emplace(cid, cc);
+    }
+
     if (hasLockIdentity) {
         const ObjectiveState* lockObj = nullptr;
         if (auto it = activeById.find(locked.trackedQuestId); it != activeById.end()) {
@@ -6183,7 +6787,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         const bool lockFinished = save.HasFinishedQuest(locked.trackedQuestId);
         std::unordered_map<std::string, int> remPacked;
         std::unordered_map<std::string, int> remLoose;
-        for (const auto& [cid, cc] : save.carriedCargos) {
+        for (const auto& [cid, cc] : effectiveLockedCarried) {
             if (cc.packedCount > 0) remPacked[cid] = cc.packedCount;
             if (cc.looseCount > 0) remLoose[cid] = cc.looseCount;
         }
@@ -6284,7 +6888,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         }
         if (save.cargoTelemetryValid) {
             int occ = 0;
-            for (const auto& [cid, cc] : save.carriedCargos) {
+            for (const auto& [cid, cc] : effectiveLockedCarried) {
                 const int tot = cc.total();
                 if (tot <= 0) continue;
                 const int sl = strings ? strings->CargoSlots(cid) : 0;
@@ -6334,7 +6938,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
 
     // Track carried crates in a mutable pool so two pickups never double-count the same load.
     std::unordered_map<std::string, int> carriedPool;
-    for (const auto& [cid, cc] : save.carriedCargos) {
+    for (const auto& [cid, cc] : effectiveLockedCarried) {
         if (cc.total() > 0) carriedPool[cid] = cc.total();
     }
     for (size_t i = 0; i < logi.route.stops.size(); ++i) {
@@ -6509,8 +7113,19 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
             if (save.HasFinishedQuest(it.questId)) continue;
             bool foundDoneDrop = false;
             bool foundPendingDrop = false;
+            const bool isCraftInputItem = it.note.rfind("Craft input -> ", 0) == 0;
             for (size_t j = i + 1; j < logi.route.stops.size(); ++j) {
                 const RouteStop& ds = logi.route.stops[j];
+                if (isCraftInputItem) {
+                    if (!ds.isCraft) continue;
+                    for (const RouteStopItem& dit : ds.items) {
+                        if (dit.questId == it.questId) {
+                            if (ds.completed) foundDoneDrop = true;
+                            else foundPendingDrop = true;
+                        }
+                    }
+                    continue;
+                }
                 if (ds.kind != RouteStopKind::Dropoff && ds.kind != RouteStopKind::Visit) continue;
                 for (const RouteStopItem& dit : ds.items) {
                     if (dit.questId == it.questId && dit.cargoId == it.cargoId) {
@@ -6531,6 +7146,8 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
         if (!st.completed) continue;
         if (st.headline.rfind("PICK UP @ ", 0) == 0) {
             st.headline = "LOADED @ " + st.headline.substr(10);
+        } else if (st.headline.rfind("CRAFT @ ", 0) == 0) {
+            st.headline = "CRAFTED @ " + st.headline.substr(8);
         } else if (st.headline.rfind("TOW @ ", 0) == 0) {
             st.headline = "TOWED @ " + st.headline.substr(6);
         }
@@ -6592,11 +7209,15 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
         const float dz = logi.warehouseAlert.z - pz;
         logi.warehouseAlert.dist = Dist2D(dx, dz);
         logi.warehouseAlert.relAngle = heading.BearingRad(dx, dz);
-        for (WarehouseMatchJob& m : logi.warehouseAlert.matches) {
-            const float mdx = m.dropoffX - px;
-            const float mdz = m.dropoffZ - pz;
-            m.dropoffDist = Dist2D(mdx, mdz);
-            m.dropoffRelAngle = heading.BearingRad(mdx, mdz);
+        if (logi.warehouseAlert.dist > cfg.warehouseAlertMeters * 1.15f) {
+            logi.warehouseAlert.active = false;
+        } else {
+            for (WarehouseMatchJob& m : logi.warehouseAlert.matches) {
+                const float mdx = m.dropoffX - px;
+                const float mdz = m.dropoffZ - pz;
+                m.dropoffDist = Dist2D(mdx, mdz);
+                m.dropoffRelAngle = heading.BearingRad(mdx, mdz);
+            }
         }
     }
     if (logi.gatewayAlert.active) {
@@ -6604,6 +7225,21 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
         const float dz = logi.gatewayAlert.z - pz;
         logi.gatewayAlert.dist = Dist2D(dx, dz);
         logi.gatewayAlert.relAngle = heading.BearingRad(dx, dz);
+        if (logi.gatewayAlert.dist > cfg.gatewayAlertMeters * 1.15f) {
+            logi.gatewayAlert.active = false;
+        }
+    }
+    if (logi.loadPlan.valid) {
+        logi.loadPlan.dist = Dist2D(logi.loadPlan.zoneX - px, logi.loadPlan.zoneZ - pz);
+        if (logi.loadPlan.hasTrailerPos) {
+            logi.loadPlan.trailerDist =
+                Dist2D(logi.loadPlan.trailerX - px, logi.loadPlan.trailerZ - pz);
+        }
+    }
+    for (CargoDemandRow& cr : logi.cargoDemand) {
+        if (cr.hasLocalSource) {
+            cr.sourceDist = Dist2D(cr.sourceX - px, cr.sourceZ - pz);
+        }
     }
     for (TripSuggestion& ts : logi.quickWins) {
         if (ts.hasPickup) {
@@ -6648,6 +7284,39 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
                     activeSt.distFromPlayer = prox.remainingMeters;
                 }
             }
+        }
+    }
+    if (logi.hasNearestFuel) {
+        const float dx = logi.nearestFuelX - px;
+        const float dz = logi.nearestFuelZ - pz;
+        logi.nearestFuelDist = Dist2D(dx, dz);
+        logi.nearestFuelAngle = heading.BearingRad(dx, dz);
+    }
+    if (logi.route.active && gs.fuelValid) {
+        float remainingMeters = 0.0f;
+        if (logi.route.activeStopIndex >= 0 &&
+            logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {
+            const size_t firstIdx = static_cast<size_t>(logi.route.activeStopIndex);
+            remainingMeters = std::max(0.0f, logi.route.stops[firstIdx].distFromPlayer);
+            for (size_t i = firstIdx + 1; i < logi.route.stops.size(); ++i) {
+                const RouteStop& cur = logi.route.stops[i];
+                if (cur.completed) continue;
+                const RouteStop& prev = logi.route.stops[i - 1];
+                const float leg = (cur.distFromPrev > 0.0f)
+                                      ? cur.distFromPrev
+                                      : Dist2D(cur.x - prev.x, cur.z - prev.z);
+                remainingMeters += leg;
+            }
+        }
+        if (remainingMeters > 100.0f) {
+            const bool rangeShort =
+                gs.fuelRangeKm > 0.0f && gs.fuelRangeKm * 1000.0f < remainingMeters * 1.15f;
+            const bool tankCritical =
+                gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.20f &&
+                remainingMeters > 350.0f;
+            logi.route.lowFuelForRoute = rangeShort || tankCritical;
+        } else {
+            logi.route.lowFuelForRoute = false;
         }
     }
     if (logi.hasNearbyUpgrade) {
@@ -6709,10 +7378,13 @@ void HeldCargoTracker::Update(const std::unordered_map<std::string, int>& worldN
         if (dNow < dPrev) h = 0;  // objective reset (undo / mission restart)
 
         const int lost = wPrev - wNow;
+        // Low / Low- gear mud crawls and slow crane hauls run at 1.2–4.0 km/h while stationary
+        // menu deletions happen at ~0 km/h; keep held crates alive while actively driving.
+        constexpr float kCraneCarryMinSpeedKmh = 1.2f;
         if (lost > 0) {
-            const int accounted = std::min(lost, packedGain) + std::min(lost, deliveredGain);
+            const int accounted = std::min(lost, packedGain + deliveredGain);
             const int unattributed = lost - accounted;
-            if (unattributed > 0 && speedKmh > 4.0f) {
+            if (unattributed > 0 && speedKmh > kCraneCarryMinSpeedKmh) {
                 h += unattributed;
                 heldUntil[cid] = nowSeconds + 90.0;
                 if (detail != nullptr) {
@@ -6731,6 +7403,9 @@ void HeldCargoTracker::Update(const std::unordered_map<std::string, int>& worldN
             }
         }
         if (h > 0) {
+            if (speedKmh > kCraneCarryMinSpeedKmh) {
+                heldUntil[cid] = nowSeconds + 90.0;
+            }
             const auto it = heldUntil.find(cid);
             if (it == heldUntil.end() || nowSeconds > it->second) h = 0;
         }
@@ -6840,7 +7515,7 @@ void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
 }
 
 MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save,
-                                   const StringTable& strings) {
+                                   const StringTable& strings, const GameState* gs) {
     MapLogistics logi;
     if (level && level->loaded && level->roadGrid && level->roadGrid->loaded()) {
         const uint64_t partial = ComputePartialClearedBlockerMask(*level, save);
@@ -6866,21 +7541,48 @@ MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save
         logi.tracked.fallbackSummary = save.trackedProgress;
     }
     if (save.cargoTelemetryValid) {
-        int totalUnits = 0;
-        int totalTypes = 0;
-        for (const auto& [cid, cc] : save.carriedCargos) {
-            if (cc.total() > 0) {
-                totalUnits += cc.total();
-                ++totalTypes;
+        auto isMinimalYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
+            if (!level || !level->loaded) return false;
+            if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
+            if (cc.minDistMeters <= 6.5f) return false;
+            if (gs && gs->valid && gs->speedKmh > 3.5f) return false;
+            for (const Zone& z : level->zones) {
+                bool supplies = false;
+                for (const ZoneCargo& ld : z.loads) {
+                    if (ld.cargo == cid && ld.count != 0) {
+                        supplies = true;
+                        break;
+                    }
+                }
+                if (!supplies) continue;
+                if (!gs || !gs->valid ||
+                    Dist2D(z.x - gs->position.x, z.z - gs->position.z) <= 35.0f) {
+                    return true;
+                }
             }
+            return false;
+        };
+        std::vector<std::pair<std::string, CarriedCargo>> filtered;
+        filtered.reserve(save.carriedCargos.size());
+        int totalUnits = 0;
+        bool droppedAny = false;
+        for (const auto& [cid, cc] : save.carriedCargos) {
+            if (cc.total() <= 0) continue;
+            if (isMinimalYardStock(cid, cc)) {
+                droppedAny = true;
+                continue;
+            }
+            totalUnits += cc.total();
+            filtered.emplace_back(cid, cc);
         }
-        if (totalTypes > 0) {
+        if (!filtered.empty()) {
             logi.onboardHold = true;
-            logi.onboardUnits = save.totalCarriedUnits > 0 ? save.totalCarriedUnits : totalUnits;
+            logi.onboardUnits =
+                (!droppedAny && save.totalCarriedUnits > 0) ? save.totalCarriedUnits : totalUnits;
             int listed = 0;
-            for (const auto& [cid, cc] : save.carriedCargos) {
+            const int totalTypes = static_cast<int>(filtered.size());
+            for (const auto& [cid, cc] : filtered) {
                 const int tot = cc.total();
-                if (tot <= 0) continue;
                 if (listed > 0) logi.onboardSummary += " + ";
                 logi.onboardSummary += std::to_string(tot) + " " + strings.CargoName(cid);
                 if (cc.packedCount == 0 && cc.looseCount > 0) {

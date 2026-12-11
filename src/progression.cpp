@@ -171,17 +171,61 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
         }
         const std::string trackedLower = LowerAscii(save.tracked);
 
+        // Collect lowercased vehicle/truck tags belonging to finished vs still-open quests
+        // so completed rescue trucks and delivered mission trailers drop off the Vehicle Board.
+        std::unordered_set<std::string> finishedTruckTagsLower;
+        std::unordered_set<std::string> openTruckTagsLower;
+        auto scanQuestTruckTags = [&](const std::vector<Quest>& qs) {
+            for (const Quest& q : qs) {
+                if (q.id.empty()) continue;
+                const bool qDone = finishedLower.count(LowerAscii(q.id)) != 0;
+                auto& dst = qDone ? finishedTruckTagsLower : openTruckTagsLower;
+                for (const QuestStage& st : q.stages) {
+                    for (const StageTruck& tr : st.trucks) {
+                        if (!tr.truckId.empty()) dst.insert(LowerAscii(tr.truckId));
+                    }
+                    for (const StageTruck& rp : st.repairs) {
+                        if (!rp.truckId.empty()) dst.insert(LowerAscii(rp.truckId));
+                    }
+                }
+            }
+        };
+        scanQuestTruckTags(level.quests);
+        for (const LevelInfo& sib : siblings) {
+            if (sib.id != level.id) scanQuestTruckTags(sib.quests);
+        }
+
+        // Case-insensitive live coordinate & level maps for towed mission vehicles/trailers.
+        std::unordered_map<std::string, Vec3> livePosLower;
+        livePosLower.reserve(save.liveObjectivePositions.size() * 2 + 8);
+        for (const auto& [k, pos] : save.liveObjectivePositions) {
+            if (!k.empty()) livePosLower.try_emplace(LowerAscii(k), pos);
+        }
+        std::unordered_map<std::string, std::string> liveLevelLower;
+        liveLevelLower.reserve(save.liveObjectiveTruckLevels.size() * 2 + 8);
+        for (const auto& [k, lvlId] : save.liveObjectiveTruckLevels) {
+            if (!k.empty() && !lvlId.empty()) liveLevelLower.try_emplace(LowerAscii(k), lvlId);
+        }
+
         // Resolve live towed vehicle/trailer coordinates once and index O(1) by id & task.
         std::unordered_map<std::string, const WorldVehicleEntry*> vehicleByLowerKey;
         if (rawVehicles && !rawVehicles->empty()) {
             base.vehicles.reserve(rawVehicles->size());
             for (const WorldVehicleEntry& rv : *rawVehicles) {
+                if (!rv.task.empty()) {
+                    const std::string taskLow = LowerAscii(rv.task);
+                    const bool taskDone =
+                        finishedLower.count(taskLow) != 0 ||
+                        (finishedTruckTagsLower.count(taskLow) != 0 &&
+                         openTruckTagsLower.count(taskLow) == 0);
+                    if (taskDone) continue;
+                }
                 WorldVehicleEntry v = rv;
                 if (v.displayName.empty()) v.displayName = PrettifyName(v.id);
                 auto applyLivePos = [&](const std::string& key) {
                     if (key.empty()) return false;
-                    if (const auto it = save.liveObjectivePositions.find(key);
-                        it != save.liveObjectivePositions.end()) {
+                    if (const auto it = livePosLower.find(LowerAscii(key));
+                        it != livePosLower.end()) {
                         v.x = it->second.x;
                         v.z = it->second.z;
                         v.levelId = level.id;
@@ -191,8 +235,8 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 };
                 if (!applyLivePos(v.task)) applyLivePos(v.id);
                 if (!v.task.empty()) {
-                    if (const auto lit = save.liveObjectiveTruckLevels.find(v.task);
-                        lit != save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
+                    if (const auto lit = liveLevelLower.find(LowerAscii(v.task));
+                        lit != liveLevelLower.end() && !lit->second.empty()) {
                         v.levelId = lit->second;
                     }
                 }
@@ -597,11 +641,42 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
 
 bool IsRefuelableWorldVehicle(const WorldVehicleEntry& v) {
     if (v.fuelLitres <= 0.0f) return false;
-    const std::string idLow = LowerAscii(v.id);
-    if (idLow.find("water") != std::string::npos) return false;
+    if (IsWaterTankVehicle(v)) return false;
     if (v.kind == "fuel_trailer") return true;
+    const std::string idLow = LowerAscii(v.id);
     return idLow.find("oiltank") != std::string::npos ||
            idLow.find("maintainer") != std::string::npos;
+}
+
+bool IsWaterTankVehicle(const WorldVehicleEntry& v) {
+    const std::string idLow = LowerAscii(v.id);
+    return idLow.find("watertank") != std::string::npos ||
+           idLow.find("water_tank") != std::string::npos ||
+           (v.kind == "fuel_trailer" && idLow.find("water") != std::string::npos);
+}
+
+bool IsUsableFreeCargoTrailer(const WorldVehicleEntry& v, bool needLogs) {
+    if (!v.task.empty()) return false;
+    if (v.kind.find("trailer") == std::string::npos) return false;
+    if (v.kind == "fuel_trailer" || v.kind == "service_trailer") return false;
+    if (IsWaterTankVehicle(v) || IsRefuelableWorldVehicle(v)) return false;
+
+    const std::string low = LowerAscii(v.id + " " + v.displayName);
+    if (low.find("oiltank") != std::string::npos || low.find("fuel") != std::string::npos ||
+        low.find("water") != std::string::npos || low.find("service") != std::string::npos ||
+        low.find("maint") != std::string::npos || low.find("repair") != std::string::npos ||
+        low.find("radar") != std::string::npos || low.find("gen") != std::string::npos ||
+        low.find("scout") != std::string::npos || low.find("special") != std::string::npos ||
+        low.find("harvester") != std::string::npos || low.find("planter") != std::string::npos ||
+        low.find("cultivator") != std::string::npos || low.find("farm") != std::string::npos ||
+        low.find("m747") != std::string::npos || low.find("plane") != std::string::npos ||
+        low.find("construction") != std::string::npos || low.find("drill") != std::string::npos ||
+        low.find("coil") != std::string::npos || low.find("seismic") != std::string::npos) {
+        return false;
+    }
+    const bool isLogTrailer = low.find("log") != std::string::npos;
+    if (needLogs) return isLogTrailer;
+    return !isLogTrailer;
 }
 
 bool HasFuelTankDisplay(const WorldVehicleEntry& v) {
