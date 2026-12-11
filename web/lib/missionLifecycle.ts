@@ -350,3 +350,171 @@ export function aggregateParallelCargoDemand(
     (a, b) => b.trackedUnits - a.trackedUnits || b.totalSlots - a.totalSlots,
   );
 }
+
+export interface ZoneCargoDemandItem {
+  cargoId: string;
+  cargoName: string;
+  count: number;
+  slotsPerUnit: number;
+  totalSlots: number;
+  missionId: string;
+  missionName: string;
+  status: MissionLifecycleStatus;
+  isInfra: boolean;
+}
+
+export type CargoStockState = 'unlimited' | 'finite' | 'low' | 'shortage' | 'depleted';
+export type CargoDemandTier = 'tracked' | 'parallel' | 'open' | 'idle';
+
+export interface ZoneCargoSupplyItem {
+  cargoId: string;
+  cargoName: string;
+  stock: number; // < 0 means unlimited
+  slotsPerUnit: number;
+  trackedDemand: number;
+  parallelDemand: number;
+  openDemand: number;
+  activeDemand: number;
+  stockState: CargoStockState;
+  demandTier: CargoDemandTier;
+}
+
+const DEMAND_STATUS_ORDER: Record<MissionLifecycleStatus, number> = {
+  tracked: 0,
+  active_parallel: 1,
+  ready_contract: 2,
+  task_at_giver: 3,
+  locked: 4,
+  completed: 5,
+};
+
+/**
+ * Returns every mission cargo delivery targeting a specific zone (case-insensitive),
+ * annotated with live mission lifecycle status and sorted by operational priority.
+ */
+export function getZoneCargoDemand(
+  zoneId: string,
+  missions: readonly MissionEntry[],
+  state: MissionSessionState,
+): ZoneCargoDemandItem[] {
+  const target = zoneId.trim().toLowerCase();
+  if (!target) return [];
+
+  const items: ZoneCargoDemandItem[] = [];
+  for (const m of missions) {
+    const ev = evaluateMissionStatus(m, state);
+    for (const c of m.cargoSummary) {
+      if (!c.zone || c.zone.trim().toLowerCase() !== target) continue;
+      const slotsPerUnit = c.slots > 0 ? c.slots : 0;
+      items.push({
+        cargoId: c.cargoId,
+        cargoName: c.cargoName || c.cargoId,
+        count: c.count,
+        slotsPerUnit,
+        totalSlots: c.count * Math.max(1, slotsPerUnit),
+        missionId: m.id,
+        missionName: m.name,
+        status: ev.status,
+        isInfra: m.infra,
+      });
+    }
+  }
+
+  return items.sort(
+    (a, b) =>
+      DEMAND_STATUS_ORDER[a.status] - DEMAND_STATUS_ORDER[b.status] ||
+      Number(b.isInfra) - Number(a.isInfra) ||
+      b.totalSlots - a.totalSlots ||
+      a.cargoName.localeCompare(b.cargoName),
+  );
+}
+
+/**
+ * Cross-references a warehouse/supply zone's available cargo loads against live map demand
+ * (tracked, parallel active, and remaining unfinished missions) to surface shortages,
+ * low finite stock, and high-priority co-load matches.
+ */
+export function getZoneCargoSupplyStatus(
+  loads: ReadonlyArray<{ c: string; n: number; displayName?: string; slots?: number }>,
+  missions: readonly MissionEntry[],
+  state: MissionSessionState,
+): ZoneCargoSupplyItem[] {
+  const demandByCargo = new Map<
+    string,
+    { tracked: number; parallel: number; open: number }
+  >();
+
+  for (const m of missions) {
+    const ev = evaluateMissionStatus(m, state);
+    if (ev.status === 'completed') continue;
+    for (const c of m.cargoSummary) {
+      const key = c.cargoId.toLowerCase();
+      let acc = demandByCargo.get(key);
+      if (!acc) {
+        acc = { tracked: 0, parallel: 0, open: 0 };
+        demandByCargo.set(key, acc);
+      }
+      if (ev.status === 'tracked') acc.tracked += c.count;
+      else if (ev.status === 'active_parallel') acc.parallel += c.count;
+      else acc.open += c.count;
+    }
+  }
+
+  const tierRank: Record<CargoDemandTier, number> = {
+    tracked: 0,
+    parallel: 1,
+    open: 2,
+    idle: 3,
+  };
+
+  return loads
+    .map((ld) => {
+      const acc = demandByCargo.get(ld.c.toLowerCase()) ?? {
+        tracked: 0,
+        parallel: 0,
+        open: 0,
+      };
+      const activeDemand = acc.tracked + acc.parallel;
+      const demandTier: CargoDemandTier =
+        acc.tracked > 0
+          ? 'tracked'
+          : acc.parallel > 0
+            ? 'parallel'
+            : acc.open > 0
+              ? 'open'
+              : 'idle';
+
+      let stockState: CargoStockState;
+      if (ld.n < 0) {
+        stockState = 'unlimited';
+      } else if (ld.n === 0) {
+        stockState = 'depleted';
+      } else if (activeDemand > 0 && ld.n < activeDemand) {
+        stockState = 'shortage';
+      } else if (ld.n <= 2) {
+        stockState = 'low';
+      } else {
+        stockState = 'finite';
+      }
+
+      return {
+        cargoId: ld.c,
+        cargoName: ld.displayName || ld.c,
+        stock: ld.n,
+        slotsPerUnit: ld.slots && ld.slots > 0 ? ld.slots : 0,
+        trackedDemand: acc.tracked,
+        parallelDemand: acc.parallel,
+        openDemand: acc.open,
+        activeDemand,
+        stockState,
+        demandTier,
+      };
+    })
+    .sort(
+      (a, b) =>
+        tierRank[a.demandTier] - tierRank[b.demandTier] ||
+        Number(a.stockState === 'depleted') - Number(b.stockState === 'depleted') ||
+        a.cargoName.localeCompare(b.cargoName),
+    );
+}
+

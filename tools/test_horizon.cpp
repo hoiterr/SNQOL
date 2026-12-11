@@ -2044,19 +2044,6 @@ int main(int argc, char** argv) {
         etaEst.Update("level_us_01_01", 0.0f, 0.25f);
         assert(!etaEst.seeded);
 
-        // ComputePaceCountdown checks
-        const PaceCountdown farAway = ComputePaceCountdown(500.0f, true, true, false, 240.0f);
-        assert(!farAway.active);
-        const PaceCountdown hairpin = ComputePaceCountdown(400.0f, true, true, true, 80.0f);
-        assert(hairpin.active && !hairpin.arriving && hairpin.hairpinBrake);
-        assert(std::fabs(hairpin.fillFrac - 0.50f) < 0.02f);
-        const PaceCountdown gentleFar = ComputePaceCountdown(400.0f, true, true, false, 70.0f);
-        assert(gentleFar.active && !gentleFar.hairpinBrake);
-        const PaceCountdown gentleClose = ComputePaceCountdown(400.0f, true, true, false, 36.0f);
-        assert(gentleClose.active && gentleClose.hairpinBrake);
-        const PaceCountdown arriving = ComputePaceCountdown(22.0f, true, true, false, 95.0f);
-        assert(arriving.active && arriving.arriving && std::fabs(arriving.fillFrac - 0.60f) < 0.02f);
-
         // --- 21c. WOW #3: MilestoneCelebrationTracker (silent priming, slot switch, 4-event FIFO
         //                  queue, teleport-safe session haul ledger)
         MilestoneCelebrationTracker tracker;
@@ -2172,7 +2159,7 @@ int main(int argc, char** argv) {
         pedro.roadGrid = pedroGridShared;
         MapLogistics hudLogi = BuildMapLogistics(pedro, hudGs, msSave, hudCfg, strings, {}, &hudPlan);
 
-        // Populate a 3-stop route with a sharp turn 65m ahead so PaceCountdown + MultiStopPips render!
+        // Populate a 3-stop route (calm Co-Driver bar + MultiStopPips, zero turn-jitter clutter)
         hudLogi.route.active = true;
         hudLogi.route.activeStopIndex = 1;
         hudLogi.route.stops.clear();
@@ -2218,11 +2205,12 @@ int main(int argc, char** argv) {
             int rightEdgeVtx = 0;
             bool allFinite = true;
         };
-        auto renderFrame = [&](const GameState& g, const SaveState& s, const Config& c) -> DrawMetrics {
+        auto renderFrame = [&](const GameState& g, const SaveState& s, const Config& c,
+                               const MapLogistics& lg) -> DrawMetrics {
             ImGui::NewFrame();
             OverlayFeedback fbOut;
             DrawOverlay(g, s, c, &pedro, kMapId, strings, uiFonts, {}, &hudPlan, &fbOut, nullptr,
-                        &worldVehicles["level_us_02_04_new"], &hudLogi, 0, 0, 0);
+                        &worldVehicles["level_us_02_04_new"], &lg, 0, 0, 0);
             ImGui::Render();
             const ImDrawData* dd = ImGui::GetDrawData();
             DrawMetrics m;
@@ -2239,7 +2227,7 @@ int main(int argc, char** argv) {
         };
 
         // Baseline level frame (primes tracker + ETA)
-        DrawMetrics mLevel = renderFrame(hudGs, msSave, hudCfg);
+        DrawMetrics mLevel = renderFrame(hudGs, msSave, hudCfg, hudLogi);
         assert(mLevel.allFinite && mLevel.totalVtx > 200);
 
         // Tipping hard RIGHT (+26 deg roll) + live Mission Complete celebration ribbon!
@@ -2249,7 +2237,7 @@ int main(int argc, char** argv) {
         tipGs.pitchDeg = 14.0f;
         SaveState celSave = msSave;
         celSave.finished.insert("US_02_04_MATERIAL_DELIVERYING_TSK");
-        DrawMetrics mWow = renderFrame(tipGs, celSave, hudCfg);
+        DrawMetrics mWow = renderFrame(tipGs, celSave, hudCfg, hudLogi);
         assert(mWow.allFinite);
         assert(mWow.totalVtx > mLevel.totalVtx + 60);        // Halo + celebration ribbon vertices added
         assert(mWow.rightEdgeVtx > mLevel.rightEdgeVtx);     // Directional right-edge halo rendered!
@@ -2257,26 +2245,619 @@ int main(int argc, char** argv) {
         // F12 Board open with live SESSION haul ledger in footer
         Config boardCfg = hudCfg;
         boardCfg.showLogisticsBoard = true;
-        DrawMetrics mBoard = renderFrame(tipGs, celSave, boardCfg);
+        DrawMetrics mBoard = renderFrame(tipGs, celSave, boardCfg, hudLogi);
         assert(mBoard.allFinite && mBoard.totalVtx > 400);
 
         // 60-frame live DrawOverlay() CPU latency check
         const auto tHud0 = std::chrono::steady_clock::now();
         for (int f = 0; f < 60; ++f) {
-            DrawMetrics mf = renderFrame(tipGs, celSave, hudCfg);
+            DrawMetrics mf = renderFrame(tipGs, celSave, hudCfg, hudLogi);
             assert(mf.allFinite);
         }
         const auto tHud1 = std::chrono::steady_clock::now();
         const double hudUsPerFrame =
             std::chrono::duration<double, std::micro>(tHud1 - tHud0).count() / 60.0;
-        assert(hudUsPerFrame < 5000.0);  // Well under 5ms (typically ~100-350 us/frame)
+        assert(hudUsPerFrame < 5000.0);
 
-        std::cout << "[PASS] C++20 WOW UX Trio (P1 TipEdgeHalo + 2-Axis Attitude Bubble, P2 "
-                     "PaceCountdown + Stall-Proof ETA + MultiStopPips, P3 Milestone Celebration "
-                     "Ribbon + Session Haul Ledger) verified (vtx: level="
+        std::cout << "[PASS] C++20 Calm Co-Driver + Tilt Halos + Milestone Ribbon verified (vtx: "
+                     "level="
                   << mLevel.totalVtx << " -> wow=" << mWow.totalVtx
                   << ", rightEdgeVtx: " << mLevel.rightEdgeVtx << " -> " << mWow.rightEdgeVtx
                   << ", DrawOverlay=" << static_cast<int>(hudUsPerFrame) << " us/frame)\n";
+
+        // --- 22. Zero-Planning Autopilot Co-Driver:
+        //         (a) Zero-Planning "What's Next?" Auto-Pilot Chaining when Idle
+        //         (b) Drive-By Undiscovered Watchtower & Upgrade Nudge
+        //         (c) Non-intrusive low-fuel check (never hijacks route stops)
+        {
+            LevelInfo autoLv;
+            autoLv.id = "level_test_autopilot";
+            autoLv.loaded = true;
+            auto makeZ = [](const std::string& id, const std::string& lbl, float x, float z,
+                            std::vector<std::string> types, std::vector<ZoneCargo> loads = {}) {
+                Zone zn;
+                zn.name = id;
+                zn.label = lbl;
+                zn.x = x;
+                zn.z = z;
+                zn.types = std::move(types);
+                zn.loads = std::move(loads);
+                return zn;
+            };
+            autoLv.zones = {
+                makeZ("FUEL_STOP", "Valley Gas Station", 180.0f, 0.0f, {"fuel"}),
+                makeZ("WH_MILL", "Timber Yard", 420.0f, 0.0f, {"loading"}, {{"CargoWoodenPlanks", -1}}),
+                makeZ("SITE_DROP", "Bridge Site", 980.0f, 0.0f, {"unload"}),
+                makeZ("WT_NORTH", "Ridge Watchtower", 95.0f, 60.0f, {"watchpoint"}),
+            };
+            for (size_t i = 0; i < autoLv.zones.size(); ++i) {
+                autoLv.zoneIndex[autoLv.zones[i].name] = i;
+            }
+            Quest autoQ;
+            autoQ.id = "TEST_AUTO_BRIDGE";
+            autoQ.name = "Valley Bridge Repair";
+            autoQ.kind = "contract";
+            autoQ.infraTag = "bridge";
+            QuestStage st;
+            st.deliveries.push_back(StageDelivery{autoLv.id, "SITE_DROP", "CargoWoodenPlanks", 2});
+            autoQ.stages.push_back(st);
+            autoLv.quests = {autoQ};
+            autoLv.questIndex[autoQ.id] = 0;
+
+            GameState autoGs;
+            autoGs.valid = true;
+            autoGs.levelId = autoLv.id;
+            autoGs.position = {0.0f, 0.0f, 0.0f};
+            autoGs.forward = {1.0f, 0.0f, 0.0f};
+            autoGs.fuelValid = true;
+            autoGs.fuelCur = 260.0f;
+            autoGs.fuelMax = 300.0f;
+            autoGs.fuelRangeKm = 14.0f;
+
+            SaveState idleSave;
+            idleSave.valid = true;
+            idleSave.revision = 801;
+            // No tracked mission, no onboard cargo!
+            RoutePlannerState emptyPlanner;
+            emptyPlanner.levelId = autoLv.id;
+
+            // (a) Zero-Planning Next-Job Auto-Pilot engages automatically when idle!
+            MapLogistics idleLogi =
+                BuildMapLogistics(autoLv, autoGs, idleSave, hudCfg, strings, {}, &emptyPlanner);
+            assert(idleLogi.route.active);
+            assert(idleLogi.route.autoSuggested);
+            assert(idleLogi.route.autoSuggestedTitle == "Valley Bridge Repair");
+            assert(idleLogi.route.stops[0].kind == RouteStopKind::Pickup);
+
+            // (b) Undiscovered Watchtower within 180m triggers nearby Watchpoint drive-by!
+            assert(idleLogi.hasNearbyWatchpoint);
+            assert(idleLogi.nearbyWatchpointDist < 130.0f);
+            // Discovering the watchpoint clears it cleanly
+            SaveState wpDoneSave = idleSave;
+            wpDoneSave.discoveredWatchpoints[autoLv.id].insert("WT_NORTH");
+            MapLogistics wpCleared =
+                BuildMapLogistics(autoLv, autoGs, wpDoneSave, hudCfg, strings, {}, &emptyPlanner);
+            assert(!wpCleared.hasNearbyWatchpoint);
+
+            // Tracking a job immediately yields autoSuggested -> tracked route!
+            SaveState trackedSave = idleSave;
+            trackedSave.tracked = autoQ.id;
+            trackedSave.trackedMap = autoLv.id;
+            trackedSave.trackedMaps.insert(autoLv.id);
+            MapLogistics trackedFullFuel =
+                BuildMapLogistics(autoLv, autoGs, trackedSave, hudCfg, strings, {}, &emptyPlanner);
+            assert(trackedFullFuel.route.active);
+            assert(!trackedFullFuel.route.autoSuggested);
+            assert(trackedFullFuel.route.stops[0].kind == RouteStopKind::Pickup);
+
+            // (c) Low fuel reports lowFuelForRoute without hijacking the player's route stops
+            GameState lowFuelGs = autoGs;
+            lowFuelGs.fuelCur = 42.0f;
+            lowFuelGs.fuelRangeKm = 0.45f;
+            MapLogistics lowFuelLogi =
+                BuildMapLogistics(autoLv, lowFuelGs, trackedSave, hudCfg, strings, {}, &emptyPlanner);
+            assert(lowFuelLogi.route.active);
+            assert(lowFuelLogi.route.lowFuelForRoute);
+            assert(lowFuelLogi.route.stops[0].kind == RouteStopKind::Pickup);
+            assert(lowFuelLogi.route.stops[0].zoneName == "Timber Yard");
+
+            // Render live 1920x1080 HUD with Next-Job Auto-Pilot + Watchtower Drive-By strip
+            DrawMetrics mAuto = renderFrame(autoGs, idleSave, hudCfg, idleLogi);
+            assert(mAuto.allFinite && mAuto.totalVtx > 200);
+
+            std::cout << "[PASS] C++20 Autopilot Co-Driver (Zero-Planning Next-Job Auto-Pilot, "
+                         "Drive-By Watchtower/Upgrade Nudge & Non-Intrusive Low-Fuel) verified\n";
+        }
+
+        // --- 23. Speed-Adaptive Auto-Zoom Minimap & Contextual "After Drop" Next-Step Preview ---
+        {
+            // 23a. AdaptiveMinimapZoom unit tests (fast cruise, mud crawl, yard arrival, manual yield)
+            AdaptiveMinimapZoom az;
+            float zFast = 180.0f;
+            for (int i = 0; i < 60; ++i) {
+                zFast = az.Update("level_us_01_01", 0, 180.0f, 44.0f, 500.0f, 0.1f);
+            }
+            assert(zFast > 255.0f && zFast <= 285.0f);  // Widened cleanly for highway cruise
+
+            float zCrawl = zFast;
+            for (int i = 0; i < 80; ++i) {
+                zCrawl = az.Update("level_us_01_01", 0, 180.0f, 5.0f, 400.0f, 0.1f);
+            }
+            assert(zCrawl < 150.0f && zCrawl >= 135.0f);  // Tightened smoothly for mud/off-road crawl
+
+            float zYard = zCrawl;
+            for (int i = 0; i < 60; ++i) {
+                zYard = az.Update("level_us_01_01", 0, 180.0f, 4.0f, 20.0f, 0.1f);
+            }
+            assert(zYard < zCrawl && zYard >= 125.0f && zYard <= 142.0f);  // Tight yard arrival zoom
+
+            // Manual zoom +/- tap immediately yields and never fights the player
+            const float zManual = az.Update("level_us_01_01", 0, 220.0f, 48.0f, 500.0f, 0.1f);
+            assert(az.manualOverride);
+            assert(std::fabs(zManual - 220.0f) < 0.01f);
+            const float zManualHeld = az.Update("level_us_01_01", 0, 220.0f, 2.0f, 15.0f, 0.1f);
+            assert(std::fabs(zManualHeld - 220.0f) < 0.01f);
+
+            // Cycling zoom mode (0 -> 1 Regional -> 0 Cruising) re-enables adaptive zoom
+            (void)az.Update("level_us_01_01", 1, 220.0f, 42.0f, 500.0f, 0.1f);
+            (void)az.Update("level_us_01_01", 0, 220.0f, 42.0f, 500.0f, 0.1f);
+            assert(!az.manualOverride);
+
+            // 23b. After-Drop Preview: Multi-Stage Contract Next Stage + <=95m Live Visibility Gate
+            LevelInfo adLv;
+            adLv.id = "level_test_after_drop";
+            adLv.loaded = true;
+            auto makeAdZone = [](const std::string& id, const std::string& lbl, float x, float z,
+                                 std::vector<std::string> types,
+                                 std::vector<ZoneCargo> loads = {}) {
+                Zone zn;
+                zn.name = id;
+                zn.label = lbl;
+                zn.x = x;
+                zn.z = z;
+                zn.types = std::move(types);
+                zn.loads = std::move(loads);
+                return zn;
+            };
+            adLv.zones = {
+                makeAdZone("WH_WOOD", "Timber Yard", 0.0f, 0.0f, {"loading"},
+                           {{"CargoWoodenPlanks", -1}}),
+                makeAdZone("SITE_DROP", "Dam Construction", 500.0f, 0.0f, {"unload"}),
+                makeAdZone("WH_QUARRY", "Stone Quarry", 680.0f, 0.0f, {"loading"},
+                           {{"CargoConcreteBlocks", -1}}),
+                makeAdZone("WH_STEEL", "Steel Mill", 620.0f, 60.0f, {"loading"},
+                           {{"CargoMetalPlanks", -1}}),
+                makeAdZone("SITE_PORT", "River Port", 950.0f, 0.0f, {"unload"}),
+                makeAdZone("WH_FAR", "Distant Depot", 1400.0f, 500.0f, {"loading"},
+                           {{"CargoBricks", -1}}),
+            };
+            for (size_t i = 0; i < adLv.zones.size(); ++i) {
+                adLv.zoneIndex[adLv.zones[i].name] = i;
+            }
+
+            Quest multiQ;
+            multiQ.id = "TEST_MULTI_DAM";
+            multiQ.name = "Dam Rebuild";
+            multiQ.kind = "contract";
+            QuestStage ms0;
+            ms0.deliveries.push_back(
+                StageDelivery{adLv.id, "SITE_DROP", "CargoWoodenPlanks", 2});
+            QuestStage ms1;
+            ms1.deliveries.push_back(
+                StageDelivery{adLv.id, "SITE_DROP", "CargoConcreteBlocks", 2});
+            multiQ.stages = {ms0, ms1};
+
+            Quest singleQ;
+            singleQ.id = "TEST_SINGLE_DROP";
+            singleQ.name = "Final Timber Run";
+            singleQ.kind = "contract";
+            singleQ.stages = {ms0};
+
+            Quest nearBackhaulQ;
+            nearBackhaulQ.id = "TEST_NEAR_BACKHAUL";
+            nearBackhaulQ.name = "Port Steel Supply";
+            nearBackhaulQ.kind = "contract";
+            QuestStage nbSt;
+            nbSt.deliveries.push_back(
+                StageDelivery{adLv.id, "SITE_PORT", "CargoMetalPlanks", 1});
+            nearBackhaulQ.stages = {nbSt};
+
+            Quest farQ;
+            farQ.id = "TEST_FAR_BRICKS";
+            farQ.name = "Far Brick Run";
+            farQ.kind = "contract";
+            QuestStage farSt;
+            farSt.deliveries.push_back(StageDelivery{adLv.id, "SITE_PORT", "CargoBricks", 1});
+            farQ.stages = {farSt};
+
+            adLv.quests = {multiQ, singleQ, nearBackhaulQ, farQ};
+            for (size_t i = 0; i < adLv.quests.size(); ++i) {
+                adLv.questIndex[adLv.quests[i].id] = i;
+            }
+
+            GameState adGs;
+            adGs.valid = true;
+            adGs.levelId = adLv.id;
+            adGs.position = {250.0f, 0.0f, 0.0f};  // 250m before SITE_DROP (500, 0)
+            adGs.forward = {1.0f, 0.0f, 0.0f};
+            adGs.speedKmh = 32.0f;
+
+            SaveState multiSave;
+            multiSave.valid = true;
+            multiSave.revision = 901;
+            multiSave.tracked = multiQ.id;
+            multiSave.trackedMap = adLv.id;
+            multiSave.trackedMaps.insert(adLv.id);
+            multiSave.cargoTelemetryValid = true;
+            multiSave.carriedCargos["CargoWoodenPlanks"] =
+                CarriedCargo{"CargoWoodenPlanks", 2, 0, 0.0f};
+            multiSave.totalCarriedUnits = 2;
+
+            RoutePlannerState adPlanner;
+            adPlanner.levelId = adLv.id;
+
+            // Multi-stage: 1 remaining stop (Dropoff) -> previews Stage 2 Concrete Blocks @ Stone Quarry!
+            MapLogistics multiLogi =
+                BuildMapLogistics(adLv, adGs, multiSave, hudCfg, strings, {}, &adPlanner);
+            assert(multiLogi.route.active);
+            assert(multiLogi.afterDrop.valid);
+            assert(multiLogi.afterDrop.isNextStage);
+            assert(multiLogi.afterDrop.hasNextPos);
+            assert(std::fabs(multiLogi.afterDrop.distFromDropMeters - 180.0f) < 1.0f);
+            assert(multiLogi.afterDrop.summary.find("NEXT STAGE:") != std::string::npos);
+            assert(multiLogi.afterDrop.summary.find("Stone Quarry") != std::string::npos);
+
+            // Visibility gate test: at 250m (>95m), After-Drop strip is strictly hidden!
+            Config compassOnlyCfg = hudCfg;
+            compassOnlyCfg.minimapEnabled = false;
+            MapLogistics multiHiddenCopy = multiLogi;
+            multiHiddenCopy.afterDrop.valid = false;
+            (void)renderFrame(adGs, multiSave, compassOnlyCfg, multiHiddenCopy);  // settle s_pillW
+            DrawMetrics mFarWithout = renderFrame(adGs, multiSave, compassOnlyCfg, multiHiddenCopy);
+            DrawMetrics mFarWith = renderFrame(adGs, multiSave, compassOnlyCfg, multiLogi);
+            assert(mFarWith.allFinite && mFarWith.totalVtx == mFarWithout.totalVtx);
+
+            // Moving to 60m from SITE_DROP refreshes dropDistMeters <= 95m and reveals the strip!
+            GameState nearDropGs = adGs;
+            nearDropGs.position = {440.0f, 0.0f, 0.0f};
+            nearDropGs.speedKmh = 12.0f;
+            RefreshLogisticsSpatial(multiLogi, nearDropGs, hudCfg);
+            RefreshLogisticsSpatial(multiHiddenCopy, nearDropGs, hudCfg);
+            assert(multiLogi.afterDrop.dropDistMeters <= 65.0f);
+            DrawMetrics mNearWithout =
+                renderFrame(nearDropGs, multiSave, compassOnlyCfg, multiHiddenCopy);
+            DrawMetrics mNearWith = renderFrame(nearDropGs, multiSave, compassOnlyCfg, multiLogi);
+            assert(mNearWith.allFinite && mNearWith.totalVtx > mNearWithout.totalVtx + 20);
+            // Also verify full HUD (minimap + AdaptiveMinimapZoom + After-Drop strip) renders cleanly
+            DrawMetrics mFullAdaptive = renderFrame(nearDropGs, multiSave, hudCfg, multiLogi);
+            assert(mFullAdaptive.allFinite && mFullAdaptive.totalVtx > 200);
+
+            // 23c. Single-stage finishing job -> previews nearest local backhaul (Steel Mill ~134m)
+            SaveState singleSave = multiSave;
+            singleSave.revision = 902;
+            singleSave.tracked = singleQ.id;
+            singleSave.finished.insert(multiQ.id);  // Exclude multiQ so backhaul compares near vs far
+            MapLogistics backhaulLogi =
+                BuildMapLogistics(adLv, nearDropGs, singleSave, hudCfg, strings, {}, &adPlanner);
+            assert(backhaulLogi.route.active);
+            assert(backhaulLogi.afterDrop.valid);
+            assert(!backhaulLogi.afterDrop.isNextStage);
+            assert(backhaulLogi.afterDrop.questId == nearBackhaulQ.id);
+            assert(backhaulLogi.afterDrop.summary.find("Steel Mill") != std::string::npos);
+            assert(backhaulLogi.afterDrop.distFromDropMeters < 145.0f);
+
+            // 23d. Negative guard: when still on a 2-stop route (empty truck, Pickup -> Dropoff),
+            // After-Drop preview must stay inactive!
+            SaveState emptyTruckSave = singleSave;
+            emptyTruckSave.revision = 903;
+            emptyTruckSave.carriedCargos.clear();
+            emptyTruckSave.totalCarriedUnits = 0;
+            MapLogistics twoStopLogi =
+                BuildMapLogistics(adLv, adGs, emptyTruckSave, hudCfg, strings, {}, &adPlanner);
+            assert(twoStopLogi.route.active && twoStopLogi.route.stops.size() >= 2);
+            assert(!twoStopLogi.afterDrop.valid);
+
+            std::cout << "[PASS] C++20 Speed-Adaptive Auto-Zoom Minimap (cruise="
+                      << static_cast<int>(zFast) << "m, crawl=" << static_cast<int>(zCrawl)
+                      << "m, yard=" << static_cast<int>(zYard)
+                      << "m, manualYield=ok) & After-Drop Preview (next-stage + backhaul + <=95m "
+                         "gate: farVtx="
+                      << mFarWith.totalVtx << "==" << mFarWithout.totalVtx
+                      << ", nearVtx=" << mNearWith.totalVtx << ">" << mNearWithout.totalVtx
+                      << ") verified\n";
+        }
+
+        // 24. HUD Polish Verification:
+        //   (a) TipEdgeHaloSmoother fast-attack / smooth-release / danger hysteresis / level reset
+        //   (b) Alert strip max-2 priority cap + READY TO DELIVER suppression under AFTER DROP
+        //   (c) Toast + Milestone Ribbon zero-overlap stacking below Co-Driver bar
+        //   (d) Circular minimap left/right bezel clearance (zero negative-X or >1920 clipping)
+        {
+            // 24a. Pure TipEdgeHaloSmoother unit test
+            TipEdgeHaloSmoother smoother;
+            const TipEdgeHalo rawLevel = ComputeTipEdgeHalo(1.0f, 0.0f, 0.0f);
+            const TipEdgeHalo rawHardRight = ComputeTipEdgeHalo(28.0f, 8.0f, 28.0f);
+            assert(rawHardRight.rightAlpha > 0.7f && rawHardRight.pitchAlpha > 0.3f && rawHardRight.danger);
+            const TipEdgeHalo init0 = smoother.Update("lvl_A", rawLevel, 1.0f / 60.0f);
+            assert(init0.rightAlpha == 0.0f && !init0.danger);
+
+            const TipEdgeHalo step1 = smoother.Update("lvl_A", rawHardRight, 1.0f / 60.0f);
+            assert(step1.rightAlpha > rawHardRight.rightAlpha * 0.14f);
+            assert(step1.rightAlpha < rawHardRight.rightAlpha * 0.50f);
+            assert(step1.danger);
+
+            TipEdgeHalo settled = step1;
+            for (int i = 0; i < 24; ++i) {
+                settled = smoother.Update("lvl_A", rawHardRight, 1.0f / 60.0f);
+            }
+            assert(settled.rightAlpha > rawHardRight.rightAlpha * 0.96f);
+            assert(settled.pitchAlpha > rawHardRight.pitchAlpha * 0.95f);
+
+            // Brief 1-frame drop to level must NOT strobe/snap straight to 0
+            const TipEdgeHalo rel1 = smoother.Update("lvl_A", rawLevel, 1.0f / 60.0f);
+            assert(rel1.rightAlpha > settled.rightAlpha * 0.85f);
+            assert(rel1.danger);  // hysteresis holds while alpha >= 0.12
+
+            // Sustained 2.5s level driving fades completely to 0 and clears danger latch
+            TipEdgeHalo faded = rel1;
+            for (int i = 0; i < 150; ++i) {
+                faded = smoother.Update("lvl_A", rawLevel, 1.0f / 60.0f);
+            }
+            assert(faded.rightAlpha == 0.0f && faded.leftAlpha == 0.0f &&
+                   faded.pitchAlpha == 0.0f && !faded.danger);
+
+            // Level change immediately clears active halo without carryover
+            (void)smoother.Update("lvl_A", rawHardRight, 0.5f);
+            const TipEdgeHalo afterSwitch = smoother.Update("lvl_B", rawLevel, 1.0f / 60.0f);
+            assert(afterSwitch.rightAlpha == 0.0f && !afterSwitch.danger);
+
+            // 24b. Alert strip max-2 priority cap & READY TO DELIVER suppression under AFTER DROP
+            Config compassOnly = hudCfg;
+            compassOnly.minimapEnabled = false;
+            compassOnly.showInstruments = false;
+
+            MapLogistics logiTop2 = hudLogi;
+            logiTop2.route.active = true;
+            logiTop2.route.isOffRoute = true;
+            logiTop2.route.offRouteMeters = 95.0f;
+            logiTop2.tracked.lockedContractMismatch = true;
+            logiTop2.tracked.lockedContractTitle = "Timber Run";
+            logiTop2.route.lowFuelForRoute = false;
+            logiTop2.hasNearestFuel = false;
+            logiTop2.afterDrop.valid = false;
+            logiTop2.tracked.readyNow = false;
+            logiTop2.hasNearbyWatchpoint = false;
+
+            MapLogistics logiAll6 = logiTop2;
+            logiAll6.route.lowFuelForRoute = true;
+            logiAll6.afterDrop.valid = true;
+            logiAll6.afterDrop.dropDistMeters = 55.0f;
+            logiAll6.afterDrop.summary = "NEXT STAGE: Concrete Blocks @ Stone Quarry (180m)";
+            logiAll6.tracked.readyNow = true;
+            logiAll6.tracked.readyZoneName = "Factory";
+            logiAll6.hasNearbyWatchpoint = true;
+            logiAll6.nearbyWatchpointDist = 110.0f;
+            logiAll6.nearbyWatchpointAngle = 3.0f;  // behind truck (no compass-tape pin diff)
+            logiAll6.nearbyWatchpointLabel = "Watchtower";
+
+            // Settle compass yaw / pill width smoothing (after Test #23's different heading)
+            GameState steadyGs = hudGs;
+            steadyGs.speedKmh = 18.0f;  // exact ETA seed speed so ETA string stays invariant
+            for (int f = 0; f < 45; ++f) (void)renderFrame(steadyGs, msSave, compassOnly, logiTop2);
+            const DrawMetrics mTop2 = renderFrame(steadyGs, msSave, compassOnly, logiTop2);
+            const DrawMetrics mAll6 = renderFrame(steadyGs, msSave, compassOnly, logiAll6);
+            assert(mTop2.allFinite && mAll6.allFinite);
+            assert(mAll6.totalVtx == mTop2.totalVtx);
+
+            // Suppress redundant READY TO DELIVER when AFTER DROP is active (<=95m)
+            MapLogistics logiAfterDropOnly = hudLogi;
+            logiAfterDropOnly.route.active = true;
+            logiAfterDropOnly.route.isOffRoute = false;
+            logiAfterDropOnly.tracked.lockedContractMismatch = false;
+            logiAfterDropOnly.route.lowFuelForRoute = false;
+            logiAfterDropOnly.hasNearestFuel = false;
+            logiAfterDropOnly.hasNearbyWatchpoint = false;
+            logiAfterDropOnly.afterDrop.valid = true;
+            logiAfterDropOnly.afterDrop.dropDistMeters = 50.0f;
+            logiAfterDropOnly.afterDrop.summary = "NEXT: Steel Beams @ Mill (140m)";
+            logiAfterDropOnly.tracked.readyNow = false;
+
+            MapLogistics logiAfterDropPlusReady = logiAfterDropOnly;
+            logiAfterDropPlusReady.tracked.readyNow = true;
+            logiAfterDropPlusReady.tracked.readyZoneName = "Factory";
+
+            for (int f = 0; f < 5; ++f) {
+                (void)renderFrame(steadyGs, msSave, compassOnly, logiAfterDropOnly);
+            }
+            const DrawMetrics mAdOnly =
+                renderFrame(steadyGs, msSave, compassOnly, logiAfterDropOnly);
+            const DrawMetrics mAdPlusReady =
+                renderFrame(steadyGs, msSave, compassOnly, logiAfterDropPlusReady);
+            assert(mAdOnly.allFinite && mAdPlusReady.allFinite);
+            assert(mAdPlusReady.totalVtx == mAdOnly.totalVtx);
+
+            // 24c. Toast + Milestone Ribbon zero-overlap render check below Co-Driver bar
+            UiToast activeToast;
+            activeToast.text = "Route locked on next delivery";
+            activeToast.remainingSec = 2.0f;
+            activeToast.accent = false;
+
+            auto renderWithToast = [&](const UiToast* t, const Config& c,
+                                       const MapLogistics& lg) -> std::tuple<bool, int, float, float, float, float> {
+                ImGui::NewFrame();
+                OverlayFeedback fbOut;
+                DrawOverlay(hudGs, celSave, c, &pedro, kMapId, strings, uiFonts, {}, &hudPlan,
+                            &fbOut, t, &worldVehicles["level_us_02_04_new"], &lg, 0, 0, 0);
+                ImGui::Render();
+                const ImDrawData* dd = ImGui::GetDrawData();
+                bool ok = true;
+                int vtx = 0;
+                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                for (int li = 0; li < dd->CmdListsCount; ++li) {
+                    const ImDrawList* cl = dd->CmdLists[li];
+                    vtx += cl->VtxBuffer.Size;
+                    for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                        const ImVec2& p = cl->VtxBuffer[vi].pos;
+                        if (!std::isfinite(p.x) || !std::isfinite(p.y)) ok = false;
+                        minX = std::min(minX, p.x);
+                        maxX = std::max(maxX, p.x);
+                        minY = std::min(minY, p.y);
+                        maxY = std::max(maxY, p.y);
+                    }
+                }
+                return {ok, vtx, minX, maxX, minY, maxY};
+            };
+            const auto [okNoT, vtxNoT, nx0, nx1, ny0, ny1] =
+                renderWithToast(nullptr, compassOnly, logiTop2);
+            const auto [okWithT, vtxWithT, tx0, tx1, ty0, ty1] =
+                renderWithToast(&activeToast, compassOnly, logiTop2);
+            assert(okNoT && okWithT);
+            assert(vtxWithT > vtxNoT + 20);
+            assert(ty1 <= 1080.0f && ty0 >= 0.0f);
+
+            // 24d. Circular minimap bezel clearance across ALL 4 corners (0..3) with instruments ON
+            for (int corner = 0; corner < 4; ++corner) {
+                Config cCorner = hudCfg;
+                cCorner.minimapEnabled = true;
+                cCorner.circularMinimap = true;
+                cCorner.showInstruments = true;
+                cCorner.minimapCorner = corner;
+                const auto [okC, vtxC, cx0, cx1, cy0, cy1] =
+                    renderWithToast(nullptr, cCorner, hudLogi);
+                assert(okC && vtxC > 200);
+                // Strictly within 1920x1080 screen bounds (no negative-X bubble clipping on left corners!)
+                assert(cx0 >= -1.0f && cx1 <= 1921.0f && cy0 >= -1.0f && cy1 <= 1081.0f);
+            }
+
+            std::cout << "[PASS] C++20 HUD Polishes verified (TipHalo smoother+feather, alert cap "
+                         "6->2 vtx="
+                      << mAll6.totalVtx << "==" << mTop2.totalVtx
+                      << ", READY suppressed under AFTER DROP=" << mAdPlusReady.totalVtx
+                      << "==" << mAdOnly.totalVtx << ", toast+ribbon stack=" << vtxWithT
+                      << ", 4-corner circular bezel bounds ok)\n";
+        }
+
+        // 25. HUD Polish Pass #2 Verification:
+        //   (a) ExpSmoothAlpha frame-rate invariance (30 vs 60 vs 144 FPS match analytically)
+        //   (b) PlaceCircularLabelRect smart flip-below on top-rim markers + collision avoidance
+        //   (c) Auto-suggested Rig Cargo Bay eyebrow + wide TIP!/PITCH bezel gutter bounds
+        //   (d) Tier-2 Stopped Drawer clean render above Bottom-Left minimap
+        {
+            // 25a. Frame-rate-independent exponential smoothing invariance
+            auto runSim = [](int fps, float totalSec, float rateHz) -> float {
+                float v = 0.0f;
+                const int steps = static_cast<int>(std::lround(fps * totalSec));
+                const float dt = totalSec / static_cast<float>(steps);
+                for (int i = 0; i < steps; ++i) {
+                    v += (1.0f - v) * ExpSmoothAlpha(dt, rateHz);
+                }
+                return v;
+            };
+            const float expected = 1.0f - std::exp(-14.0f * 0.25f);
+            const float v30 = runSim(30, 0.25f, 14.0f);
+            const float v60 = runSim(60, 0.25f, 14.0f);
+            const float v144 = runSim(144, 0.25f, 14.0f);
+            assert(std::fabs(v30 - expected) < 1e-4f);
+            assert(std::fabs(v60 - expected) < 1e-4f);
+            assert(std::fabs(v144 - expected) < 1e-4f);
+            assert(std::fabs(v144 - v30) < 1e-4f);
+
+            // 25b. Circular minimap micro-label flip-below & chord clamping
+            std::vector<LabelRect2D> placed;
+            // Marker straight ahead near top rim of circular minimap (center=500,500, rLim=110)
+            const CircularLabelPlacement topPl =
+                PlaceCircularLabelRect(500.0f, 405.0f, 96.0f, 18.0f, 500.0f, 500.0f, 110.0f, placed);
+            assert(topPl.ok);
+            assert(topPl.y >= 416.0f);  // Flipped below anchor instead of being silently dropped!
+            // Verify all 4 corners lie inside rLim
+            const float cornersX[2] = {topPl.x, topPl.x + 96.0f};
+            const float cornersY[2] = {topPl.y, topPl.y + 18.0f};
+            for (float cxp : cornersX) {
+                for (float cyp : cornersY) {
+                    assert(std::hypot(cxp - 500.0f, cyp - 500.0f) <= 110.5f);
+                }
+            }
+            // Collision avoidance: blocking the above slot forces a clean flip-below
+            placed.push_back(LabelRect2D{450.0f, 465.0f, 550.0f, 495.0f});
+            const CircularLabelPlacement avoidPl =
+                PlaceCircularLabelRect(500.0f, 500.0f, 80.0f, 18.0f, 500.0f, 500.0f, 110.0f, placed);
+            assert(avoidPl.ok && avoidPl.y >= 511.0f);
+
+            // 25c. Auto-suggested Rig Cargo Bay eyebrow + wide TIP!/PITCH bezel clearance
+            Config bayOnlyCfg = hudCfg;
+            bayOnlyCfg.minimapEnabled = false;
+            bayOnlyCfg.showInstruments = false;
+
+            MapLogistics autoLogi = hudLogi;
+            autoLogi.tracked.hasTracked = false;
+            autoLogi.tracked.capacityKnown = true;
+            autoLogi.tracked.capacitySlots = 4;
+            autoLogi.route.active = true;
+            autoLogi.route.autoSuggested = true;
+            autoLogi.route.autoSuggestedTitle = "Port Steel Supply";
+
+            MapLogistics autoLogiNoTitle = autoLogi;
+            autoLogiNoTitle.route.autoSuggestedTitle.clear();
+
+            GameState steadyAutoGs = hudGs;
+            steadyAutoGs.speedKmh = 18.0f;
+            for (int f = 0; f < 10; ++f) {
+                (void)renderFrame(steadyAutoGs, msSave, bayOnlyCfg, autoLogiNoTitle);
+            }
+            const DrawMetrics mNoEye =
+                renderFrame(steadyAutoGs, msSave, bayOnlyCfg, autoLogiNoTitle);
+            const DrawMetrics mWithEye = renderFrame(steadyAutoGs, msSave, bayOnlyCfg, autoLogi);
+            assert(mNoEye.allFinite && mWithEye.allFinite);
+            assert(mWithEye.totalVtx > mNoEye.totalVtx + 20);
+
+            // Wide TIP! & PITCH readouts on left-corner circular minimaps stay strictly in-bounds
+            GameState pitchGs = hudGs;
+            pitchGs.rollDeg = 4.0f;
+            pitchGs.pitchDeg = 28.0f;
+            for (int corner : {1, 3}) {
+                Config cLeft = hudCfg;
+                cLeft.minimapEnabled = true;
+                cLeft.circularMinimap = true;
+                cLeft.showInstruments = true;
+                cLeft.minimapCorner = corner;
+                for (const GameState& gTest : {tipGs, pitchGs}) {
+                    ImGui::NewFrame();
+                    OverlayFeedback fbOut;
+                    DrawOverlay(gTest, msSave, cLeft, &pedro, kMapId, strings, uiFonts, {},
+                                &hudPlan, &fbOut, nullptr, &worldVehicles["level_us_02_04_new"],
+                                &autoLogi, 0, 0, 0);
+                    ImGui::Render();
+                    const ImDrawData* dd = ImGui::GetDrawData();
+                    for (int li = 0; li < dd->CmdListsCount; ++li) {
+                        const ImDrawList* cl = dd->CmdLists[li];
+                        for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                            const ImVec2& p = cl->VtxBuffer[vi].pos;
+                            assert(std::isfinite(p.x) && std::isfinite(p.y));
+                            assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f &&
+                                   p.y <= 1081.0f);
+                        }
+                    }
+                }
+            }
+
+            // 25d. Tier-2 Stopped Drawer with Bottom-Left Regional Minimap (zero overlap/crash)
+            GameState stoppedGs = hudGs;
+            stoppedGs.speedKmh = 0.0f;
+            Config blDrawerCfg = hudCfg;
+            blDrawerCfg.minimapEnabled = true;
+            blDrawerCfg.circularMinimap = true;
+            blDrawerCfg.minimapCorner = 3;
+            blDrawerCfg.minimapZoomStep = 1;  // Regional (large minimap)
+            for (int f = 0; f < 105; ++f) {   // > 1.5s stationary to open Tier-2 Stopped Drawer
+                const DrawMetrics md = renderFrame(stoppedGs, msSave, blDrawerCfg, hudLogi);
+                assert(md.allFinite && md.totalVtx > 200);
+            }
+
+            std::cout << "[PASS] C++20 HUD Polish Pass #2 verified (ExpSmoothAlpha 30/60/144Hz="
+                      << v144 << ", CircularLabel flipBelowY=" << topPl.y
+                      << ", autoEyeVtx=" << mWithEye.totalVtx << ">" << mNoEye.totalVtx
+                      << ", left-corner TIP!/PITCH + bottom-left drawer ok)\n";
+        }
     }
 
     ImGui::DestroyContext();

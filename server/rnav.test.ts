@@ -9,6 +9,8 @@ import {
   applyProbeToSession,
   createNormalizedQuestSet,
   evaluateMissionStatus,
+  getZoneCargoDemand,
+  getZoneCargoSupplyStatus,
   groupBlockersByQuest,
   isQuestIdInSet,
   setQuestsCompleted,
@@ -395,4 +397,100 @@ test('missionLifecycle normalizes quest IDs, deduplicates multi-span bridges, an
   assert.ok(session.activeQuestIds.includes('US_01_01_NEXT'));
   assert.ok(session.finishedQuestIds.includes('US_01_01_BUILT_PHASE'));
 });
+
+test('getZoneCargoDemand and getZoneCargoSupplyStatus prioritize active missions and flag stock states', () => {
+  const mkMission = (
+    id: string,
+    name: string,
+    source: 'task' | 'contract',
+    cargoSummary: MissionEntry['cargoSummary'],
+    opts?: { blockers?: string[]; infra?: boolean },
+  ): MissionEntry => ({
+    id,
+    name,
+    kind: source,
+    source,
+    giver: '',
+    giverName: '',
+    stages: [],
+    blockers: opts?.blockers ?? [],
+    blockerNames: [],
+    unlocks: [],
+    infra: Boolean(opts?.infra),
+    canStartFromMenu: source === 'contract',
+    money: 2000,
+    exp: 200,
+    cargoSummary,
+  });
+
+  const mDone = mkMission('M_DONE', 'Old Delivery', 'contract', [
+    { cargoId: 'CargoBricks', cargoName: 'Bricks', count: 2, slots: 1, zone: 'US_01_01_TOWN' },
+  ]);
+  const mParallel = mkMission('M_PAR', 'Parallel Timber', 'contract', [
+    { cargoId: 'CargoWoodenPlanks', cargoName: 'Wooden Planks', count: 2, slots: 1, zone: 'us_01_01_town' },
+  ]);
+  const mTracked = mkMission(
+    'M_TRK',
+    'Bridge Steel',
+    'task',
+    [
+      { cargoId: 'CargoMetalPlanks', cargoName: 'Metal Beams', count: 3, slots: 2, zone: 'US_01_01_TOWN' },
+    ],
+    { infra: true },
+  );
+  const mLocked = mkMission(
+    'M_LOCK',
+    'Future Concrete',
+    'contract',
+    [
+      { cargoId: 'CargoConcreteBlocks', cargoName: 'Concrete Blocks', count: 1, slots: 1, zone: 'US_01_01_TOWN' },
+    ],
+    { blockers: ['M_TRK'] },
+  );
+
+  const session: MissionSessionState = {
+    trackedQuestId: 'M_TRK',
+    activeQuestIds: ['M_TRK', 'M_PAR'],
+    finishedQuestIds: ['M_DONE'],
+  };
+
+  // Inbound cargo demand sorted: tracked -> active_parallel -> locked -> completed
+  const zoneDemand = getZoneCargoDemand(
+    'US_01_01_TOWN',
+    [mDone, mLocked, mParallel, mTracked],
+    session,
+  );
+  assert.equal(zoneDemand.length, 4);
+  assert.deepEqual(
+    zoneDemand.map((d) => d.status),
+    ['tracked', 'active_parallel', 'locked', 'completed'],
+  );
+  assert.equal(zoneDemand[0].totalSlots, 6); // 3 * 2 slots
+  assert.equal(zoneDemand[0].isInfra, true);
+
+  // Warehouse supply cross-referenced against demand: shortage, low, unlimited, depleted
+  const supply = getZoneCargoSupplyStatus(
+    [
+      { c: 'CargoFuel', n: -1, displayName: 'Fuel', slots: 1 },
+      { c: 'CargoConcreteBlocks', n: 2, displayName: 'Concrete Blocks', slots: 1 },
+      { c: 'CargoWoodenPlanks', n: 0, displayName: 'Wooden Planks', slots: 1 },
+      { c: 'CargoMetalPlanks', n: 2, displayName: 'Metal Beams', slots: 2 },
+    ],
+    [mDone, mLocked, mParallel, mTracked],
+    session,
+  );
+  assert.deepEqual(
+    supply.map((s) => s.cargoId),
+    ['CargoMetalPlanks', 'CargoWoodenPlanks', 'CargoConcreteBlocks', 'CargoFuel'],
+  );
+  assert.equal(supply[0].stockState, 'shortage'); // stock 2 < tracked demand 3
+  assert.equal(supply[0].demandTier, 'tracked');
+  assert.equal(supply[1].stockState, 'depleted'); // stock 0
+  assert.equal(supply[1].demandTier, 'parallel');
+  assert.equal(supply[2].stockState, 'low'); // stock 2 <= 2
+  assert.equal(supply[2].demandTier, 'open');
+  assert.equal(supply[3].stockState, 'unlimited');
+  assert.equal(supply[3].demandTier, 'idle');
+});
+
 

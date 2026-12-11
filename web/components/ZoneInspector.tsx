@@ -9,15 +9,187 @@ import {
   AlertTriangle,
   CheckCircle2,
   Crosshair,
+  Boxes,
+  Wrench,
 } from 'lucide-react';
 import type { LevelDetailResponse, RouteResult } from '../../server/types';
 import type { RouteEndpoint, SelectedFeature } from './MapCanvas';
 import { classifyZone, formatMeters, ZONE_LABELS } from '../lib/api';
 import {
+  aggregateParallelCargoDemand,
   createNormalizedQuestSet,
+  getZoneCargoDemand,
+  getZoneCargoSupplyStatus,
   groupBlockersByQuest,
   isQuestIdInSet,
+  type CargoStockState,
+  type MissionLifecycleStatus,
+  type MissionSessionState,
 } from '../lib/missionLifecycle';
+
+const MISSION_BADGE_STYLE: Record<
+  MissionLifecycleStatus,
+  { label: string; className: string; dotClass?: string; railClass: string }
+> = {
+  tracked: {
+    label: 'Tracked',
+    className: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
+    dotClass: 'bg-sky-400',
+    railClass: 'border-l-sky-400/80',
+  },
+  active_parallel: {
+    label: 'Parallel',
+    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+    dotClass: 'bg-emerald-400',
+    railClass: 'border-l-emerald-400/80',
+  },
+  ready_contract: {
+    label: 'Ready',
+    className: 'bg-slate-800/90 text-slate-200 border-slate-700',
+    railClass: 'border-l-slate-600/80',
+  },
+  task_at_giver: {
+    label: 'At Giver',
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+    dotClass: 'bg-amber-400',
+    railClass: 'border-l-amber-400/75',
+  },
+  locked: {
+    label: 'Locked',
+    className: 'bg-slate-900 text-slate-400 border-slate-800',
+    railClass: 'border-l-slate-800',
+  },
+  completed: {
+    label: 'Done',
+    className: 'bg-emerald-950/50 text-emerald-400/80 border-emerald-900/60',
+    railClass: 'border-l-emerald-800/60',
+  },
+};
+
+const STOCK_BADGE_STYLE: Record<
+  CargoStockState,
+  { label: string; className: string; dotClass?: string; railClass: string }
+> = {
+  unlimited: {
+    label: 'Unlim',
+    className: 'bg-slate-900 text-slate-400 border-slate-800',
+    railClass: 'border-l-slate-700',
+  },
+  finite: {
+    label: 'Finite',
+    className: 'bg-slate-800/75 text-slate-300 border-slate-700/80',
+    railClass: 'border-l-slate-600',
+  },
+  low: {
+    label: 'Low',
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+    dotClass: 'bg-amber-400',
+    railClass: 'border-l-amber-400/80',
+  },
+  shortage: {
+    label: 'Shortage',
+    className: 'bg-rose-500/15 text-rose-300 border-rose-500/45',
+    dotClass: 'bg-rose-400',
+    railClass: 'border-l-rose-400/85',
+  },
+  depleted: {
+    label: 'Depleted',
+    className: 'bg-rose-950/60 text-rose-400 border-rose-900/70',
+    dotClass: 'bg-rose-500/80',
+    railClass: 'border-l-rose-700/80',
+  },
+};
+
+function TacticalStatusBadge({
+  label,
+  className,
+  dotClass,
+  title,
+}: {
+  label: string;
+  className: string;
+  dotClass?: string;
+  title?: string;
+}) {
+  return (
+    <span
+      title={title}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] border text-[10px] leading-none font-mono-num font-semibold uppercase tracking-wider whitespace-nowrap shrink-0 ${className}`}
+    >
+      {dotClass && (
+        <span
+          className={`w-1 h-1 rounded-[1px] shrink-0 ${dotClass}`}
+          aria-hidden="true"
+        />
+      )}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function CargoQuantityIndicator({
+  qtyText,
+  slots,
+  tone = 'neutral',
+  muted = false,
+}: {
+  qtyText: string;
+  slots: number;
+  tone?: 'sky' | 'emerald' | 'amber' | 'rose' | 'neutral';
+  muted?: boolean;
+}) {
+  const toneClass = muted
+    ? 'text-slate-500'
+    : tone === 'sky'
+      ? 'text-sky-300'
+      : tone === 'emerald'
+        ? 'text-emerald-300'
+        : tone === 'amber'
+          ? 'text-amber-300'
+          : tone === 'rose'
+            ? 'text-rose-400'
+            : 'text-slate-100';
+
+  const pipTone = muted
+    ? 'bg-slate-700/70'
+    : tone === 'sky'
+      ? 'bg-sky-400/85'
+      : tone === 'emerald'
+        ? 'bg-emerald-400/85'
+        : tone === 'amber'
+          ? 'bg-amber-400/85'
+          : tone === 'rose'
+            ? 'bg-rose-400/85'
+            : 'bg-slate-400/80';
+
+  const filledPips = slots > 0 ? Math.min(4, slots) : 0;
+
+  return (
+    <div className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[3px] bg-[#0F172A] border border-slate-800/90 font-mono-num shrink-0">
+      <span
+        className={`min-w-[20px] text-right text-[11px] font-semibold leading-none ${toneClass}`}
+      >
+        {qtyText}
+      </span>
+      <span className="h-2.5 w-px bg-slate-800 shrink-0" aria-hidden="true" />
+      <span className="inline-flex items-center gap-1 text-[10px] leading-none text-slate-400">
+        <span className="inline-flex items-center gap-0.5 w-[22px]" aria-hidden="true">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <span
+              key={i}
+              className={`w-1 h-2 rounded-[1px] ${
+                i < filledPips ? pipTone : 'bg-slate-800/90'
+              }`}
+            />
+          ))}
+        </span>
+        <span className="min-w-[18px] text-right">
+          {slots > 0 ? `${slots}s` : 'log'}
+        </span>
+      </span>
+    </div>
+  );
+}
 
 function FeatureRouteActions({
   endpoint,
@@ -57,6 +229,7 @@ interface ZoneInspectorProps {
   startPoint: RouteEndpoint | null;
   goalPoint: RouteEndpoint | null;
   respectRoadblocks: boolean;
+  session: MissionSessionState;
   finishedQuests: Set<string>;
   trackedMissionName: string | null;
   parallelActiveCount: number;
@@ -76,6 +249,7 @@ export function ZoneInspector({
   startPoint,
   goalPoint,
   respectRoadblocks,
+  session,
   finishedQuests,
   trackedMissionName,
   parallelActiveCount,
@@ -103,24 +277,129 @@ export function ZoneInspector({
     isQuestIdInSet(b.questId, finishedQuests),
   ).length;
 
+  const activeCargoDemand = useMemo(
+    () => aggregateParallelCargoDemand(level.missions, session),
+    [level.missions, session],
+  );
+  const activeDemandTotals = useMemo(() => {
+    let units = 0;
+    let slots = 0;
+    for (const item of activeCargoDemand) {
+      units += item.totalUnits;
+      slots += item.totalSlots;
+    }
+    return { units, slots };
+  }, [activeCargoDemand]);
+
+  const selectedZone =
+    selectedFeature?.kind === 'zone' ? selectedFeature.zone ?? null : null;
+
+  const zoneCargoDemand = useMemo(
+    () =>
+      selectedZone
+        ? getZoneCargoDemand(selectedZone.n, level.missions, session)
+        : [],
+    [selectedZone, level.missions, session],
+  );
+  const zoneDemandOpenTotals = useMemo(() => {
+    let units = 0;
+    let slots = 0;
+    for (const item of zoneCargoDemand) {
+      if (item.status === 'completed') continue;
+      units += item.count;
+      slots += item.totalSlots;
+    }
+    return { units, slots };
+  }, [zoneCargoDemand]);
+
+  const zoneCargoSupply = useMemo(
+    () =>
+      selectedZone && selectedZone.loads.length > 0
+        ? getZoneCargoSupplyStatus(selectedZone.loads, level.missions, session)
+        : [],
+    [selectedZone, level.missions, session],
+  );
+
   return (
     <aside
       aria-label="Route and zone inspector"
       className="w-80 shrink-0 border-l border-slate-800 bg-[#0F172A] flex flex-col min-h-0 overflow-y-auto"
     >
-      {/* Active Mission Context (when set) */}
+      {/* Active Mission Context & Combined Cargo Demand (when set) */}
       {(trackedMissionName || parallelActiveCount > 0) && (
-        <section className="px-4 py-2.5 border-b border-slate-800 bg-[#0B1120]/70 flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Crosshair className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
-            <span className="truncate text-slate-200 font-medium">
-              {trackedMissionName || 'No HUD focus'}
-            </span>
+        <section className="px-4 py-2.5 border-b border-slate-800 bg-[#0B1120]/70 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Crosshair className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+              <span className="truncate text-slate-200 font-medium">
+                {trackedMissionName || 'No HUD focus'}
+              </span>
+            </div>
+            {parallelActiveCount > 0 && (
+              <TacticalStatusBadge
+                label={`+${parallelActiveCount} Parallel`}
+                className="bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                dotClass="bg-emerald-400"
+              />
+            )}
           </div>
-          {parallelActiveCount > 0 && (
-            <span className="font-mono-num text-[11px] text-emerald-400 shrink-0">
-              +{parallelActiveCount} parallel
-            </span>
+
+          {activeCargoDemand.length > 0 && (
+            <div
+              data-testid="inspector-active-cargo-demand"
+              className="pt-2 border-t border-slate-800/80 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <Boxes className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                  <span>Active Cargo Demand</span>
+                </span>
+                <span className="font-mono-num text-[10px] text-slate-400">
+                  {activeDemandTotals.units}u &middot; {activeDemandTotals.slots}s
+                </span>
+              </div>
+              <ul className="divide-y divide-slate-800/70 border border-slate-800/90 rounded bg-[#0B1120] overflow-hidden">
+                {activeCargoDemand.map((item) => {
+                  const hasTracked = item.trackedUnits > 0;
+                  const hasParallel = item.parallelUnits > 0;
+                  const badge =
+                    hasTracked && hasParallel
+                      ? {
+                          label: `Split ${item.trackedUnits}+${item.parallelUnits}`,
+                          className: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
+                          dotClass: 'bg-sky-400',
+                          railClass: 'border-l-sky-400/80',
+                          title: `Tracked ×${item.trackedUnits} · Parallel ×${item.parallelUnits}`,
+                        }
+                      : hasTracked
+                        ? { ...MISSION_BADGE_STYLE.tracked, title: undefined }
+                        : { ...MISSION_BADGE_STYLE.active_parallel, title: undefined };
+                  return (
+                    <li
+                      key={item.cargoId}
+                      className={`px-2 py-1.5 border-l-2 ${badge.railClass} flex items-center justify-between gap-2`}
+                    >
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className="text-xs text-slate-100 font-medium truncate">
+                          {item.cargoName}
+                        </span>
+                        <TacticalStatusBadge
+                          label={badge.label}
+                          className={badge.className}
+                          dotClass={badge.dotClass}
+                          title={badge.title}
+                        />
+                      </div>
+                      <CargoQuantityIndicator
+                        qtyText={`×${item.totalUnits}`}
+                        slots={item.totalSlots}
+                        tone={hasTracked ? 'sky' : 'emerald'}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
         </section>
       )}
@@ -414,25 +693,175 @@ export function ZoneInspector({
               </button>
             )}
 
-            {selectedFeature.zone.loads.length > 0 && (
-              <div className="pt-2 border-t border-slate-800 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <Package className="h-3 w-3" aria-hidden="true" />
-                  <span>Available Cargo ({selectedFeature.zone.loads.length})</span>
+            {zoneCargoDemand.length > 0 && (
+              <div
+                data-testid="zone-cargo-demand"
+                className="pt-2.5 border-t border-slate-800 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                    <Boxes className="h-3 w-3 text-sky-400" aria-hidden="true" />
+                    <span>Cargo Demand ({zoneCargoDemand.length})</span>
+                  </div>
+                  <span className="font-mono-num text-[10px] text-slate-400">
+                    {zoneDemandOpenTotals.units > 0
+                      ? `${zoneDemandOpenTotals.units}u · ${zoneDemandOpenTotals.slots}s open`
+                      : 'All delivered'}
+                  </span>
                 </div>
-                <ul className="space-y-1">
-                  {selectedFeature.zone.loads.map((ld, idx) => (
-                    <li
-                      key={`${ld.c}-${idx}`}
-                      className="flex items-center justify-between text-xs text-slate-200"
-                    >
-                      <span className="truncate">{ld.displayName || ld.c}</span>
-                      <span className="font-mono-num text-[11px] text-slate-400 shrink-0 ml-2">
-                        {ld.n < 0 ? '∞' : `×${ld.n}`} &middot;{' '}
-                        {ld.slots && ld.slots > 0 ? `${ld.slots}s` : 'log'}
-                      </span>
-                    </li>
-                  ))}
+                <ul className="divide-y divide-slate-800/75 border border-slate-800 rounded bg-[#080D18] overflow-hidden">
+                  {zoneCargoDemand.map((item, idx) => {
+                    const badge = MISSION_BADGE_STYLE[item.status];
+                    const isDone = item.status === 'completed';
+                    const qtyTone =
+                      item.status === 'tracked'
+                        ? 'sky'
+                        : item.status === 'active_parallel'
+                          ? 'emerald'
+                          : item.status === 'task_at_giver'
+                            ? 'amber'
+                            : 'neutral';
+                    return (
+                      <li
+                        key={`${item.missionId}-${item.cargoId}-${idx}`}
+                        className={`px-2.5 py-2 border-l-2 ${badge.railClass} space-y-1 ${isDone ? 'opacity-60' : ''}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-xs font-medium truncate ${
+                              isDone ? 'line-through text-slate-400' : 'text-slate-100'
+                            }`}
+                          >
+                            {item.cargoName}
+                          </span>
+                          <CargoQuantityIndicator
+                            qtyText={`×${item.count}`}
+                            slots={item.totalSlots}
+                            tone={qtyTone}
+                            muted={isDone}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1 min-w-0 text-[11px] text-slate-400">
+                            {item.isInfra && (
+                              <Wrench
+                                className="h-2.5 w-2.5 text-amber-400 shrink-0"
+                                aria-label="Infrastructure mission"
+                              />
+                            )}
+                            <span className="truncate">{item.missionName}</span>
+                          </span>
+                          <TacticalStatusBadge
+                            label={badge.label}
+                            className={badge.className}
+                            dotClass={badge.dotClass}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+
+            {zoneCargoSupply.length > 0 && (
+              <div
+                data-testid="zone-cargo-supply"
+                className="pt-2.5 border-t border-slate-800 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                    <Package className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                    <span>Available Cargo ({zoneCargoSupply.length})</span>
+                  </div>
+                  <span className="font-mono-num text-[10px] text-slate-500">
+                    Stock &middot; Slots
+                  </span>
+                </div>
+                <ul className="divide-y divide-slate-800/75 border border-slate-800 rounded bg-[#080D18] overflow-hidden">
+                  {zoneCargoSupply.map((item, idx) => {
+                    const stockBadge = STOCK_BADGE_STYLE[item.stockState];
+                    const isDepleted = item.stockState === 'depleted';
+                    const qtyTone =
+                      item.stockState === 'depleted' || item.stockState === 'shortage'
+                        ? 'rose'
+                        : item.stockState === 'low'
+                          ? 'amber'
+                          : item.demandTier === 'tracked'
+                            ? 'sky'
+                            : item.demandTier === 'parallel'
+                              ? 'emerald'
+                              : 'neutral';
+
+                    const railClass =
+                      item.stockState === 'depleted' ||
+                      item.stockState === 'shortage' ||
+                      item.stockState === 'low'
+                        ? stockBadge.railClass
+                        : item.demandTier === 'tracked'
+                          ? MISSION_BADGE_STYLE.tracked.railClass
+                          : item.demandTier === 'parallel'
+                            ? MISSION_BADGE_STYLE.active_parallel.railClass
+                            : stockBadge.railClass;
+
+                    const demandBadge =
+                      item.demandTier === 'tracked'
+                        ? {
+                            label: `Need ×${item.trackedDemand} · Tracked`,
+                            className: MISSION_BADGE_STYLE.tracked.className,
+                            dotClass: MISSION_BADGE_STYLE.tracked.dotClass,
+                          }
+                        : item.demandTier === 'parallel'
+                          ? {
+                              label: `Need ×${item.parallelDemand} · Parallel`,
+                              className: MISSION_BADGE_STYLE.active_parallel.className,
+                              dotClass: MISSION_BADGE_STYLE.active_parallel.dotClass,
+                            }
+                          : item.demandTier === 'open'
+                            ? {
+                                label: `Map Demand ×${item.openDemand}`,
+                                className: 'bg-slate-800/80 text-slate-300 border-slate-700/80',
+                                dotClass: undefined,
+                              }
+                            : null;
+
+                    return (
+                      <li
+                        key={`${item.cargoId}-${idx}`}
+                        className={`px-2.5 py-2 border-l-2 ${railClass} space-y-1.5 ${isDepleted ? 'opacity-60' : ''}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-xs font-medium truncate ${
+                              isDepleted ? 'line-through text-slate-400' : 'text-slate-100'
+                            }`}
+                          >
+                            {item.cargoName}
+                          </span>
+                          <CargoQuantityIndicator
+                            qtyText={item.stock < 0 ? '∞' : `×${item.stock}`}
+                            slots={item.slotsPerUnit}
+                            tone={qtyTone}
+                            muted={isDepleted}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                          <TacticalStatusBadge
+                            label={stockBadge.label}
+                            className={stockBadge.className}
+                            dotClass={stockBadge.dotClass}
+                          />
+                          {demandBadge && (
+                            <TacticalStatusBadge
+                              label={demandBadge.label}
+                              className={demandBadge.className}
+                              dotClass={demandBadge.dotClass}
+                            />
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}

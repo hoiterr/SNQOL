@@ -427,6 +427,8 @@ struct RoutePlan {
     float totalMeters = 0.0f;
     float savedMeters = 0.0f;   // estimated distance saved vs doing bundled legs separately
     bool lowFuelForRoute = false;
+    bool autoSuggested = false;       // zero-planning next-job autopilot when nothing is tracked
+    std::string autoSuggestedTitle;   // quest title for the auto-piloted next job
     int activeStopIndex = -1;   // first uncompleted stop (0..stops.size()-1)
     std::vector<RouteStop> stops;
     std::vector<ReloadHint> reloadNeeded;  // drops the carried load cannot cover
@@ -508,6 +510,28 @@ struct MapLogistics {
     float nearbyUpgradeZ = 0.0f;
     float nearbyUpgradeDist = 0.0f;
     float nearbyUpgradeAngle = 0.0f;
+    bool hasNearbyWatchpoint = false;
+    std::string nearbyWatchpointLabel;
+    float nearbyWatchpointX = 0.0f;
+    float nearbyWatchpointZ = 0.0f;
+    float nearbyWatchpointDist = 0.0f;
+    float nearbyWatchpointAngle = 0.0f;
+
+    // Contextual "After Drop" next-step preview (only displayed within ~95m of the final dropoff).
+    struct AfterDropPreview {
+        bool valid = false;
+        bool isNextStage = false;   // true = next stage of tracked multi-stage contract; false = nearest backhaul/next job
+        float dropX = 0.0f;
+        float dropZ = 0.0f;
+        float dropDistMeters = 0.0f;  // live distance from player to the final dropoff
+        bool hasNextPos = false;
+        float nextX = 0.0f;
+        float nextZ = 0.0f;
+        float distFromDropMeters = 0.0f;  // distance from final dropoff to next pickup/zone
+        float nextRelAngle = 0.0f;        // live bearing from player toward next action
+        std::string summary;              // concise action label (without distance suffix)
+        std::string questId;
+    } afterDrop;
 };
 
 // Alt+L plan lock: a snapshot of the route/load plan/quick wins taken when the player has

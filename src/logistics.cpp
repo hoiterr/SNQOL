@@ -932,6 +932,7 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
         }
     }
     float bestNearbyUpgDist = 350.0f;
+    float bestNearbyWpDist = 260.0f;
     float bestFuelScore = 1e30f;
 
     for (const Zone& z : level.zones) {
@@ -978,6 +979,14 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             ++out.watchpointsTotal;
             if (discoveredWpLower.count(LowerAscii(z.name)) != 0) {
                 ++out.watchpointsDone;
+            } else if (gs.valid && d <= bestNearbyWpDist) {
+                bestNearbyWpDist = d;
+                out.hasNearbyWatchpoint = true;
+                out.nearbyWatchpointLabel = strings.ZoneName(z);
+                out.nearbyWatchpointX = z.x;
+                out.nearbyWatchpointZ = z.z;
+                out.nearbyWatchpointDist = d;
+                out.nearbyWatchpointAngle = RelativeBearingRad(gs, cfg, dx, dz);
             }
         }
         if (HasZoneBit(z, kZoneBitUpgrade, "upgrade")) {
@@ -1862,33 +1871,6 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             }
         } else if (tq && !tq->stages.empty()) {
             const QuestStage& st = tq->stages[out.tracked.stageIndex];
-            for (const StageTruck& tr : st.trucks) {
-                if (!tr.map.empty() && tr.map != level.id) continue;
-                const WorldVehicleEntry* veh = findRegionVehicle(tr.truckId);
-                TrackedCargoRow row;
-                row.kind = TrackedRowKind::Trailer;
-                row.truckId = tr.truckId;
-                row.cargoName = formatVehicleLabel(tr.truckId, veh);
-                row.dropoffZoneId = tr.zone;
-                const Zone* dz = level.FindZone(tr.zone);
-                row.dropoffZoneName =
-                    dz ? strings.ZoneName(*dz)
-                       : (tr.zone.empty() ? std::string{} : PrettifyName(tr.zone));
-                row.aim = 1;
-                out.tracked.cargoRows.push_back(std::move(row));
-            }
-            for (const StageTruck& rp : st.repairs) {
-                if (!rp.map.empty() && rp.map != level.id) continue;
-                const WorldVehicleEntry* veh = findRegionVehicle(rp.truckId);
-                TrackedCargoRow row;
-                row.kind = TrackedRowKind::Repair;
-                row.truckId = rp.truckId;
-                row.cargoName = "Repair & Refuel " + formatVehicleLabel(rp.truckId, veh);
-                row.aim = 1;
-                out.tracked.cargoRows.push_back(std::move(row));
-            }
-        } else if (tq && !tq->stages.empty()) {
-            const QuestStage& st = tq->stages[out.tracked.stageIndex];
             bool filterToCurrentMap = false;
             if (out.tracked.onCurrentMap) {
                 for (const StageDelivery& sd : st.deliveries) {
@@ -1910,33 +1892,6 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
                 row.cur = 0;
                 row.aim = sd.count;
                 populateTrackedSource(row);
-                out.tracked.cargoRows.push_back(std::move(row));
-            }
-        } else if (tq && !tq->stages.empty()) {
-            const QuestStage& st = tq->stages[out.tracked.stageIndex];
-            for (const StageTruck& tr : st.trucks) {
-                if (!tr.map.empty() && tr.map != level.id) continue;
-                const WorldVehicleEntry* veh = findRegionVehicle(tr.truckId);
-                TrackedCargoRow row;
-                row.kind = TrackedRowKind::Trailer;
-                row.truckId = tr.truckId;
-                row.cargoName = formatVehicleLabel(tr.truckId, veh);
-                row.dropoffZoneId = tr.zone;
-                const Zone* dz = level.FindZone(tr.zone);
-                row.dropoffZoneName =
-                    dz ? strings.ZoneName(*dz)
-                       : (tr.zone.empty() ? std::string{} : PrettifyName(tr.zone));
-                row.aim = 1;
-                out.tracked.cargoRows.push_back(std::move(row));
-            }
-            for (const StageTruck& rp : st.repairs) {
-                if (!rp.map.empty() && rp.map != level.id) continue;
-                const WorldVehicleEntry* veh = findRegionVehicle(rp.truckId);
-                TrackedCargoRow row;
-                row.kind = TrackedRowKind::Repair;
-                row.truckId = rp.truckId;
-                row.cargoName = "Repair & Refuel " + formatVehicleLabel(rp.truckId, veh);
-                row.aim = 1;
                 out.tracked.cargoRows.push_back(std::move(row));
             }
         }
@@ -4520,7 +4475,11 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     // legs for that cargo, AND if you have surplus units (or loaded cargo "in advance" for a
     // later stage, locked contract, or connected sibling map), surface those pre-stage & open
     // gateway destinations so you always know where every loaded crate can go!
+    // Preserve full open-job candidates before onboardHold filters them out, so After-Drop
+    // backhaul preview can see pickups/tasks sitting right next to where the truck will unload.
+    std::vector<TripSuggestion> postUnloadCandidates;
     if (out.onboardHold) {
+        postUnloadCandidates = tripCandidates;
         std::erase_if(tripCandidates, [&](const TripSuggestion& ts) {
             if (ts.cargoId.empty() || !carriedCargoIds.count(ts.cargoId)) return true;
             return ts.hasPickup && !ts.isOnboardTopUp;
@@ -5904,6 +5863,68 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             }
         }
 
+        // 3. Zero-Planning "What's Next?" Seamless Auto-Pilot:
+        //    When nothing is tracked on this map, nothing is manually selected, and the bed is
+        //    empty, auto-guide to the best immediately-actionable local job so the player can
+        //    just keep driving without opening the map menu.
+        bool autoSuggestedRoute = false;
+        std::string autoSuggestedTitle;
+        if (legs.empty() && !out.tracked.hasTracked && !out.onboardHold &&
+            !uniqueCandidates.empty()) {
+            const TripSuggestion* bestAuto = nullptr;
+            for (const TripSuggestion& cand : uniqueCandidates) {
+                if (cand.dropoffZoneId.empty() && !cand.hasPickup) continue;
+                if (!cand.hasLogs) {
+                    bestAuto = &cand;
+                    break;
+                }
+                if (!bestAuto) bestAuto = &cand;
+            }
+            if (bestAuto) {
+                autoSuggestedRoute = true;
+                autoSuggestedTitle = bestAuto->questTitle;
+                LegSpec leg;
+                leg.hasPickup = bestAuto->hasPickup;
+                leg.dropKind = (bestAuto->badge == TripBadgeKind::Accept)
+                                   ? RouteStopKind::Accept
+                                   : ((!bestAuto->cargoId.empty() || bestAuto->isVehicleRecovery)
+                                          ? RouteStopKind::Dropoff
+                                          : RouteStopKind::Visit);
+                leg.pickupZoneId = bestAuto->pickupZoneId;
+                leg.pickupZoneName = bestAuto->pickupZoneName;
+                leg.pickupX = bestAuto->pickupX;
+                leg.pickupZ = bestAuto->pickupZ;
+                leg.dropoffZoneId = bestAuto->dropoffZoneId;
+                leg.dropoffZoneName = bestAuto->dropoffZoneName;
+                leg.dropoffX = bestAuto->dropoffX;
+                leg.dropoffZ = bestAuto->dropoffZ;
+                leg.item.cargoId = bestAuto->cargoId;
+                leg.item.cargoName = bestAuto->cargoName;
+                leg.item.count = bestAuto->countNeeded;
+                leg.item.slots = bestAuto->slots;
+                leg.item.hasLogs = bestAuto->hasLogs;
+                leg.item.questId = bestAuto->questId;
+                leg.item.questTitle = bestAuto->questTitle;
+                leg.item.isTracked = false;
+                leg.item.note = bestAuto->actionHint;
+                leg.pickupCount = bestAuto->countNeeded;
+                if (leg.dropKind != RouteStopKind::Accept && !bestAuto->giverZoneId.empty() &&
+                    bestAuto->giverZoneId != bestAuto->dropoffZoneId &&
+                    (bestAuto->status == QuestStatus::Unaccepted ||
+                     bestAuto->status == QuestStatus::Discovered)) {
+                    if (const Zone* gz = level.FindZone(bestAuto->giverZoneId)) {
+                        leg.needsAccept = true;
+                        leg.mustAcceptBeforePickup = bestAuto->pickupSpawnsOnAccept;
+                        leg.acceptZoneId = gz->name;
+                        leg.acceptZoneName = strings.ZoneName(*gz);
+                        leg.acceptX = gz->x;
+                        leg.acceptZ = gz->z;
+                    }
+                }
+                legs.push_back(std::move(leg));
+            }
+        }
+
         if (!legs.empty()) {
             // Coalesce stops at the same (kind, zoneId) and build precedence masks
             struct RawStop {
@@ -6639,16 +6660,283 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
             if (plan.hasBundled && separateTripsMeters > plan.totalMeters + 40.0f) {
                 plan.savedMeters = separateTripsMeters - plan.totalMeters;
             }
+            plan.autoSuggested = autoSuggestedRoute;
+            plan.autoSuggestedTitle = autoSuggestedTitle;
+            bool fuelTankCritical = false;
             if (gs.fuelValid && plan.totalMeters > 100.0f) {
                 const bool rangeShort =
                     gs.fuelRangeKm > 0.0f && gs.fuelRangeKm * 1000.0f < plan.totalMeters * 1.15f;
-                const bool tankCritical =
+                fuelTankCritical =
                     gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.20f &&
                     plan.totalMeters > 350.0f;
-                plan.lowFuelForRoute = rangeShort || tankCritical;
+                plan.lowFuelForRoute = rangeShort || fuelTankCritical;
             }
             plan.active = !plan.stops.empty();
             out.route = std::move(plan);
+
+            // Contextual "After Drop" Seamless Next-Step Preview:
+            // Precomputed whenever the active stop is a Dropoff (or final Visit), and displayed
+            // by the HUD strictly within <=95m of the dropoff so it stays invisible on the road.
+            if (out.route.active && gs.valid && out.route.activeStopIndex >= 0 &&
+                out.route.activeStopIndex < static_cast<int>(out.route.stops.size())) {
+                int remainingUncompleted = 0;
+                const RouteStop* nextQueuedStop = nullptr;
+                for (size_t i = static_cast<size_t>(out.route.activeStopIndex);
+                     i < out.route.stops.size(); ++i) {
+                    if (out.route.stops[i].completed) continue;
+                    ++remainingUncompleted;
+                    if (remainingUncompleted == 2) nextQueuedStop = &out.route.stops[i];
+                }
+                const RouteStop& finalStop =
+                    out.route.stops[static_cast<size_t>(out.route.activeStopIndex)];
+                const bool canPreviewAfterDrop =
+                    (finalStop.kind == RouteStopKind::Dropoff) ||
+                    (remainingUncompleted == 1 && finalStop.kind == RouteStopKind::Visit);
+                if (canPreviewAfterDrop) {
+                    MapLogistics::AfterDropPreview preview;
+                    preview.dropX = finalStop.x;
+                    preview.dropZ = finalStop.z;
+                    preview.dropDistMeters =
+                        Dist2D(finalStop.x - gs.position.x, finalStop.z - gs.position.z);
+
+                    // Priority 0: If a follow-up stop (e.g. auto-bundled backhaul pickup or
+                    // second dropoff) is already queued right after this dropoff, preview it!
+                    if (nextQueuedStop != nullptr) {
+                        preview.valid = true;
+                        preview.isNextStage = false;
+                        preview.hasNextPos = true;
+                        preview.nextX = nextQueuedStop->x;
+                        preview.nextZ = nextQueuedStop->z;
+                        preview.distFromDropMeters =
+                            Dist2D(nextQueuedStop->x - finalStop.x,
+                                   nextQueuedStop->z - finalStop.z);
+                        preview.nextRelAngle = RelativeBearingRad(
+                            gs, cfg, preview.nextX - gs.position.x,
+                            preview.nextZ - gs.position.z);
+                        std::string itemLbl;
+                        if (!nextQueuedStop->items.empty()) {
+                            const RouteStopItem& ni = nextQueuedStop->items.front();
+                            preview.questId = ni.questId;
+                            if (!ni.cargoName.empty()) {
+                                itemLbl = ni.cargoName;
+                                if (ni.count > 1) itemLbl += " x" + std::to_string(ni.count);
+                            } else if (!ni.questTitle.empty()) {
+                                itemLbl = ShortenUtf8(ni.questTitle, 22);
+                            }
+                        }
+                        if (nextQueuedStop->isCraft) {
+                            preview.summary =
+                                "CRAFT " + (itemLbl.empty() ? std::string("cargo") : itemLbl) +
+                                " @ " + ShortenUtf8(nextQueuedStop->zoneName, 18);
+                        } else if (nextQueuedStop->kind == RouteStopKind::Pickup) {
+                            preview.summary =
+                                "PICKUP " + (itemLbl.empty() ? std::string("cargo") : itemLbl) +
+                                " @ " + ShortenUtf8(nextQueuedStop->zoneName, 18);
+                        } else if (nextQueuedStop->kind == RouteStopKind::Dropoff) {
+                            preview.summary =
+                                "DELIVER " + (itemLbl.empty() ? std::string("cargo") : itemLbl) +
+                                " @ " + ShortenUtf8(nextQueuedStop->zoneName, 18);
+                        } else if (nextQueuedStop->kind == RouteStopKind::Accept) {
+                            preview.summary =
+                                "ACCEPT " + (itemLbl.empty()
+                                                 ? ShortenUtf8(nextQueuedStop->zoneName, 22)
+                                                 : itemLbl);
+                        } else {
+                            preview.summary =
+                                "VISIT " + ShortenUtf8(nextQueuedStop->zoneName, 22);
+                        }
+                    }
+
+                    // Priority 1: Next stage of a multi-stage contract/task finishing this stage
+                    std::string finishingQid;
+                    int curStageIdx = -1;
+                    for (const RouteStopItem& it : finalStop.items) {
+                        if (!it.questId.empty()) {
+                            finishingQid = it.questId;
+                            if (it.stageIndex >= 0) curStageIdx = it.stageIndex;
+                            if (it.isTracked) break;
+                        }
+                    }
+                    if (finishingQid.empty() && out.tracked.hasTracked) {
+                        finishingQid = out.tracked.questId;
+                    }
+                    if (curStageIdx < 0 && out.tracked.hasTracked &&
+                        finishingQid == out.tracked.questId) {
+                        curStageIdx = out.tracked.stageIndex;
+                    }
+                    if (!preview.valid)
+                    if (const Quest* fq = finishingQid.empty() ? nullptr
+                                                               : level.FindQuest(finishingQid);
+                        fq != nullptr && curStageIdx >= 0 &&
+                        static_cast<size_t>(curStageIdx + 1) < fq->stages.size()) {
+                        const QuestStage& nextSt = fq->stages[static_cast<size_t>(curStageIdx + 1)];
+                        preview.isNextStage = true;
+                        preview.questId = fq->id;
+                        if (!nextSt.deliveries.empty()) {
+                            const StageDelivery& sd = nextSt.deliveries.front();
+                            std::string cargoLbl = strings.CargoName(sd.cargo);
+                            if (sd.count > 1) cargoLbl += " x" + std::to_string(sd.count);
+                            if (nextSt.deliveries.size() > 1) {
+                                cargoLbl += " +" + std::to_string(nextSt.deliveries.size() - 1);
+                            }
+                            if (!sd.map.empty() && sd.map != level.id) {
+                                preview.summary =
+                                    "NEXT STAGE: " + cargoLbl + " (" + strings.LevelName(sd.map) + ")";
+                                preview.valid = true;
+                            } else {
+                                const LocalSource* bestSrc = nullptr;
+                                float bestSrcDist = 1e30f;
+                                if (const auto sit = sources.all.find(sd.cargo);
+                                    sit != sources.all.end()) {
+                                    for (const LocalSource& ls : sit->second) {
+                                        if (!ls.zone || ls.stock == 0) continue;
+                                        const float d = Dist2D(ls.zone->x - finalStop.x,
+                                                               ls.zone->z - finalStop.z);
+                                        if (d < bestSrcDist) {
+                                            bestSrcDist = d;
+                                            bestSrc = &ls;
+                                        }
+                                    }
+                                }
+                                if (bestSrc && bestSrc->zone) {
+                                    preview.hasNextPos = true;
+                                    preview.nextX = bestSrc->zone->x;
+                                    preview.nextZ = bestSrc->zone->z;
+                                    preview.distFromDropMeters = bestSrcDist;
+                                    preview.nextRelAngle = RelativeBearingRad(
+                                        gs, cfg, preview.nextX - gs.position.x,
+                                        preview.nextZ - gs.position.z);
+                                    preview.summary =
+                                        "NEXT STAGE: " + cargoLbl + " @ " +
+                                        ShortenUtf8(bestSrc->zoneDisplayName, 18);
+                                } else if (const Zone* dz = level.FindZone(sd.zone)) {
+                                    preview.hasNextPos = true;
+                                    preview.nextX = dz->x;
+                                    preview.nextZ = dz->z;
+                                    preview.distFromDropMeters =
+                                        Dist2D(dz->x - finalStop.x, dz->z - finalStop.z);
+                                    preview.nextRelAngle = RelativeBearingRad(
+                                        gs, cfg, preview.nextX - gs.position.x,
+                                        preview.nextZ - gs.position.z);
+                                    preview.summary =
+                                        "NEXT STAGE: " + cargoLbl + " -> " +
+                                        ShortenUtf8(strings.ZoneName(*dz), 18);
+                                } else {
+                                    preview.summary = "NEXT STAGE: " + cargoLbl;
+                                }
+                                preview.valid = true;
+                            }
+                        } else if (!nextSt.trucks.empty()) {
+                            const StageTruck& tr = nextSt.trucks.front();
+                            preview.summary = "NEXT STAGE: Deliver vehicle";
+                            if (const Zone* dz = level.FindZone(tr.zone)) {
+                                preview.hasNextPos = true;
+                                preview.nextX = dz->x;
+                                preview.nextZ = dz->z;
+                                preview.distFromDropMeters =
+                                    Dist2D(dz->x - finalStop.x, dz->z - finalStop.z);
+                                preview.nextRelAngle = RelativeBearingRad(
+                                    gs, cfg, preview.nextX - gs.position.x,
+                                    preview.nextZ - gs.position.z);
+                                preview.summary += " -> " + ShortenUtf8(strings.ZoneName(*dz), 18);
+                            }
+                            preview.valid = true;
+                        } else if (!nextSt.repairs.empty()) {
+                            preview.summary = "NEXT STAGE: Repair & refuel vehicle";
+                            preview.valid = true;
+                        } else if (!nextSt.visits.empty() || !nextSt.actions.empty()) {
+                            const StageZoneRef& ref = !nextSt.visits.empty()
+                                                          ? nextSt.visits.front()
+                                                          : nextSt.actions.front();
+                            if (const Zone* vz = level.FindZone(ref.zone)) {
+                                preview.hasNextPos = true;
+                                preview.nextX = vz->x;
+                                preview.nextZ = vz->z;
+                                preview.distFromDropMeters =
+                                    Dist2D(vz->x - finalStop.x, vz->z - finalStop.z);
+                                preview.nextRelAngle = RelativeBearingRad(
+                                    gs, cfg, preview.nextX - gs.position.x,
+                                    preview.nextZ - gs.position.z);
+                                preview.summary =
+                                    "NEXT STAGE: Visit " + ShortenUtf8(strings.ZoneName(*vz), 20);
+                            } else {
+                                preview.summary =
+                                    "NEXT STAGE: Visit " + ShortenUtf8(PrettifyName(ref.zone), 20);
+                            }
+                            preview.valid = true;
+                        } else if (!nextSt.desc.empty()) {
+                            preview.summary = "NEXT STAGE: " + ShortenUtf8(nextSt.desc, 30);
+                            preview.valid = true;
+                        }
+                    }
+
+                    // Priority 2: Nearest backhaul / next actionable job anchored at the dropoff
+                    const std::vector<TripSuggestion>& backhaulPool =
+                        !postUnloadCandidates.empty() ? postUnloadCandidates : uniqueCandidates;
+                    if (!preview.valid && !backhaulPool.empty()) {
+                        std::set<std::string> finishingIds;
+                        if (!finishingQid.empty()) finishingIds.insert(finishingQid);
+                        for (const RouteStopItem& it : finalStop.items) {
+                            if (!it.questId.empty()) finishingIds.insert(it.questId);
+                        }
+                        const TripSuggestion* bestCand = nullptr;
+                        float bestScore = 1e30f;
+                        float bestNextX = 0.0f;
+                        float bestNextZ = 0.0f;
+                        float bestDistFromDrop = 0.0f;
+                        for (const TripSuggestion& ts : backhaulPool) {
+                            if (finishingIds.count(ts.questId) != 0) continue;
+                            const bool usePickup =
+                                ts.hasPickup && ts.badge != TripBadgeKind::Accept;
+                            const float nx = usePickup ? ts.pickupX : ts.dropoffX;
+                            const float nz = usePickup ? ts.pickupZ : ts.dropoffZ;
+                            const float dDrop = Dist2D(nx - finalStop.x, nz - finalStop.z);
+                            float score = dDrop;
+                            if (!ts.hasLogs) score -= 220.0f;
+                            if (!ts.infraTag.empty()) score -= 140.0f;
+                            if (slotBudget > 0 && ts.slots > slotBudget) score += 180.0f;
+                            if (score < bestScore) {
+                                bestScore = score;
+                                bestCand = &ts;
+                                bestNextX = nx;
+                                bestNextZ = nz;
+                                bestDistFromDrop = dDrop;
+                            }
+                        }
+                        if (bestCand != nullptr) {
+                            preview.valid = true;
+                            preview.isNextStage = false;
+                            preview.questId = bestCand->questId;
+                            preview.hasNextPos = true;
+                            preview.nextX = bestNextX;
+                            preview.nextZ = bestNextZ;
+                            preview.distFromDropMeters = bestDistFromDrop;
+                            preview.nextRelAngle = RelativeBearingRad(
+                                gs, cfg, bestNextX - gs.position.x, bestNextZ - gs.position.z);
+                            if (bestCand->badge == TripBadgeKind::Accept) {
+                                preview.summary =
+                                    "ACCEPT " + ShortenUtf8(bestCand->questTitle, 24);
+                            } else if (bestCand->hasPickup && !bestCand->cargoName.empty()) {
+                                std::string cLbl = bestCand->cargoName;
+                                if (bestCand->countNeeded > 1) {
+                                    cLbl += " x" + std::to_string(bestCand->countNeeded);
+                                }
+                                preview.summary =
+                                    "PICKUP " + cLbl + " @ " +
+                                    ShortenUtf8(bestCand->pickupZoneName, 18);
+                            } else {
+                                preview.summary =
+                                    ShortenUtf8(bestCand->questTitle, 20) + " @ " +
+                                    ShortenUtf8(bestCand->dropoffZoneName, 18);
+                            }
+                        }
+                    }
+
+                    if (preview.valid) {
+                        out.afterDrop = std::move(preview);
+                    }
+                }
+            }
         }
     }
 
@@ -7324,6 +7612,20 @@ void RefreshLogisticsSpatial(MapLogistics& logi, const GameState& gs, const Conf
         const float dz = logi.nearbyUpgradeZ - pz;
         logi.nearbyUpgradeDist = Dist2D(dx, dz);
         logi.nearbyUpgradeAngle = heading.BearingRad(dx, dz);
+    }
+    if (logi.hasNearbyWatchpoint) {
+        const float dx = logi.nearbyWatchpointX - px;
+        const float dz = logi.nearbyWatchpointZ - pz;
+        logi.nearbyWatchpointDist = Dist2D(dx, dz);
+        logi.nearbyWatchpointAngle = heading.BearingRad(dx, dz);
+    }
+    if (logi.afterDrop.valid) {
+        logi.afterDrop.dropDistMeters =
+            Dist2D(logi.afterDrop.dropX - px, logi.afterDrop.dropZ - pz);
+        if (logi.afterDrop.hasNextPos) {
+            logi.afterDrop.nextRelAngle =
+                heading.BearingRad(logi.afterDrop.nextX - px, logi.afterDrop.nextZ - pz);
+        }
     }
     for (MissionBoardEntry& m : logi.progression.missions) {
         if (m.hasAnchor) {

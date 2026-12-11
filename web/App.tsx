@@ -449,6 +449,7 @@ export function App() {
               startPoint={startPoint}
               goalPoint={goalPoint}
               respectRoadblocks={respectRoadblocks}
+              session={currentSession}
               finishedQuests={finishedQuestsSet}
               trackedMissionName={trackedMissionName}
               parallelActiveCount={Math.max(

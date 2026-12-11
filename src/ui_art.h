@@ -1111,57 +1111,101 @@ inline void DrawDiagonalStripedRect(ImDrawList* dl, const ImVec2& pmin, const Im
 }
 
 // Peripheral directional tip-over edge halo: renders soft multi-stop gradient vignette bands
-// strictly on the tipping screen edge (left/right roll, top/bottom pitch) so the player gets
-// instant zero-eye-movement stability warnings without obstructing the center trail.
+// strictly on the tipping screen edge (left/right roll, top/bottom pitch) with feathered vertical
+// taper caps so the player gets instant zero-eye-movement stability cues with zero harsh edges.
 inline void DrawDirectionalTipHalo(ImDrawList* dl, const ImVec2& displaySize,
                                    const TipEdgeHalo& halo, float pulse, ImU32 warnCol,
                                    ImU32 dangerCol) {
     if (!dl || displaySize.x < 64.0f || displaySize.y < 64.0f) return;
     const ImU32 baseCol = halo.danger ? dangerCol : warnCol;
-    const float pScale = halo.danger ? pulse : (0.82f + 0.18f * pulse);
+    const float pScale = halo.danger ? pulse : (0.84f + 0.16f * pulse);
     const ImU32 colZero = baseCol & ~IM_COL32_A_MASK;
+
+    const float bandW = std::clamp(displaySize.x * (halo.danger ? 0.056f : 0.038f), 34.0f, 96.0f);
+    const float capH = std::clamp(displaySize.y * 0.10f, 44.0f, 120.0f);
+    const float yCore0 = displaySize.y * 0.18f;
+    const float yCore1 = displaySize.y * 0.82f;
+    const float yTop = std::max(0.0f, yCore0 - capH);
+    const float yBot = std::min(displaySize.y, yCore1 + capH);
+    const float rimW = halo.danger ? 3.8f : 2.4f;
 
     if (halo.leftAlpha > 0.01f) {
         const float a = std::clamp(halo.leftAlpha * pScale, 0.0f, 0.95f);
-        const float bandW = std::clamp(displaySize.x * (halo.danger ? 0.055f : 0.036f),
-                                       32.0f, 96.0f);
-        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.26f));
-        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.08f));
-        const float y0 = displaySize.y * 0.12f;
-        const float y1 = displaySize.y * 0.88f;
-        dl->AddRectFilledMultiColor(ImVec2(0.0f, y0), ImVec2(bandW * 0.45f, y1),
-                                    edgeCol, midCol, midCol, edgeCol);
-        dl->AddRectFilledMultiColor(ImVec2(bandW * 0.45f, y0), ImVec2(bandW, y1),
-                                    midCol, colZero, colZero, midCol);
-        dl->AddRectFilled(ImVec2(0.0f, y0), ImVec2(halo.danger ? 4.0f : 2.5f, y1),
-                          ScaleAlpha(baseCol, a * 0.92f));
+        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.27f));
+        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.09f));
+        const ImU32 rimCol = ScaleAlpha(baseCol, a * 0.90f);
+        const float xMid = bandW * 0.45f;
+        // Soft top feathered taper (yTop -> yCore0)
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, yTop), ImVec2(xMid, yCore0), colZero, colZero,
+                                    midCol, edgeCol);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yTop), ImVec2(bandW, yCore0), colZero, colZero,
+                                    colZero, midCol);
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, yTop), ImVec2(rimW, yCore0), colZero, colZero,
+                                    rimCol, rimCol);
+        // Core vertical side band (yCore0 -> yCore1)
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, yCore0), ImVec2(xMid, yCore1), edgeCol, midCol,
+                                    midCol, edgeCol);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yCore0), ImVec2(bandW, yCore1), midCol, colZero,
+                                    colZero, midCol);
+        dl->AddRectFilled(ImVec2(0.0f, yCore0), ImVec2(rimW, yCore1), rimCol);
+        // Soft bottom feathered taper (yCore1 -> yBot)
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, yCore1), ImVec2(xMid, yBot), edgeCol, midCol,
+                                    colZero, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yCore1), ImVec2(bandW, yBot), midCol, colZero,
+                                    colZero, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, yCore1), ImVec2(rimW, yBot), rimCol, rimCol,
+                                    colZero, colZero);
     }
     if (halo.rightAlpha > 0.01f) {
         const float a = std::clamp(halo.rightAlpha * pScale, 0.0f, 0.95f);
-        const float bandW = std::clamp(displaySize.x * (halo.danger ? 0.055f : 0.036f),
-                                       32.0f, 96.0f);
-        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.26f));
-        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.08f));
-        const float y0 = displaySize.y * 0.12f;
-        const float y1 = displaySize.y * 0.88f;
+        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.27f));
+        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.09f));
+        const ImU32 rimCol = ScaleAlpha(baseCol, a * 0.90f);
         const float xR = displaySize.x;
-        dl->AddRectFilledMultiColor(ImVec2(xR - bandW, y0), ImVec2(xR - bandW * 0.45f, y1),
-                                    colZero, midCol, midCol, colZero);
-        dl->AddRectFilledMultiColor(ImVec2(xR - bandW * 0.45f, y0), ImVec2(xR, y1),
-                                    midCol, edgeCol, edgeCol, midCol);
-        dl->AddRectFilled(ImVec2(xR - (halo.danger ? 4.0f : 2.5f), y0), ImVec2(xR, y1),
-                          ScaleAlpha(baseCol, a * 0.92f));
+        const float xMid = xR - bandW * 0.45f;
+        const float xIn = xR - bandW;
+        // Soft top feathered taper
+        dl->AddRectFilledMultiColor(ImVec2(xIn, yTop), ImVec2(xMid, yCore0), colZero, colZero,
+                                    midCol, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yTop), ImVec2(xR, yCore0), colZero, colZero,
+                                    edgeCol, midCol);
+        dl->AddRectFilledMultiColor(ImVec2(xR - rimW, yTop), ImVec2(xR, yCore0), colZero, colZero,
+                                    rimCol, rimCol);
+        // Core vertical side band
+        dl->AddRectFilledMultiColor(ImVec2(xIn, yCore0), ImVec2(xMid, yCore1), colZero, midCol,
+                                    midCol, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yCore0), ImVec2(xR, yCore1), midCol, edgeCol,
+                                    edgeCol, midCol);
+        dl->AddRectFilled(ImVec2(xR - rimW, yCore0), ImVec2(xR, yCore1), rimCol);
+        // Soft bottom feathered taper
+        dl->AddRectFilledMultiColor(ImVec2(xIn, yCore1), ImVec2(xMid, yBot), colZero, midCol,
+                                    colZero, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xMid, yCore1), ImVec2(xR, yBot), midCol, edgeCol,
+                                    colZero, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xR - rimW, yCore1), ImVec2(xR, yBot), rimCol, rimCol,
+                                    colZero, colZero);
     }
     if (halo.pitchAlpha > 0.01f) {
         const float a = std::clamp(halo.pitchAlpha * pScale, 0.0f, 0.90f);
         const float bandH = std::clamp(displaySize.y * 0.038f, 22.0f, 54.0f);
         const ImU32 edgeCol = ScaleAlpha(baseCol, a * 0.32f);
-        const float x0 = displaySize.x * 0.24f;
-        const float x1 = displaySize.x * 0.76f;
-        dl->AddRectFilledMultiColor(ImVec2(x0, displaySize.y - bandH), ImVec2(x1, displaySize.y),
-                                    colZero, colZero, edgeCol, edgeCol);
-        dl->AddRectFilled(ImVec2(x0, displaySize.y - 3.0f), ImVec2(x1, displaySize.y),
-                          ScaleAlpha(baseCol, a * 0.85f));
+        const ImU32 rimCol = ScaleAlpha(baseCol, a * 0.84f);
+        const float xCore0 = displaySize.x * 0.30f;
+        const float xCore1 = displaySize.x * 0.70f;
+        const float capW = displaySize.x * 0.08f;
+        const float yB = displaySize.y;
+        // Feathered left/right pitch taper + center core
+        dl->AddRectFilledMultiColor(ImVec2(xCore0 - capW, yB - bandH), ImVec2(xCore0, yB), colZero,
+                                    colZero, edgeCol, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xCore0, yB - bandH), ImVec2(xCore1, yB), colZero,
+                                    colZero, edgeCol, edgeCol);
+        dl->AddRectFilledMultiColor(ImVec2(xCore1, yB - bandH), ImVec2(xCore1 + capW, yB), colZero,
+                                    colZero, colZero, edgeCol);
+        dl->AddRectFilledMultiColor(ImVec2(xCore0 - capW, yB - 3.0f), ImVec2(xCore0, yB), colZero,
+                                    rimCol, rimCol, colZero);
+        dl->AddRectFilled(ImVec2(xCore0, yB - 3.0f), ImVec2(xCore1, yB), rimCol);
+        dl->AddRectFilledMultiColor(ImVec2(xCore1, yB - 3.0f), ImVec2(xCore1 + capW, yB), rimCol,
+                                    colZero, colZero, rimCol);
     }
 }
 
@@ -1206,21 +1250,6 @@ inline void DrawAttitudeBubble(ImDrawList* dl, const ImVec2& center, float radiu
     dl->AddCircleFilled(dot, danger ? 2.9f : 2.3f, accentCol, 12);
     dl->AddCircle(center, radius, danger ? accentCol : IM_COL32(238, 236, 228, 68), 24,
                   danger ? 1.5f : 1.0f);
-}
-
-// Sleek leading-edge rally proximity countdown strip along the bottom edge of the Co-Driver Cue.
-inline void DrawPaceCountdownStrip(ImDrawList* dl, const ImVec2& p0, const ImVec2& p1,
-                                   float fillFrac, ImU32 col) {
-    if (!dl || p1.x <= p0.x + 2.0f || p1.y <= p0.y) return;
-    const float f = std::clamp(fillFrac, 0.0f, 1.0f);
-    dl->AddRectFilled(p0, p1, IM_COL32(238, 236, 228, 22), 1.0f);
-    const float fx = p0.x + (p1.x - p0.x) * f;
-    if (fx > p0.x + 1.5f) {
-        dl->AddRectFilled(p0, ImVec2(fx, p1.y), ScaleAlpha(col, 0.88f), 1.0f);
-        // Bright leading-edge spark
-        dl->AddRectFilled(ImVec2(std::max(p0.x, fx - 4.0f), p0.y - 0.5f),
-                          ImVec2(fx, p1.y + 0.5f), IM_COL32(255, 252, 245, 230), 1.0f);
-    }
 }
 
 // Compact multi-stop route progress pips (completed = solid emerald, active = pulsing diamond,

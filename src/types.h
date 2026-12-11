@@ -922,45 +922,6 @@ struct RouteEtaEstimator {
     }
 };
 
-// Rally Co-Driver proximity countdown bar & braking/arrival callout state.
-struct PaceCountdown {
-    bool active = false;
-    float fillFrac = 0.0f;     // 0..1 bar fill as player closes in on turn or stop
-    bool arriving = false;     // within 55m of active stop -> emerald arrival pulse
-    bool hairpinBrake = false; // sharp turn within 90m or normal turn within 45m -> brake cue
-    const char* callout = nullptr;
-};
-
-inline PaceCountdown ComputePaceCountdown(float stopDistMeters, bool hasTurn, bool isTurn,
-                                          bool sharpTurn, float turnDistMeters) noexcept {
-    PaceCountdown p;
-    if (!std::isfinite(stopDistMeters) || stopDistMeters < 0.0f) return p;
-    if (stopDistMeters <= 55.0f) {
-        p.active = true;
-        p.arriving = true;
-        p.fillFrac = std::clamp(1.0f - (stopDistMeters / 55.0f), 0.15f, 1.0f);
-        p.callout = "ARRIVING";
-        return p;
-    }
-    if (hasTurn && isTurn && std::isfinite(turnDistMeters) && turnDistMeters >= 0.0f &&
-        turnDistMeters <= 160.0f) {
-        p.active = true;
-        p.fillFrac = std::clamp(1.0f - (turnDistMeters / 160.0f), 0.08f, 1.0f);
-        if ((sharpTurn && turnDistMeters <= 90.0f) || (!sharpTurn && turnDistMeters <= 45.0f)) {
-            p.hairpinBrake = true;
-            p.callout = sharpTurn ? "BRAKE · HAIRPIN" : "SLOW · TURN";
-        } else {
-            p.callout = sharpTurn ? "HAIRPIN AHEAD" : "TURN AHEAD";
-        }
-        return p;
-    }
-    if (stopDistMeters <= 160.0f) {
-        p.active = true;
-        p.fillFrac = std::clamp(1.0f - ((stopDistMeters - 55.0f) / 105.0f), 0.06f, 0.92f);
-    }
-    return p;
-}
-
 // Display-only prettifier: strips trailing _DESC/_REWARD/_CNT/_OBJ/_TSK suffixes
 // and region prefixes ("US_02_04_...").
 std::string PrettifyName(const std::string& id);
@@ -1233,3 +1194,235 @@ struct MilestoneCelebrationTracker {
         }
     }
 };
+
+// Pure, unit-testable Speed- and Yard-Arrival-Adaptive Minimap Zoom controller.
+// Active only in Cruising mode (zoomStep == 0). Smoothly widens zoom on fast roads so upcoming
+// forks appear earlier, tightens zoom when creeping into yards/mud/arrivals, and immediately
+// yields whenever the player taps manual zoom +/- keys (resuming on map switch or zoom cycle).
+struct AdaptiveMinimapZoom {
+    std::string levelId;
+    int lastZoomStep = 0;
+    float lastBaseZoom = 0.0f;
+    float smoothSpeedKmh = 0.0f;
+    float currentZoom = 180.0f;
+    bool initialized = false;
+    bool manualOverride = false;
+
+    void Reset() {
+        levelId.clear();
+        lastZoomStep = 0;
+        lastBaseZoom = 0.0f;
+        smoothSpeedKmh = 0.0f;
+        currentZoom = 180.0f;
+        initialized = false;
+        manualOverride = false;
+    }
+
+    float Update(const std::string& curLevelId, int zoomStep, float baseZoomMeters, float speedKmh,
+                 float activeStopDistMeters, float dtSec) {
+        const float safeBase =
+            (std::isfinite(baseZoomMeters) && baseZoomMeters >= 40.0f) ? baseZoomMeters : 180.0f;
+        const float safeSpeed =
+            (std::isfinite(speedKmh) && speedKmh > 0.0f) ? std::min(speedKmh, 120.0f) : 0.0f;
+        const float safeDt =
+            (std::isfinite(dtSec) && dtSec > 0.0f) ? std::min(dtSec, 0.25f) : 0.0f;
+
+        const bool levelChanged = !initialized || (curLevelId != levelId);
+        const bool stepChanged = initialized && (zoomStep != lastZoomStep);
+
+        if (levelChanged) {
+            levelId = curLevelId;
+            lastZoomStep = zoomStep;
+            lastBaseZoom = safeBase;
+            smoothSpeedKmh = safeSpeed;
+            currentZoom = safeBase;
+            initialized = true;
+            manualOverride = false;
+        } else if (stepChanged) {
+            // Cycling zoom mode (e.g. Regional -> Full -> back to Cruising) restores adaptive zoom
+            lastZoomStep = zoomStep;
+            lastBaseZoom = safeBase;
+            if (zoomStep == 0) {
+                manualOverride = false;
+                currentZoom = safeBase;
+            }
+        } else if (std::fabs(safeBase - lastBaseZoom) > 0.5f) {
+            // Player tapped manual zoom +/- hotkey: yield immediately and stay out of their way
+            lastBaseZoom = safeBase;
+            manualOverride = true;
+            currentZoom = safeBase;
+        }
+
+        if (zoomStep != 0 || manualOverride) {
+            currentZoom = safeBase;
+            return safeBase;
+        }
+
+        // Smooth speed with ~1.4s time constant so wheelspin or mud bumps never cause zoom pumping
+        if (safeDt > 0.0f) {
+            const float sAlpha = 1.0f - std::exp(-safeDt / 1.4f);
+            smoothSpeedKmh += (safeSpeed - smoothSpeedKmh) * sAlpha;
+        } else {
+            smoothSpeedKmh = safeSpeed;
+        }
+
+        const float minZoom = std::clamp(safeBase * 0.72f, 95.0f, safeBase);
+        const float crawlZoom = std::clamp(safeBase * 0.78f, 105.0f, safeBase);
+        const float maxZoom = std::clamp(safeBase * 1.55f, safeBase, 340.0f);
+
+        // Speed curve: <=10 km/h -> crawlZoom, 10..20 km/h -> crawlZoom..safeBase,
+        // 20..44 km/h -> safeBase..maxZoom.
+        float targetZoom = safeBase;
+        if (smoothSpeedKmh <= 10.0f) {
+            targetZoom = crawlZoom;
+        } else if (smoothSpeedKmh <= 20.0f) {
+            const float t = (smoothSpeedKmh - 10.0f) / 10.0f;
+            targetZoom = crawlZoom + (safeBase - crawlZoom) * t;
+        } else {
+            const float t = std::clamp((smoothSpeedKmh - 20.0f) / 24.0f, 0.0f, 1.0f);
+            targetZoom = safeBase + (maxZoom - safeBase) * t;
+        }
+
+        // Pull into tight yard detail when approaching an active stop (<=75m) at slow speed
+        if (std::isfinite(activeStopDistMeters) && activeStopDistMeters >= 0.0f &&
+            activeStopDistMeters <= 75.0f && smoothSpeedKmh < 18.0f) {
+            const float proxT = std::clamp(1.0f - activeStopDistMeters / 75.0f, 0.0f, 1.0f);
+            const float yardTarget = safeBase + (minZoom - safeBase) * proxT;
+            targetZoom = std::min(targetZoom, yardTarget);
+        }
+
+        if (safeDt <= 0.0f) {
+            currentZoom = targetZoom;
+        } else {
+            // Asymmetric damping: responsive when speeding up (1.1s), calmer when slowing (1.7s)
+            const float tau = (targetZoom > currentZoom) ? 1.1f : 1.7f;
+            const float zAlpha = 1.0f - std::exp(-safeDt / tau);
+            currentZoom += (targetZoom - currentZoom) * zAlpha;
+        }
+        currentZoom = std::clamp(currentZoom, minZoom, maxZoom);
+        return currentZoom;
+    }
+};
+
+// Pure, unit-testable fast-attack / smooth-release temporal filter for directional tip-over halos.
+// Responds nearly instantaneously when tipping (tau=0.09s) while fading out smoothly (tau=0.34s)
+// so brief rock/root bumps never strobe or flash harshly on the screen edges.
+struct TipEdgeHaloSmoother {
+    std::string levelId;
+    float leftAlpha = 0.0f;
+    float rightAlpha = 0.0f;
+    float pitchAlpha = 0.0f;
+    bool dangerHold = false;
+    bool initialized = false;
+
+    void Reset() {
+        levelId.clear();
+        leftAlpha = 0.0f;
+        rightAlpha = 0.0f;
+        pitchAlpha = 0.0f;
+        dangerHold = false;
+        initialized = false;
+    }
+
+    TipEdgeHalo Update(const std::string& curLevelId, const TipEdgeHalo& raw, float dtSec) {
+        const float safeDt =
+            (std::isfinite(dtSec) && dtSec > 0.0f) ? std::min(dtSec, 0.25f) : 0.0f;
+        if (!initialized || curLevelId != levelId) {
+            levelId = curLevelId;
+            leftAlpha = raw.leftAlpha;
+            rightAlpha = raw.rightAlpha;
+            pitchAlpha = raw.pitchAlpha;
+            dangerHold = raw.danger;
+            initialized = true;
+        } else if (safeDt <= 0.0f) {
+            leftAlpha = raw.leftAlpha;
+            rightAlpha = raw.rightAlpha;
+            pitchAlpha = raw.pitchAlpha;
+            dangerHold = raw.danger;
+        } else {
+            auto smoothChannel = [&](float& cur, float target) {
+                const float tau = (target > cur) ? 0.09f : 0.34f;
+                const float alpha = 1.0f - std::exp(-safeDt / tau);
+                cur += (target - cur) * alpha;
+                if (cur < 0.008f && target < 0.008f) cur = 0.0f;
+            };
+            smoothChannel(leftAlpha, raw.leftAlpha);
+            smoothChannel(rightAlpha, raw.rightAlpha);
+            smoothChannel(pitchAlpha, raw.pitchAlpha);
+            if (raw.danger) {
+                dangerHold = true;
+            } else if (std::max({leftAlpha, rightAlpha, pitchAlpha}) < 0.12f) {
+                dangerHold = false;
+            }
+        }
+        TipEdgeHalo out;
+        out.leftAlpha = std::clamp(leftAlpha, 0.0f, 1.0f);
+        out.rightAlpha = std::clamp(rightAlpha, 0.0f, 1.0f);
+        out.pitchAlpha = std::clamp(pitchAlpha, 0.0f, 1.0f);
+        out.danger = dangerHold && (out.leftAlpha > 0.01f || out.rightAlpha > 0.01f ||
+                                    out.pitchAlpha > 0.01f);
+        return out;
+    }
+};
+
+// Frame-rate-independent exponential smoothing factor (identical response at 30, 60, 144, 240 FPS).
+inline float ExpSmoothAlpha(float dtSec, float rateHz) noexcept {
+    if (!std::isfinite(dtSec) || dtSec <= 0.0f || !std::isfinite(rateHz) || rateHz <= 0.0f) {
+        return 1.0f;
+    }
+    const float clampedDt = std::min(dtSec, 0.25f);
+    return std::clamp(1.0f - std::exp(-clampedDt * rateHz), 0.0f, 1.0f);
+}
+
+struct LabelRect2D {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    bool Overlaps(const LabelRect2D& o) const noexcept {
+        return x0 < o.x1 && x1 > o.x0 && y0 < o.y1 && y1 > o.y0;
+    }
+};
+
+struct CircularLabelPlacement {
+    bool ok = false;
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+// Smart circular minimap micro-label placement: tries above the anchor, then flips below the
+// anchor (so upcoming stops straight ahead near the top rim never vanish), and finally tries a
+// bounded inward chord nudge while strictly honoring the circular rim and collision boxes.
+inline CircularLabelPlacement PlaceCircularLabelRect(float anchorX, float anchorY, float bw,
+                                                     float bh, float centerX, float centerY,
+                                                     float rLim,
+                                                     const std::vector<LabelRect2D>& placed) {
+    if (rLim <= 8.0f || bw <= 0.0f || bh <= 0.0f) return {};
+    const float aboveY = anchorY - 12.0f - bh;
+    const float belowY = anchorY + 12.0f;
+    const float inwardY = (anchorY < centerY)
+                              ? std::min(centerY - rLim + 2.0f, anchorY + 24.0f)
+                              : std::max(centerY + rLim - bh - 2.0f, anchorY - 24.0f - bh);
+    const float candYs[3] = {aboveY, belowY, inwardY};
+    for (int ci = 0; ci < 3; ++ci) {
+        const float cy = candYs[ci];
+        if (ci == 2 && std::fabs((cy + bh * 0.5f) - anchorY) > 40.0f + bh) continue;
+        const float dyTop = cy - centerY;
+        const float dyBot = cy + bh - centerY;
+        const float maxDy = std::max(std::fabs(dyTop), std::fabs(dyBot));
+        if (maxDy >= rLim) continue;
+        const float maxDx = std::sqrt(rLim * rLim - maxDy * maxDy);
+        if (bw > maxDx * 2.0f) continue;
+        const float cx = std::clamp(anchorX - bw * 0.5f, centerX - maxDx, centerX + maxDx - bw);
+        const LabelRect2D padded{cx - 2.0f, cy - 2.0f, cx + bw + 2.0f, cy + bh + 2.0f};
+        bool clash = false;
+        for (const LabelRect2D& pr : placed) {
+            if (padded.Overlaps(pr)) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) return CircularLabelPlacement{true, cx, cy};
+    }
+    return {};
+}
