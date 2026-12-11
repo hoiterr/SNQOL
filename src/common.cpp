@@ -243,7 +243,8 @@ Config LoadConfig(const std::wstring& dir) {
 
 void SaveConfig(const std::wstring& dir, const Config& cfg) {
     const auto path = ConfigPath(dir);
-    const auto tmpPath = path + L".tmp";
+    std::filesystem::path tmpPath = path;
+    tmpPath += L".tmp";
     std::ofstream out(tmpPath, std::ios::out | std::ios::trunc);
     if (!out.is_open()) return;
     out << "# VXNQR SnowRunner QoL mod\n"

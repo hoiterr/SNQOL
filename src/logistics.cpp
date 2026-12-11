@@ -7403,7 +7403,11 @@ void HeldCargoTracker::Update(const std::unordered_map<std::string, int>& worldN
             }
         }
         if (h > 0) {
-            if (speedKmh > kCraneCarryMinSpeedKmh) {
+            // Only a Low-gear crawl is an in-progress crane haul, so only that band may extend the
+            // 90 s hold. Refreshing at every speed turned the expiry off for any moving truck
+            // (snapshot h6 expects a 15 km/h hold to expire) while crawls must survive (17c).
+            constexpr float kCraneCarryMaxSpeedKmh = 4.0f;
+            if (speedKmh > kCraneCarryMinSpeedKmh && speedKmh <= kCraneCarryMaxSpeedKmh) {
                 heldUntil[cid] = nowSeconds + 90.0;
             }
             const auto it = heldUntil.find(cid);
