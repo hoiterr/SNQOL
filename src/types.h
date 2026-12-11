@@ -822,6 +822,145 @@ inline TiltStability EvaluateTiltStability(float rollDeg, float rollRateDegPerSe
     return out;
 }
 
+// Directional peripheral tip-over halo intensities (0..1) computed from live roll, roll rate,
+// and pitch. Fires strictly on the tipping side and suppresses red flashes while recovering
+// upright, giving instant peripheral cockpit feedback without blocking the center trail.
+struct TipEdgeHalo {
+    float leftAlpha = 0.0f;
+    float rightAlpha = 0.0f;
+    float pitchAlpha = 0.0f;
+    bool danger = false;
+    bool dynamicTip = false;
+};
+
+inline TipEdgeHalo ComputeTipEdgeHalo(float rollDeg, float rollRateDegPerSec,
+                                      float pitchDeg) noexcept {
+    TipEdgeHalo h;
+    if (!std::isfinite(rollDeg)) rollDeg = 0.0f;
+    if (!std::isfinite(rollRateDegPerSec)) rollRateDegPerSec = 0.0f;
+    if (!std::isfinite(pitchDeg)) pitchDeg = 0.0f;
+
+    const TiltStability st = EvaluateTiltStability(rollDeg, rollRateDegPerSec, pitchDeg);
+    h.danger = st.danger;
+    h.dynamicTip = st.dynamicTipPredicted;
+
+    const float absRoll = std::fabs(rollDeg);
+    const float absPred = std::fabs(st.predictedRollDeg);
+    float rollIntensity = 0.0f;
+    if (st.dynamicTipPredicted) {
+        rollIntensity = std::clamp(0.55f + (absPred - 25.0f) * 0.04f, 0.55f, 0.95f);
+    } else if (absRoll >= 22.0f) {
+        rollIntensity = std::clamp(0.55f + (absRoll - 22.0f) * 0.035f, 0.55f, 0.95f);
+    } else if (st.warn && absRoll >= 15.0f) {
+        rollIntensity = std::clamp(0.14f + (absRoll - 15.0f) * 0.045f, 0.14f, 0.45f);
+    }
+    if (rollIntensity > 0.0f) {
+        const float dirSign =
+            (std::fabs(rollDeg) >= 2.0f) ? rollDeg : st.predictedRollDeg;
+        if (dirSign < 0.0f) h.leftAlpha = rollIntensity;
+        else if (dirSign > 0.0f) h.rightAlpha = rollIntensity;
+    }
+
+    const float absPitch = std::fabs(pitchDeg);
+    if (absPitch >= 24.0f) {
+        h.pitchAlpha = std::clamp(0.22f + (absPitch - 24.0f) * 0.055f, 0.22f, 0.85f);
+    }
+    return h;
+}
+
+// Smooth hauling ETA estimator for the top-center Co-Driver Cue.
+// Tracks a rolling EMA of effective driving speed while moving (>= 1.5 km/h) and freezes
+// cleanly during mud pauses or winching so ETA never explodes to absurd durations.
+struct RouteEtaEstimator {
+    std::string levelId;
+    float emaKmh = 18.0f;
+    bool seeded = false;
+
+    void Reset() {
+        levelId.clear();
+        emaKmh = 18.0f;
+        seeded = false;
+    }
+
+    void Update(const std::string& curLevelId, float speedKmh, float dtSec) {
+        if (curLevelId != levelId) {
+            levelId = curLevelId;
+            emaKmh = 18.0f;
+            seeded = false;
+        }
+        if (!std::isfinite(speedKmh) || !std::isfinite(dtSec) || dtSec <= 0.0f) return;
+        const float clampedSpd = std::clamp(speedKmh, 0.0f, 110.0f);
+        if (clampedSpd < 1.5f) return;  // hold last rolling haul pace while stopped/winching
+        const float effSpd = std::max(4.5f, clampedSpd);
+        if (!seeded) {
+            emaKmh = 0.5f * 18.0f + 0.5f * effSpd;
+            seeded = true;
+            return;
+        }
+        const float alpha = std::clamp(dtSec * 0.28f, 0.01f, 0.25f);
+        emaKmh += (effSpd - emaKmh) * alpha;
+    }
+
+    float EstimateSeconds(float distMeters) const noexcept {
+        if (!std::isfinite(distMeters) || distMeters < 15.0f) return 0.0f;
+        const float mps = std::max(4.5f, emaKmh) * (1000.0f / 3600.0f);
+        return std::clamp(distMeters / mps, 5.0f, 3600.0f);
+    }
+
+    static std::string FormatCompact(float seconds) {
+        if (!std::isfinite(seconds) || seconds <= 0.0f) return {};
+        if (seconds < 15.0f) return "<15s";
+        const int total = static_cast<int>(std::lround(seconds));
+        if (total < 60) {
+            const int rounded = std::max(15, ((total + 2) / 5) * 5);
+            return std::to_string(rounded) + "s";
+        }
+        const int mins = total / 60;
+        const int secs = ((total % 60) / 10) * 10;
+        if (mins >= 10 || secs == 0) return std::to_string(mins) + "m";
+        return std::to_string(mins) + "m " + std::to_string(secs) + "s";
+    }
+};
+
+// Rally Co-Driver proximity countdown bar & braking/arrival callout state.
+struct PaceCountdown {
+    bool active = false;
+    float fillFrac = 0.0f;     // 0..1 bar fill as player closes in on turn or stop
+    bool arriving = false;     // within 55m of active stop -> emerald arrival pulse
+    bool hairpinBrake = false; // sharp turn within 90m or normal turn within 45m -> brake cue
+    const char* callout = nullptr;
+};
+
+inline PaceCountdown ComputePaceCountdown(float stopDistMeters, bool hasTurn, bool isTurn,
+                                          bool sharpTurn, float turnDistMeters) noexcept {
+    PaceCountdown p;
+    if (!std::isfinite(stopDistMeters) || stopDistMeters < 0.0f) return p;
+    if (stopDistMeters <= 55.0f) {
+        p.active = true;
+        p.arriving = true;
+        p.fillFrac = std::clamp(1.0f - (stopDistMeters / 55.0f), 0.15f, 1.0f);
+        p.callout = "ARRIVING";
+        return p;
+    }
+    if (hasTurn && isTurn && std::isfinite(turnDistMeters) && turnDistMeters >= 0.0f &&
+        turnDistMeters <= 160.0f) {
+        p.active = true;
+        p.fillFrac = std::clamp(1.0f - (turnDistMeters / 160.0f), 0.08f, 1.0f);
+        if ((sharpTurn && turnDistMeters <= 90.0f) || (!sharpTurn && turnDistMeters <= 45.0f)) {
+            p.hairpinBrake = true;
+            p.callout = sharpTurn ? "BRAKE · HAIRPIN" : "SLOW · TURN";
+        } else {
+            p.callout = sharpTurn ? "HAIRPIN AHEAD" : "TURN AHEAD";
+        }
+        return p;
+    }
+    if (stopDistMeters <= 160.0f) {
+        p.active = true;
+        p.fillFrac = std::clamp(1.0f - ((stopDistMeters - 55.0f) / 105.0f), 0.06f, 0.92f);
+    }
+    return p;
+}
+
 // Display-only prettifier: strips trailing _DESC/_REWARD/_CNT/_OBJ/_TSK suffixes
 // and region prefixes ("US_02_04_...").
 std::string PrettifyName(const std::string& id);
@@ -843,4 +982,254 @@ struct StringTable {
     std::string ZoneName(const Zone& z) const;
     std::string ZoneIdName(const std::string& zoneId) const;
     std::string LevelName(const std::string& levelId) const;
+};
+
+enum class MilestoneKind {
+    MissionComplete,
+    CargoDelivered,
+    WatchpointFound,
+    UpgradeFound
+};
+
+struct MilestoneBanner {
+    MilestoneKind kind = MilestoneKind::MissionComplete;
+    std::string kicker;
+    std::string headline;
+    std::string subline;
+    float durationSec = 4.4f;
+    float elapsedSec = 0.0f;
+};
+
+struct SessionHaulStats {
+    int missionsCompleted = 0;
+    int cargoUnitsDelivered = 0;
+    int watchpointsFound = 0;
+    int upgradesFound = 0;
+    float distanceDrivenMeters = 0.0f;
+};
+
+// Detects live save transitions (quest completion, cargo deliveries, watchpoints, upgrades)
+// and queues cinematic celebration banners while maintaining live session haul stats.
+// Silently primes on first valid frame and on save-slot switches to prevent stale banner spam.
+struct MilestoneCelebrationTracker {
+    bool primed = false;
+    int lastSlot = -2;
+    std::string lastLevelId;
+    bool hasLastPos = false;
+    Vec3 lastPos{};
+
+    std::set<std::string> knownFinishedLower;
+    std::unordered_map<std::string, int> knownCargoCur;  // lower(questId)|cargoId|zone -> cur
+    std::set<std::string> knownWatchpointsLower;         // lower(map)|lower(zone)
+    std::set<std::string> knownUpgradesLower;            // lower(map)|lower(zone)
+
+    SessionHaulStats session;
+    std::vector<MilestoneBanner> queue;
+
+    void Reset() { *this = MilestoneCelebrationTracker{}; }
+
+    const MilestoneBanner* ActiveBanner() const {
+        return queue.empty() ? nullptr : &queue.front();
+    }
+
+    static std::string LowerKey(const std::string& s) {
+        std::string out = s;
+        for (char& ch : out) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    }
+
+    void PushBanner(MilestoneBanner b) {
+        if (queue.size() >= 6) return;
+        queue.push_back(std::move(b));
+    }
+
+    void SnapshotBaseline(const SaveState& save) {
+        knownFinishedLower.clear();
+        for (const std::string& qid : save.finished) {
+            if (!qid.empty()) knownFinishedLower.insert(LowerKey(qid));
+        }
+        knownCargoCur.clear();
+        for (const ObjectiveState& o : save.active) {
+            if (o.id.empty()) continue;
+            const std::string qLow = LowerKey(o.id);
+            for (const CargoNeed& cn : o.cargos) {
+                if (cn.cargo.empty()) continue;
+                const std::string key = qLow + "|" + cn.cargo + "|" + cn.zone + "|" +
+                                        std::to_string(cn.actionId);
+                knownCargoCur[key] = std::max(0, cn.cur);
+            }
+        }
+        knownWatchpointsLower.clear();
+        for (const auto& [mid, zset] : save.discoveredWatchpoints) {
+            const std::string mLow = LowerKey(mid);
+            for (const std::string& zn : zset) {
+                if (!zn.empty()) knownWatchpointsLower.insert(mLow + "|" + LowerKey(zn));
+            }
+        }
+        knownUpgradesLower.clear();
+        for (const auto& [mid, zset] : save.collectedUpgrades) {
+            const std::string mLow = LowerKey(mid);
+            for (const std::string& zn : zset) {
+                if (!zn.empty()) knownUpgradesLower.insert(mLow + "|" + LowerKey(zn));
+            }
+        }
+    }
+
+    void Update(const SaveState& save, const LevelInfo* level, const GameState& gs,
+                const StringTable& strings, float dtSec, int wpDone = 0, int wpTotal = 0,
+                int upgDone = 0, int upgTotal = 0) {
+        const float dt = std::clamp(std::isfinite(dtSec) ? dtSec : 0.0f, 0.0f, 0.25f);
+        if (!queue.empty()) {
+            queue.front().elapsedSec += dt;
+            if (queue.front().elapsedSec >= queue.front().durationSec) {
+                queue.erase(queue.begin());
+            }
+        }
+
+        const std::string curLvl = (level && level->loaded) ? level->id : std::string{};
+        if (gs.valid && !curLvl.empty()) {
+            if (curLvl != lastLevelId) {
+                lastLevelId = curLvl;
+                hasLastPos = true;
+                lastPos = gs.position;
+            } else if (hasLastPos) {
+                const float dx = gs.position.x - lastPos.x;
+                const float dz = gs.position.z - lastPos.z;
+                const float step = std::sqrt(dx * dx + dz * dz);
+                if (step > 0.05f && step < 40.0f) {
+                    session.distanceDrivenMeters += step;
+                }
+                lastPos = gs.position;
+            } else {
+                hasLastPos = true;
+                lastPos = gs.position;
+            }
+        } else {
+            hasLastPos = false;
+        }
+
+        if (!save.valid) return;
+        if (!primed || save.slotIndex != lastSlot) {
+            primed = true;
+            lastSlot = save.slotIndex;
+            SnapshotBaseline(save);
+            return;
+        }
+
+        // 1. Newly completed missions / contracts
+        for (const std::string& qid : save.finished) {
+            if (qid.empty()) continue;
+            const std::string qLow = LowerKey(qid);
+            if (!knownFinishedLower.insert(qLow).second) continue;
+            ++session.missionsCompleted;
+            const Quest* q = (level && level->loaded) ? level->FindQuest(qid) : nullptr;
+            MilestoneBanner b;
+            b.kind = MilestoneKind::MissionComplete;
+            b.kicker = (q && q->kind == "contract") ? "CONTRACT COMPLETE" : "MISSION COMPLETE";
+            b.headline = strings.QuestName(qid, q ? q->name : std::string{});
+            if (q && (q->money > 0 || q->exp > 0)) {
+                if (q->money > 0) b.subline += "$" + std::to_string(q->money);
+                if (q->money > 0 && q->exp > 0) b.subline += "  ·  ";
+                if (q->exp > 0) b.subline += "+" + std::to_string(q->exp) + " XP";
+            } else {
+                b.subline = "Objective cleared";
+            }
+            b.durationSec = 4.8f;
+            PushBanner(std::move(b));
+        }
+
+        // 2. Newly delivered cargo units
+        std::unordered_map<std::string, int> deliveredDeltaByCargo;
+        for (const ObjectiveState& o : save.active) {
+            if (o.id.empty()) continue;
+            const std::string qLow = LowerKey(o.id);
+            for (const CargoNeed& cn : o.cargos) {
+                if (cn.cargo.empty()) continue;
+                const std::string key = qLow + "|" + cn.cargo + "|" + cn.zone + "|" +
+                                        std::to_string(cn.actionId);
+                const int curVal = std::max(0, cn.cur);
+                auto it = knownCargoCur.find(key);
+                if (it != knownCargoCur.end()) {
+                    if (curVal > it->second) {
+                        deliveredDeltaByCargo[cn.cargo] += (curVal - it->second);
+                    }
+                    it->second = curVal;
+                } else {
+                    knownCargoCur[key] = curVal;
+                    if (curVal > 0) deliveredDeltaByCargo[cn.cargo] += curVal;
+                }
+            }
+        }
+        if (!deliveredDeltaByCargo.empty()) {
+            int totalDelta = 0;
+            std::string desc;
+            for (const auto& [cid, cnt] : deliveredDeltaByCargo) {
+                totalDelta += cnt;
+                if (!desc.empty()) desc += " + ";
+                desc += "+" + std::to_string(cnt) + " " + strings.CargoName(cid);
+            }
+            session.cargoUnitsDelivered += totalDelta;
+            MilestoneBanner b;
+            b.kind = MilestoneKind::CargoDelivered;
+            b.kicker = "CARGO DELIVERED";
+            b.headline = desc;
+            b.subline = "Session total: " + std::to_string(session.cargoUnitsDelivered) +
+                        " units hauled";
+            b.durationSec = 3.6f;
+            PushBanner(std::move(b));
+        }
+
+        // 3. Newly discovered watchpoints
+        int newWps = 0;
+        for (const auto& [mid, zset] : save.discoveredWatchpoints) {
+            const std::string mLow = LowerKey(mid);
+            for (const std::string& zn : zset) {
+                if (!zn.empty() && knownWatchpointsLower.insert(mLow + "|" + LowerKey(zn)).second) {
+                    ++newWps;
+                }
+            }
+        }
+        if (newWps > 0) {
+            session.watchpointsFound += newWps;
+            MilestoneBanner b;
+            b.kind = MilestoneKind::WatchpointFound;
+            b.kicker = "WATCHPOINT DISCOVERED";
+            b.headline = (level && level->loaded) ? strings.LevelName(level->id) : "Sector Mapped";
+            b.subline = (wpTotal > 0)
+                            ? (std::to_string(wpDone) + " / " + std::to_string(wpTotal) +
+                               " watchpoints")
+                            : "Fog cleared";
+            b.durationSec = 4.0f;
+            PushBanner(std::move(b));
+        }
+
+        // 4. Newly collected upgrades
+        int newUpgs = 0;
+        std::string lastUpgZone;
+        for (const auto& [mid, zset] : save.collectedUpgrades) {
+            const std::string mLow = LowerKey(mid);
+            for (const std::string& zn : zset) {
+                if (!zn.empty() && knownUpgradesLower.insert(mLow + "|" + LowerKey(zn)).second) {
+                    ++newUpgs;
+                    lastUpgZone = zn;
+                }
+            }
+        }
+        if (newUpgs > 0) {
+            session.upgradesFound += newUpgs;
+            MilestoneBanner b;
+            b.kind = MilestoneKind::UpgradeFound;
+            b.kicker = "UPGRADE UNLOCKED";
+            b.headline =
+                lastUpgZone.empty() ? "Vehicle Upgrade Found" : strings.ZoneIdName(lastUpgZone);
+            b.subline = (upgTotal > 0)
+                            ? (std::to_string(upgDone) + " / " + std::to_string(upgTotal) +
+                               " map upgrades")
+                            : "Installed in garage";
+            b.durationSec = 4.2f;
+            PushBanner(std::move(b));
+        }
+    }
 };

@@ -1110,4 +1110,143 @@ inline void DrawDiagonalStripedRect(ImDrawList* dl, const ImVec2& pmin, const Im
     }
 }
 
+// Peripheral directional tip-over edge halo: renders soft multi-stop gradient vignette bands
+// strictly on the tipping screen edge (left/right roll, top/bottom pitch) so the player gets
+// instant zero-eye-movement stability warnings without obstructing the center trail.
+inline void DrawDirectionalTipHalo(ImDrawList* dl, const ImVec2& displaySize,
+                                   const TipEdgeHalo& halo, float pulse, ImU32 warnCol,
+                                   ImU32 dangerCol) {
+    if (!dl || displaySize.x < 64.0f || displaySize.y < 64.0f) return;
+    const ImU32 baseCol = halo.danger ? dangerCol : warnCol;
+    const float pScale = halo.danger ? pulse : (0.82f + 0.18f * pulse);
+    const ImU32 colZero = baseCol & ~IM_COL32_A_MASK;
+
+    if (halo.leftAlpha > 0.01f) {
+        const float a = std::clamp(halo.leftAlpha * pScale, 0.0f, 0.95f);
+        const float bandW = std::clamp(displaySize.x * (halo.danger ? 0.055f : 0.036f),
+                                       32.0f, 96.0f);
+        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.26f));
+        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.08f));
+        const float y0 = displaySize.y * 0.12f;
+        const float y1 = displaySize.y * 0.88f;
+        dl->AddRectFilledMultiColor(ImVec2(0.0f, y0), ImVec2(bandW * 0.45f, y1),
+                                    edgeCol, midCol, midCol, edgeCol);
+        dl->AddRectFilledMultiColor(ImVec2(bandW * 0.45f, y0), ImVec2(bandW, y1),
+                                    midCol, colZero, colZero, midCol);
+        dl->AddRectFilled(ImVec2(0.0f, y0), ImVec2(halo.danger ? 4.0f : 2.5f, y1),
+                          ScaleAlpha(baseCol, a * 0.92f));
+    }
+    if (halo.rightAlpha > 0.01f) {
+        const float a = std::clamp(halo.rightAlpha * pScale, 0.0f, 0.95f);
+        const float bandW = std::clamp(displaySize.x * (halo.danger ? 0.055f : 0.036f),
+                                       32.0f, 96.0f);
+        const ImU32 edgeCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.42f : 0.26f));
+        const ImU32 midCol = ScaleAlpha(baseCol, a * (halo.danger ? 0.14f : 0.08f));
+        const float y0 = displaySize.y * 0.12f;
+        const float y1 = displaySize.y * 0.88f;
+        const float xR = displaySize.x;
+        dl->AddRectFilledMultiColor(ImVec2(xR - bandW, y0), ImVec2(xR - bandW * 0.45f, y1),
+                                    colZero, midCol, midCol, colZero);
+        dl->AddRectFilledMultiColor(ImVec2(xR - bandW * 0.45f, y0), ImVec2(xR, y1),
+                                    midCol, edgeCol, edgeCol, midCol);
+        dl->AddRectFilled(ImVec2(xR - (halo.danger ? 4.0f : 2.5f), y0), ImVec2(xR, y1),
+                          ScaleAlpha(baseCol, a * 0.92f));
+    }
+    if (halo.pitchAlpha > 0.01f) {
+        const float a = std::clamp(halo.pitchAlpha * pScale, 0.0f, 0.90f);
+        const float bandH = std::clamp(displaySize.y * 0.038f, 22.0f, 54.0f);
+        const ImU32 edgeCol = ScaleAlpha(baseCol, a * 0.32f);
+        const float x0 = displaySize.x * 0.24f;
+        const float x1 = displaySize.x * 0.76f;
+        dl->AddRectFilledMultiColor(ImVec2(x0, displaySize.y - bandH), ImVec2(x1, displaySize.y),
+                                    colZero, colZero, edgeCol, edgeCol);
+        dl->AddRectFilled(ImVec2(x0, displaySize.y - 3.0f), ImVec2(x1, displaySize.y),
+                          ScaleAlpha(baseCol, a * 0.85f));
+    }
+}
+
+// Compact 2-Axis Cockpit Attitude Bubble (Roll + Pitch inclinometer reticle) docked neatly on
+// the left minimap bezel so drivers see side-slope roll and cliff pitch together in one glance.
+inline void DrawAttitudeBubble(ImDrawList* dl, const ImVec2& center, float radius, float rollDeg,
+                               float pitchDeg, ImU32 accentCol, bool danger) {
+    if (!dl || radius < 8.0f) return;
+    // Recessed matte-carbon housing + stability rings
+    dl->AddCircleFilled(center, radius + 1.5f, IM_COL32(6, 7, 9, 215), 24);
+    dl->AddCircleFilled(center, radius, IM_COL32(15, 17, 20, 232), 24);
+    dl->AddCircle(center, radius * 0.50f, IM_COL32(238, 236, 228, 34), 20, 1.0f);
+    dl->AddCircle(center, radius * 0.80f, ScaleAlpha(accentCol, danger ? 0.55f : 0.24f), 20, 1.0f);
+
+    // Tilting artificial horizon bar rotated by rollDeg and shifted vertically by pitchDeg
+    const float rollRad = std::clamp(rollDeg, -38.0f, 38.0f) * (kPi / 180.0f);
+    const float pitchNorm = std::clamp(pitchDeg / 35.0f, -0.72f, 0.72f);
+    const float c = std::cos(rollRad);
+    const float s = std::sin(rollRad);
+    const float halfLen = radius * 0.74f;
+    const float py = center.y + pitchNorm * radius * 0.65f;
+    const ImVec2 h0(center.x - c * halfLen, py - s * halfLen);
+    const ImVec2 h1(center.x + c * halfLen, py + s * halfLen);
+    dl->AddLine(h0, h1, ScaleAlpha(accentCol, 0.82f), danger ? 1.9f : 1.4f);
+
+    // Fixed level crosshair tick marks at 3 & 9 o'clock
+    dl->AddLine(ImVec2(center.x - radius + 2.0f, center.y),
+                ImVec2(center.x - radius + 5.0f, center.y), IM_COL32(238, 236, 228, 120), 1.1f);
+    dl->AddLine(ImVec2(center.x + radius - 5.0f, center.y),
+                ImVec2(center.x + radius - 2.0f, center.y), IM_COL32(238, 236, 228, 120), 1.1f);
+
+    // Live 2-axis center-of-gravity bubble dot (X = roll, Y = pitch)
+    const float rx = std::clamp(rollDeg / 32.0f, -0.82f, 0.82f);
+    const float ry = std::clamp(pitchDeg / 32.0f, -0.82f, 0.82f);
+    const float rLen = std::sqrt(rx * rx + ry * ry);
+    const float scale = (rLen > 0.82f) ? (0.82f / rLen) : 1.0f;
+    const ImVec2 dot(center.x + rx * scale * (radius - 3.0f),
+                     center.y + ry * scale * (radius - 3.0f));
+    if (danger) {
+        dl->AddCircleFilled(dot, 4.6f, ScaleAlpha(accentCol, 0.34f), 12);
+    }
+    dl->AddCircleFilled(dot, danger ? 2.9f : 2.3f, accentCol, 12);
+    dl->AddCircle(center, radius, danger ? accentCol : IM_COL32(238, 236, 228, 68), 24,
+                  danger ? 1.5f : 1.0f);
+}
+
+// Sleek leading-edge rally proximity countdown strip along the bottom edge of the Co-Driver Cue.
+inline void DrawPaceCountdownStrip(ImDrawList* dl, const ImVec2& p0, const ImVec2& p1,
+                                   float fillFrac, ImU32 col) {
+    if (!dl || p1.x <= p0.x + 2.0f || p1.y <= p0.y) return;
+    const float f = std::clamp(fillFrac, 0.0f, 1.0f);
+    dl->AddRectFilled(p0, p1, IM_COL32(238, 236, 228, 22), 1.0f);
+    const float fx = p0.x + (p1.x - p0.x) * f;
+    if (fx > p0.x + 1.5f) {
+        dl->AddRectFilled(p0, ImVec2(fx, p1.y), ScaleAlpha(col, 0.88f), 1.0f);
+        // Bright leading-edge spark
+        dl->AddRectFilled(ImVec2(std::max(p0.x, fx - 4.0f), p0.y - 0.5f),
+                          ImVec2(fx, p1.y + 0.5f), IM_COL32(255, 252, 245, 230), 1.0f);
+    }
+}
+
+// Compact multi-stop route progress pips (completed = solid emerald, active = pulsing diamond,
+// upcoming = muted ring) rendered cleanly on the Co-Driver Cue.
+inline float DrawMultiStopPips(ImDrawList* dl, const ImVec2& rightAnchor, int totalStops,
+                               int activeIndex, ImU32 doneCol, ImU32 activeCol) {
+    if (!dl || totalStops < 2) return 0.0f;
+    const int shown = std::min(totalStops, 6);
+    const float step = 9.5f;
+    const float totalW = static_cast<float>(shown - 1) * step + 7.0f;
+    const float startX = rightAnchor.x - totalW;
+    const float y = rightAnchor.y;
+    for (int i = 0; i < shown; ++i) {
+        const float px = startX + 3.5f + static_cast<float>(i) * step;
+        if (i < activeIndex) {
+            dl->AddCircleFilled(ImVec2(px, y), 2.8f, doneCol, 10);
+        } else if (i == activeIndex) {
+            const float r = 4.0f;
+            const ImVec2 d[4] = {ImVec2(px, y - r), ImVec2(px + r, y), ImVec2(px, y + r),
+                                 ImVec2(px - r, y)};
+            dl->AddConvexPolyFilled(d, 4, activeCol);
+        } else {
+            dl->AddCircle(ImVec2(px, y), 2.6f, IM_COL32(200, 198, 190, 115), 10, 1.1f);
+        }
+    }
+    return totalW;
+}
+
 }  // namespace ui_art

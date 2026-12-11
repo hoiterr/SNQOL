@@ -7,6 +7,7 @@
 #include "progression.h"
 #include "road_graph.h"
 #include "types.h"
+#include "ui.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -1967,6 +1968,315 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] C++20 P1+P2+P3 (Multi-hop GatewayAlert lookahead, LoadPlan hub "
                      "aggregation + active priority + log-trailer hygiene, RefreshLogisticsSpatial "
                      "& BuildMinimalLogistics yard-stock guard) verified\n";
+    }
+
+    // 21. Native SnowRunner WOW UX Trio (P1 Directional Tip-Over Edge Halo + 2-Axis Attitude
+    //     Bubble, P2 Rally Pace-Note Countdown + Stall-Proof Hauling ETA + Multi-Stop Pips,
+    //     P3 Cinematic Milestone Celebration Ribbon + Live Session Haul Ledger) — pure logic +
+    //     live 1920x1080 DrawOverlay() DX11/ImGui draw-list & CPU latency verification.
+    {
+        // --- 21a. WOW #1: ComputeTipEdgeHalo (directional, dynamic prediction, recovery-safe, NaN-safe)
+        const TipEdgeHalo flatHalo = ComputeTipEdgeHalo(2.0f, 0.0f, 3.0f);
+        assert(!flatHalo.danger && !flatHalo.dynamicTip);
+        assert(flatHalo.leftAlpha == 0.0f && flatHalo.rightAlpha == 0.0f &&
+               flatHalo.pitchAlpha == 0.0f);
+
+        // Tipping hard RIGHT (+24 deg, rolling further right) -> ONLY right edge fires!
+        const TipEdgeHalo rightTip = ComputeTipEdgeHalo(24.0f, 4.0f, 2.0f);
+        assert(rightTip.danger);
+        assert(rightTip.rightAlpha > 0.55f);
+        assert(rightTip.leftAlpha == 0.0f);
+        assert(rightTip.pitchAlpha == 0.0f);
+
+        // Tipping hard LEFT (-23 deg, rolling further left) -> ONLY left edge fires!
+        const TipEdgeHalo leftTip = ComputeTipEdgeHalo(-23.0f, -5.0f, 0.0f);
+        assert(leftTip.danger);
+        assert(leftTip.leftAlpha > 0.55f);
+        assert(leftTip.rightAlpha == 0.0f);
+
+        // Dynamic early-warning: moderate angle (+16 deg) + fast outward roll (+25 deg/s -> pred=26 deg in 0.40s)
+        const TipEdgeHalo dynTip = ComputeTipEdgeHalo(16.0f, 25.0f, 0.0f);
+        assert(dynTip.dynamicTip && dynTip.rightAlpha >= 0.55f && dynTip.leftAlpha == 0.0f);
+
+        // Recovering upright (+18 deg roll, swinging back at -16 deg/s) suppresses false red alarm!
+        const TipEdgeHalo recTip = ComputeTipEdgeHalo(18.0f, -16.0f, 0.0f);
+        assert(!recTip.danger && !recTip.dynamicTip && recTip.rightAlpha < 0.30f);
+
+        // Steep hill climb (+32 deg pitch) activates bottom pitch edge cleanly
+        const TipEdgeHalo steepPitch = ComputeTipEdgeHalo(1.0f, 0.0f, 32.0f);
+        assert(steepPitch.pitchAlpha > 0.50f);
+        assert(steepPitch.leftAlpha == 0.0f && steepPitch.rightAlpha == 0.0f);
+
+        // NaN / Inf telemetry safety
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        const float infVal = std::numeric_limits<float>::infinity();
+        const TipEdgeHalo nanHalo = ComputeTipEdgeHalo(nanVal, infVal, nanVal);
+        assert(!nanHalo.danger && nanHalo.leftAlpha == 0.0f && nanHalo.rightAlpha == 0.0f &&
+               nanHalo.pitchAlpha == 0.0f);
+
+        // --- 21b. WOW #2: RouteEtaEstimator (rolling EMA + stall/winch freeze + compact format)
+        //                   & ComputePaceCountdown (turn fill + hairpin brake + arriving mode)
+        RouteEtaEstimator etaEst;
+        for (int i = 0; i < 60; ++i) {
+            etaEst.Update("level_us_02_04_new", 24.0f, 0.25f);  // 24 km/h = 6.667 m/s
+        }
+        assert(etaEst.seeded);
+        const float etaMoving = etaEst.EstimateSeconds(900.0f);
+        assert(etaMoving > 125.0f && etaMoving < 145.0f);  // ~135s = 2m 10s
+        const std::string etaLabelMoving = RouteEtaEstimator::FormatCompact(etaMoving);
+        assert(etaLabelMoving.rfind("2m", 0) == 0);
+
+        // Freeze test: truck stops to winch in mud for 10 full seconds -> ETA MUST NOT explode!
+        for (int i = 0; i < 40; ++i) {
+            etaEst.Update("level_us_02_04_new", 0.0f, 0.25f);
+        }
+        assert(etaEst.seeded);
+        const float etaFrozen = etaEst.EstimateSeconds(900.0f);
+        assert(std::fabs(etaFrozen - etaMoving) < 0.1f);
+
+        // Formatting edge cases
+        assert(RouteEtaEstimator::FormatCompact(8.0f) == "<15s");
+        assert(RouteEtaEstimator::FormatCompact(44.0f) == "45s");
+        assert(RouteEtaEstimator::FormatCompact(90.0f) == "1m 30s");
+        assert(RouteEtaEstimator::FormatCompact(720.0f) == "12m");
+
+        // Level switch resets EMA cleanly
+        etaEst.Update("level_us_01_01", 0.0f, 0.25f);
+        assert(!etaEst.seeded);
+
+        // ComputePaceCountdown checks
+        const PaceCountdown farAway = ComputePaceCountdown(500.0f, true, true, false, 240.0f);
+        assert(!farAway.active);
+        const PaceCountdown hairpin = ComputePaceCountdown(400.0f, true, true, true, 80.0f);
+        assert(hairpin.active && !hairpin.arriving && hairpin.hairpinBrake);
+        assert(std::fabs(hairpin.fillFrac - 0.50f) < 0.02f);
+        const PaceCountdown gentleFar = ComputePaceCountdown(400.0f, true, true, false, 70.0f);
+        assert(gentleFar.active && !gentleFar.hairpinBrake);
+        const PaceCountdown gentleClose = ComputePaceCountdown(400.0f, true, true, false, 36.0f);
+        assert(gentleClose.active && gentleClose.hairpinBrake);
+        const PaceCountdown arriving = ComputePaceCountdown(22.0f, true, true, false, 95.0f);
+        assert(arriving.active && arriving.arriving && std::fabs(arriving.fillFrac - 0.60f) < 0.02f);
+
+        // --- 21c. WOW #3: MilestoneCelebrationTracker (silent priming, slot switch, 4-event FIFO
+        //                  queue, teleport-safe session haul ledger)
+        MilestoneCelebrationTracker tracker;
+        SaveState msSave;
+        msSave.valid = true;
+        msSave.slotIndex = 0;
+        msSave.finished.insert("US_02_04_LOST_CARGO_TSK");
+        msSave.discoveredWatchpoints["level_us_02_04_new"].insert("WP_01");
+        msSave.collectedUpgrades["level_us_02_04_new"].insert("UPG_01");
+        ObjectiveState msObj;
+        msObj.id = "US_02_04_SERVICE_HUB_REACTIVATION_CNT";
+        msObj.cargos.push_back(
+            {"level_us_02_04_new", "US_02_04_SERVICE_REACTIVATION", "CargoConcreteBlocks", 1, 2, 1});
+        msSave.active.push_back(msObj);
+
+        GameState msGs;
+        msGs.valid = true;
+        msGs.levelId = "level_us_02_04_new";
+        msGs.position = {100.0f, 10.0f, 100.0f};
+        msGs.forward = {0.0f, 0.0f, -1.0f};
+
+        // Prime silently on first load -> ZERO spurious banners!
+        tracker.Update(msSave, &pedro, msGs, strings, 0.016f, 1, 4, 1, 3);
+        assert(tracker.ActiveBanner() == nullptr);
+        assert(tracker.queue.empty());
+        assert(tracker.session.missionsCompleted == 0);
+
+        // Slot switch re-primes silently with ZERO spurious banners
+        SaveState slot1Save = msSave;
+        slot1Save.slotIndex = 1;
+        slot1Save.finished.insert("US_02_04_BRIDGE_BUILDING_TSK");
+        tracker.Update(slot1Save, &pedro, msGs, strings, 0.016f, 1, 4, 1, 3);
+        assert(tracker.ActiveBanner() == nullptr);
+        assert(tracker.queue.empty());
+
+        // Realistic truck travel accumulates (+12m, +18m = 30m), while 500m teleport is ignored!
+        msGs.position = {112.0f, 10.0f, 100.0f};
+        tracker.Update(slot1Save, &pedro, msGs, strings, 0.2f, 1, 4, 1, 3);
+        msGs.position = {112.0f, 10.0f, 118.0f};
+        tracker.Update(slot1Save, &pedro, msGs, strings, 0.2f, 1, 4, 1, 3);
+        msGs.position = {612.0f, 10.0f, 118.0f};  // 500m garage recovery jump -> ignored!
+        tracker.Update(slot1Save, &pedro, msGs, strings, 0.2f, 1, 4, 1, 3);
+        assert(std::fabs(tracker.session.distanceDrivenMeters - 30.0f) < 0.5f);
+
+        // Trigger ALL 4 live milestone deltas in one save tick:
+        SaveState deltaSave = slot1Save;
+        deltaSave.finished.insert("US_02_04_MATERIAL_DELIVERYING_TSK");      // MissionComplete
+        deltaSave.active[0].cargos[0].cur = 2;                               // +1 CargoDelivered
+        deltaSave.discoveredWatchpoints["level_us_02_04_new"].insert("WP_02");  // WatchpointFound
+        deltaSave.collectedUpgrades["level_us_02_04_new"].insert("UPG_02");     // UpgradeFound
+        tracker.Update(deltaSave, &pedro, msGs, strings, 0.016f, 2, 4, 2, 3);
+
+        assert(tracker.session.missionsCompleted == 1);
+        assert(tracker.session.cargoUnitsDelivered == 1);
+        assert(tracker.session.watchpointsFound == 1);
+        assert(tracker.session.upgradesFound == 1);
+        assert(tracker.ActiveBanner() != nullptr);
+        assert(tracker.ActiveBanner()->kind == MilestoneKind::MissionComplete);
+        assert(!tracker.ActiveBanner()->headline.empty());
+        assert(tracker.queue.size() == 4);
+
+        // Drain FIFO queue in order: MissionComplete -> CargoDelivered -> WatchpointFound -> UpgradeFound
+        std::vector<MilestoneKind> playedKinds;
+        playedKinds.push_back(tracker.ActiveBanner()->kind);
+        for (int step = 0; step < 120 && tracker.ActiveBanner() != nullptr; ++step) {
+            const MilestoneKind prevK = tracker.ActiveBanner()->kind;
+            tracker.Update(deltaSave, &pedro, msGs, strings, 0.25f, 2, 4, 2, 3);
+            if (tracker.ActiveBanner() != nullptr && tracker.ActiveBanner()->kind != prevK) {
+                playedKinds.push_back(tracker.ActiveBanner()->kind);
+            }
+        }
+        assert(tracker.ActiveBanner() == nullptr);
+        assert(playedKinds.size() == 4);
+        assert(playedKinds[0] == MilestoneKind::MissionComplete);
+        assert(playedKinds[1] == MilestoneKind::CargoDelivered);
+        assert(playedKinds[2] == MilestoneKind::WatchpointFound);
+        assert(playedKinds[3] == MilestoneKind::UpgradeFound);
+
+        // --- 21d. Live 1920x1080 native DrawOverlay() ImGui draw-list & performance verification
+        io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        ApplyUiTheme();
+        UiFonts uiFonts{fontReg, fontReg, fontReg};
+
+        Config hudCfg;
+        hudCfg.minimapEnabled = true;
+        hudCfg.showMinimapHud = true;
+        hudCfg.showInstruments = true;
+        hudCfg.showStatus = true;
+        hudCfg.showQuestPanel = true;
+        hudCfg.showNearbyNeeds = true;
+        hudCfg.showLogisticsBoard = false;
+
+        GameState hudGs;
+        hudGs.valid = true;
+        hudGs.levelId = "level_us_02_04_new";
+        hudGs.position = {-365.0f, 12.0f, -111.0f};
+        hudGs.forward = {0.8f, 0.0f, 0.6f};
+        hudGs.speedKmh = 26.0f;
+        hudGs.fuelValid = true;
+        hudGs.fuelCur = 180.0f;
+        hudGs.fuelMax = 300.0f;
+        hudGs.fuelRateLpm = 8.4f;
+        hudGs.fuelRangeKm = 18.5f;
+        hudGs.rollDeg = 1.5f;
+        hudGs.pitchDeg = 2.0f;
+
+        RoutePlannerState hudPlan;
+        hudPlan.levelId = pedro.id;
+
+        auto pedroGridShared = std::make_shared<RoadNavGrid>();
+        assert(pedroGridShared->LoadFromFile((dataDir / "roads" / "level_us_02_04_new.rnav").string()));
+        pedro.roadGrid = pedroGridShared;
+        MapLogistics hudLogi = BuildMapLogistics(pedro, hudGs, msSave, hudCfg, strings, {}, &hudPlan);
+
+        // Populate a 3-stop route with a sharp turn 65m ahead so PaceCountdown + MultiStopPips render!
+        hudLogi.route.active = true;
+        hudLogi.route.activeStopIndex = 1;
+        hudLogi.route.stops.clear();
+        {
+            RouteStop st0;
+            st0.stepNumber = 1;
+            st0.kind = RouteStopKind::Pickup;
+            st0.zoneId = "US_02_04_STOCK_LOADING";
+            st0.zoneName = "Stock Loading";
+            st0.x = -360.0f;
+            st0.z = -110.0f;
+            st0.completed = true;
+            st0.headline = "PICK UP @ Stock Loading";
+
+            RouteStop st1;
+            st1.stepNumber = 2;
+            st1.kind = RouteStopKind::Dropoff;
+            st1.zoneId = "US_02_04_FACTORY";
+            st1.zoneName = "Factory";
+            st1.x = 324.8f;
+            st1.z = -175.1f;
+            st1.distFromPlayer = 420.0f;
+            st1.roadRouted = true;
+            st1.headline = "DELIVER @ Factory";
+            st1.legPoints = {
+                {-365.0f, -111.0f}, {-313.0f, -72.0f}, {-280.0f, -145.0f}, {324.8f, -175.1f}};
+
+            RouteStop st2;
+            st2.stepNumber = 3;
+            st2.kind = RouteStopKind::Visit;
+            st2.zoneId = "US_02_04_FUEL";
+            st2.zoneName = "Fuel Station";
+            st2.x = 120.0f;
+            st2.z = 80.0f;
+            st2.distFromPlayer = 650.0f;
+            st2.headline = "VISIT @ Fuel Station";
+
+            hudLogi.route.stops = {st0, st1, st2};
+        }
+
+        struct DrawMetrics {
+            int totalVtx = 0;
+            int rightEdgeVtx = 0;
+            bool allFinite = true;
+        };
+        auto renderFrame = [&](const GameState& g, const SaveState& s, const Config& c) -> DrawMetrics {
+            ImGui::NewFrame();
+            OverlayFeedback fbOut;
+            DrawOverlay(g, s, c, &pedro, kMapId, strings, uiFonts, {}, &hudPlan, &fbOut, nullptr,
+                        &worldVehicles["level_us_02_04_new"], &hudLogi, 0, 0, 0);
+            ImGui::Render();
+            const ImDrawData* dd = ImGui::GetDrawData();
+            DrawMetrics m;
+            for (int li = 0; li < dd->CmdListsCount; ++li) {
+                const ImDrawList* cl = dd->CmdLists[li];
+                m.totalVtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y)) m.allFinite = false;
+                    if (p.x >= 1860.0f && p.y >= 100.0f && p.y <= 980.0f) ++m.rightEdgeVtx;
+                }
+            }
+            return m;
+        };
+
+        // Baseline level frame (primes tracker + ETA)
+        DrawMetrics mLevel = renderFrame(hudGs, msSave, hudCfg);
+        assert(mLevel.allFinite && mLevel.totalVtx > 200);
+
+        // Tipping hard RIGHT (+26 deg roll) + live Mission Complete celebration ribbon!
+        GameState tipGs = hudGs;
+        tipGs.rollDeg = 26.0f;
+        tipGs.rollRateDegPerSec = 6.0f;
+        tipGs.pitchDeg = 14.0f;
+        SaveState celSave = msSave;
+        celSave.finished.insert("US_02_04_MATERIAL_DELIVERYING_TSK");
+        DrawMetrics mWow = renderFrame(tipGs, celSave, hudCfg);
+        assert(mWow.allFinite);
+        assert(mWow.totalVtx > mLevel.totalVtx + 60);        // Halo + celebration ribbon vertices added
+        assert(mWow.rightEdgeVtx > mLevel.rightEdgeVtx);     // Directional right-edge halo rendered!
+
+        // F12 Board open with live SESSION haul ledger in footer
+        Config boardCfg = hudCfg;
+        boardCfg.showLogisticsBoard = true;
+        DrawMetrics mBoard = renderFrame(tipGs, celSave, boardCfg);
+        assert(mBoard.allFinite && mBoard.totalVtx > 400);
+
+        // 60-frame live DrawOverlay() CPU latency check
+        const auto tHud0 = std::chrono::steady_clock::now();
+        for (int f = 0; f < 60; ++f) {
+            DrawMetrics mf = renderFrame(tipGs, celSave, hudCfg);
+            assert(mf.allFinite);
+        }
+        const auto tHud1 = std::chrono::steady_clock::now();
+        const double hudUsPerFrame =
+            std::chrono::duration<double, std::micro>(tHud1 - tHud0).count() / 60.0;
+        assert(hudUsPerFrame < 5000.0);  // Well under 5ms (typically ~100-350 us/frame)
+
+        std::cout << "[PASS] C++20 WOW UX Trio (P1 TipEdgeHalo + 2-Axis Attitude Bubble, P2 "
+                     "PaceCountdown + Stall-Proof ETA + MultiStopPips, P3 Milestone Celebration "
+                     "Ribbon + Session Haul Ledger) verified (vtx: level="
+                  << mLevel.totalVtx << " -> wow=" << mWow.totalVtx
+                  << ", rightEdgeVtx: " << mLevel.rightEdgeVtx << " -> " << mWow.rightEdgeVtx
+                  << ", DrawOverlay=" << static_cast<int>(hudUsPerFrame) << " us/frame)\n";
     }
 
     ImGui::DestroyContext();
