@@ -71,6 +71,7 @@ struct TrackedCargoRow {
     bool completed = false;
     bool hasLocalSource = false;
     bool sourceIsCraft = false;
+    bool sourceIsWorldCargo = false;
     std::string craftRecipeHint;
     std::vector<ZoneCargo> craftInputs;
     int craftOutCount = 1;
@@ -85,6 +86,7 @@ struct TrackedCargoRow {
     std::string remoteMapName;
     std::string remoteZoneName;
     bool hasGateway = false;
+    std::string gatewayZoneId;
     std::string gatewayZoneName;
     float gatewayX = 0.0f;
     float gatewayZ = 0.0f;
@@ -397,6 +399,8 @@ struct RouteStop {
     int onTruckLooseUnits = 0;
     bool completedByManual = false;
     bool isCraft = false;
+    bool isGateway = false;
+    bool isWorldCargo = false;
     std::string craftRecipeHint;
     std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
     std::vector<RouteStopItem> items;

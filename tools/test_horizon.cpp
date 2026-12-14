@@ -4701,6 +4701,282 @@ int main(int argc, char** argv) {
                       << ", boardVtx=" << boardVtx << ", DrawOverlay=" << static_cast<int>(usPerFrame)
                       << " us/frame, PNG=/tmp/hud_motion_drive.png & /tmp/hud_motion_board.png)\n";
         }
+
+        // 34. Regression Suite: Island Lake (Lumber Mill Revival) Loose World Cargo + Gateway Routing
+        //     Reproduces exact user bug: tracking US_01_03_LUMBER_MILL_REACTIVATION_OBJ Stage 2/2
+        //     (Concrete Blocks 0/2, Metal Planks 1/1 done) parked 22m from Broken Lumber Mill with
+        //     an empty 2-slot truck. Previously routed directly to "DELIVER Broken Lumber Mill 0/2".
+        {
+            LevelInfo islandLake, smithvilleDam;
+            assert(LoadLevel(dataDir, "level_us_01_03", islandLake));
+            assert(LoadLevel(dataDir, "level_us_01_02", smithvilleDam));
+            {
+                auto ilGrid = std::make_shared<RoadNavGrid>();
+                assert(ilGrid->LoadFromFile((dataDir / "roads" / "level_us_01_03.rnav").string()));
+                islandLake.roadGrid = ilGrid;
+            }
+
+            int ilw = 0, ilh = 0, ilch = 0;
+            unsigned char* ilpx = stbi_load((dataDir / islandLake.image).c_str(), &ilw, &ilh, &ilch, 4);
+            assert(ilpx != nullptr);
+            ImageRGBA islandMapImg{
+                ilw, ilh, std::vector<uint8_t>(ilpx, ilpx + static_cast<size_t>(ilw) * ilh * 4)};
+            stbi_image_free(ilpx);
+            constexpr ImTextureID kIslandMapId = 3;
+
+            const auto& ilVehicles = worldVehicles["level_us_01_03"];
+            std::vector<LevelInfo> ilSibs = {smithvilleDam};
+
+            GameState ilGs;
+            ilGs.initialized = true;
+            ilGs.buildOk = true;
+            ilGs.valid = true;
+            ilGs.levelId = "level_us_01_03";
+            // Parked 22m west of Broken Lumber Mill (482.855, -353.24), facing east
+            ilGs.position = {460.855f, 10.0f, -353.24f};
+            ilGs.forward = {1.0f, 0.0f, 0.0f};
+            ilGs.speedKmh = 0.0f;
+            ilGs.fuelValid = true;
+            ilGs.fuelCur = 199.0f;
+            ilGs.fuelMax = 360.0f;
+
+            SaveState baseSave;
+            baseSave.valid = true;
+            baseSave.fromLiveMemory = true;
+            baseSave.tracked = "US_01_03_LUMBER_MILL_REACTIVATION_OBJ";
+            baseSave.trackedMap = "level_us_01_03";
+            baseSave.trackedMaps.insert("level_us_01_03");
+            baseSave.trackedZones = {"US_01_03_LUMBER_MILL_REACTIVATION"};
+            baseSave.discovered.insert("US_01_03_LUMBER_MILL_REACTIVATION_OBJ");
+            // Stage 0 complete, Stage 1 active with Metal Planks 1/1 delivered, Concrete Blocks 0/2
+            ObjectiveState obj;
+            obj.id = "US_01_03_LUMBER_MILL_REACTIVATION_OBJ";
+            obj.map = "level_us_01_03";
+            obj.activeMaps.insert("level_us_01_03");
+            obj.stageIndex = 1;
+            obj.zones = {"US_01_03_LUMBER_MILL_REACTIVATION"};
+            obj.cargos = {
+                CargoNeed{"level_us_01_03", "US_01_03_LUMBER_MILL_REACTIVATION",
+                          "CargoConcreteBlocks", 0, 2, 0},
+                CargoNeed{"level_us_01_03", "US_01_03_LUMBER_MILL_REACTIVATION",
+                          "CargoMetalPlanks", 1, 1, 0},
+            };
+            baseSave.active.push_back(obj);
+            baseSave.totalCarriedUnits = 0;
+            baseSave.truckCargoCapacity = 2;
+            baseSave.cargoCapacityValid = true;
+            baseSave.cargoTelemetryValid = true;
+            baseSave.worldCargoPositionsValid = true;
+
+            Config ilCfg = hudCfg;
+            ilCfg.circularMinimap = false;  // Rectangular full-map tactical view like user screenshot
+            ilCfg.minimapZoomStep = 2;      // Full-map tactical view
+            ilCfg.showLogisticsBoard = false;
+
+            auto renderIslandHud = [&](const MapLogistics& logi, const SaveState& sv,
+                                       const Config& cfg, const RoutePlannerState& pl,
+                                       const char* pngPath) {
+                HudRuntimeState st;
+                RoutePlannerState plMut = pl;
+                io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+                io.DeltaTime = 1.0f / 60.0f;
+                OverlayFrame f;
+                f.gs = &ilGs;
+                f.save = &sv;
+                f.cfg = &cfg;
+                f.level = &islandLake;
+                f.mapTex = kIslandMapId;
+                f.strings = &strings;
+                f.fonts = &uiFonts;
+                f.planner = &plMut;
+                f.worldVehicles = &ilVehicles;
+                f.precomputedLogi = &logi;
+                f.state = &st;
+                for (int fr = 0; fr < 4; ++fr) {
+                    ImGui::NewFrame();
+                    if (fr == 3) {
+                        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+                        bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                                    IM_COL32(22, 28, 36, 255),
+                                                    IM_COL32(18, 22, 28, 255),
+                                                    IM_COL32(34, 38, 34, 255),
+                                                    IM_COL32(28, 32, 30, 255));
+                    }
+                    DrawOverlay(f);
+                    ImGui::Render();
+                }
+                ImageRGBA outImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                Rasterize(ImGui::GetDrawData(), outImg,
+                          {{kFontId, &fontImg}, {kIslandMapId, &islandMapImg}});
+                assert(stbi_write_png(pngPath, outImg.w, outImg.h, 4, outImg.px.data(),
+                                      outImg.w * 4) != 0);
+            };
+
+            RoutePlannerState basePl;
+            basePl.levelId = "level_us_01_03";
+            basePl.autoBundle = false;
+            basePl.slotBudget = 2;
+
+            // Test A: 2 loose Concrete Blocks sitting on Island Lake's sideboard semi-trailer bed
+            {
+                SaveState sv = baseSave;
+                sv.worldCargoPositions["CargoConcreteBlocks"] = {
+                    Vec3{134.53f, 1.2f, -273.65f},
+                    Vec3{137.40f, 1.2f, -273.10f},
+                };
+                const MapLogistics logi = BuildMapLogistics(
+                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                assert(logi.tracked.hasTracked);
+                assert(logi.tracked.cargoRows.size() == 2);
+                const auto* row = &logi.tracked.cargoRows[0];
+                for (const auto& r : logi.tracked.cargoRows) {
+                    if (r.cargoId == "CargoConcreteBlocks") row = &r;
+                }
+                assert(row->cargoId == "CargoConcreteBlocks");
+                assert(!row->completed);
+                assert(row->hasLocalSource);
+                assert(row->sourceIsWorldCargo);
+                assert(row->sourceStock == 2);
+                assert(row->sourceZoneName.find("Loose Cargo") != std::string::npos);
+
+                // Route must start with PICKUP @ Loose Cargo, then DELIVER @ Broken Lumber Mill
+                assert(logi.route.stops.size() >= 2);
+                const auto& st0 = logi.route.stops[0];
+                const auto& st1 = logi.route.stops[1];
+                assert(st0.kind == RouteStopKind::Pickup);
+                assert(st0.isWorldCargo);
+                assert(!st0.isGateway);
+                assert(std::hypot(st0.x - 135.96f, st0.z - (-273.37f)) < 5.0f);
+                assert(st0.items.size() == 1 && st0.items[0].cargoId == "CargoConcreteBlocks" &&
+                       st0.items[0].count == 2);
+                assert(st1.kind == RouteStopKind::Dropoff);
+                assert(st1.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
+                assert(st1.items.size() == 1 && st1.items[0].count == 2);
+                assert(logi.route.reloadNeeded.empty());
+
+                renderIslandHud(logi, sv, ilCfg, basePl, "/tmp/island_lake_loose_cargo.png");
+
+                // Once player picks up both blocks onto truck, Stop 1 flips immediately to DELIVER
+                SaveState svLoaded = baseSave;
+                svLoaded.carriedCargos["CargoConcreteBlocks"].cargoId = "CargoConcreteBlocks";
+                svLoaded.carriedCargos["CargoConcreteBlocks"].packedCount = 2;
+                svLoaded.totalCarriedUnits = 2;
+                const MapLogistics logiLoaded = BuildMapLogistics(
+                    islandLake, ilGs, svLoaded, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                assert(!logiLoaded.route.stops.empty());
+                assert(logiLoaded.route.stops[0].kind == RouteStopKind::Dropoff);
+                assert(logiLoaded.route.stops[0].zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
+                assert(logiLoaded.route.stops[0].items.size() == 1 &&
+                       logiLoaded.route.stops[0].items[0].count == 2);
+            }
+
+            // Test B: Partial loose cargo (only 1 Concrete Block loose on map, 2 needed)
+            {
+                SaveState sv = baseSave;
+                sv.worldCargoPositions["CargoConcreteBlocks"] = {
+                    Vec3{134.53f, 1.2f, -273.65f},
+                };
+                const MapLogistics logi = BuildMapLogistics(
+                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                const TrackedCargoRow* cbRow = nullptr;
+                for (const auto& r : logi.tracked.cargoRows) {
+                    if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
+                }
+                assert(cbRow != nullptr);
+                assert(cbRow->sourceIsWorldCargo);
+                assert(cbRow->sourceStock == 1);
+                assert(cbRow->hasGateway);
+                assert(logi.route.stops.size() >= 2);
+                assert(logi.route.stops[0].kind == RouteStopKind::Pickup &&
+                       logi.route.stops[0].isWorldCargo && logi.route.stops[0].items[0].count == 1);
+                assert(logi.route.stops[1].kind == RouteStopKind::Dropoff &&
+                       logi.route.stops[1].zoneId == "US_01_03_LUMBER_MILL_REACTIVATION" &&
+                       logi.route.stops[1].items[0].count == 1);
+                assert(logi.route.reloadNeeded.size() == 1);
+                assert(logi.route.reloadNeeded[0].cargoName.find("Concrete") != std::string::npos &&
+                       logi.route.reloadNeeded[0].count == 1);
+            }
+
+            // Test C: No loose world cargo + empty truck + autoBundle ON -> GATEWAY -> Smithville Dam
+            {
+                RoutePlannerState gwPl = basePl;
+                gwPl.autoBundle = true;
+                const MapLogistics logi = BuildMapLogistics(
+                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &gwPl, &ilVehicles);
+                const TrackedCargoRow* cbRow = nullptr;
+                for (const auto& r : logi.tracked.cargoRows) {
+                    if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
+                }
+                assert(cbRow != nullptr);
+                assert(!cbRow->hasLocalSource);
+                assert(cbRow->hasGateway);
+                assert(cbRow->remoteMapName.find("Smithville") != std::string::npos);
+
+                int gwIdx = -1, dropIdx = -1;
+                for (int i = 0; i < static_cast<int>(logi.route.stops.size()); ++i) {
+                    const auto& st = logi.route.stops[i];
+                    if (st.isGateway && st.kind == RouteStopKind::Pickup &&
+                        st.zoneId.find("MAP_TRANSITION_01_02A") != std::string::npos) {
+                        gwIdx = i;
+                    }
+                    if (st.kind == RouteStopKind::Dropoff &&
+                        st.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION") {
+                        dropIdx = i;
+                    }
+                }
+                assert(gwIdx >= 0 && dropIdx >= 0 && gwIdx < dropIdx);
+                // Active stop must NEVER be DELIVER Broken Lumber Mill when truck is empty!
+                assert(!logi.route.stops.empty() && logi.route.activeStopIndex >= 0);
+                const auto& activeSt = logi.route.stops[logi.route.activeStopIndex];
+                assert(!(activeSt.kind == RouteStopKind::Dropoff &&
+                         activeSt.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION"));
+
+                // Also render pure tracked (autoBundle=false) so GATEWAY is Stop #1 clearly visible
+                const MapLogistics logiGwOnly = BuildMapLogistics(
+                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                assert(logiGwOnly.route.stops.size() >= 2);
+                assert(logiGwOnly.route.stops[0].isGateway &&
+                       logiGwOnly.route.stops[0].kind == RouteStopKind::Pickup);
+                assert(logiGwOnly.route.stops[1].kind == RouteStopKind::Dropoff &&
+                       logiGwOnly.route.stops[1].zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
+                renderIslandHud(logiGwOnly, baseSave, ilCfg, basePl, "/tmp/island_lake_gateway.png");
+            }
+
+            // Test D: Partial onboard cargo (1 packed Concrete Block) + no local source -> DELIVER x1 first
+            {
+                SaveState sv = baseSave;
+                sv.carriedCargos["CargoConcreteBlocks"].cargoId = "CargoConcreteBlocks";
+                sv.carriedCargos["CargoConcreteBlocks"].packedCount = 1;
+                sv.totalCarriedUnits = 1;
+                const MapLogistics logi = BuildMapLogistics(
+                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                assert(!logi.route.stops.empty());
+                assert(logi.route.stops[0].kind == RouteStopKind::Dropoff);
+                assert(logi.route.stops[0].zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
+                assert(logi.route.stops[0].items.size() == 1 &&
+                       logi.route.stops[0].items[0].count == 1);
+                assert(!logi.route.stops[0].isGateway);
+                assert(logi.route.reloadNeeded.size() == 1 &&
+                       logi.route.reloadNeeded[0].count == 1);
+            }
+
+            // Test E: Empty truck, no loose cargo, no sibling maps -> suppress bogus bare DELIVER
+            {
+                std::vector<LevelInfo> noSibs;
+                const MapLogistics logi = BuildMapLogistics(
+                    islandLake, ilGs, baseSave, ilCfg, strings, noSibs, &basePl, &ilVehicles);
+                for (const auto& st : logi.route.stops) {
+                    assert(!(st.kind == RouteStopKind::Dropoff &&
+                             st.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION"));
+                }
+                assert(!logi.route.reloadNeeded.empty());
+                assert(logi.route.reloadNeeded[0].cargoName.find("Concrete") != std::string::npos &&
+                       logi.route.reloadNeeded[0].count == 2);
+            }
+
+            std::cout << "[PASS] Suite 34: Island Lake Lumber Mill Revival loose world cargo + gateway routing verified "
+                         "(PNG=/tmp/island_lake_loose_cargo.png & /tmp/island_lake_gateway.png)\n";
+        }
     }
 
     ImGui::DestroyContext();

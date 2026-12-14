@@ -1120,6 +1120,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
     }
 
     auto routeStopColor = [](const RouteStop& st) -> ImU32 {
+        if (st.isGateway) return kColCyan;
         if (st.isCraft) return kColViolet;
         switch (st.kind) {
             case RouteStopKind::Pickup: return kColEmerald;
@@ -1750,15 +1751,17 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             dl->AddText(fSmall, nsz, ImVec2(p.x - ts.x * 0.5f, p.y - ts.y * 0.5f), col, numBuf);
 
             if (cfg.showMinimapLabels && (isNext || i == firstIdx + 1 || isFullMap)) {
-                const char* verb = st.isCraft
-                                       ? "CRAFT "
-                                       : (st.kind == RouteStopKind::Pickup
-                                              ? "PICKUP "
-                                              : (st.kind == RouteStopKind::Dropoff
-                                                     ? "DROP "
-                                                     : (st.kind == RouteStopKind::Accept
-                                                            ? "ACCEPT "
-                                                            : "VISIT ")));
+                const char* verb = st.isGateway
+                                       ? "GATEWAY "
+                                       : (st.isCraft
+                                              ? "CRAFT "
+                                              : (st.kind == RouteStopKind::Pickup
+                                                     ? "PICKUP "
+                                                     : (st.kind == RouteStopKind::Dropoff
+                                                            ? "DROP "
+                                                            : (st.kind == RouteStopKind::Accept
+                                                                   ? "ACCEPT "
+                                                                   : "VISIT "))));
                 labels.push_back(MicroLabel{
                     p, std::to_string(st.stepNumber) + ". " + verb + Shorten(st.zoneName, 14), col,
                     isNext ? 112 : 98});
@@ -2259,6 +2262,7 @@ ImU32 StopKindColor(RouteStopKind kind) {
 }
 
 ImU32 StopKindColor(const RouteStop& st) {
+    if (st.isGateway) return kColCyan;
     if (st.isCraft) return kColViolet;
     return StopKindColor(st.kind);
 }
@@ -2274,6 +2278,7 @@ const char* StopKindVerb(RouteStopKind kind) {
 }
 
 const char* StopKindVerb(const RouteStop& st) {
+    if (st.isGateway) return "GATEWAY";
     if (st.isCraft) return st.completed ? "CRAFTED" : "CRAFT";
     return StopKindVerb(st.kind);
 }
