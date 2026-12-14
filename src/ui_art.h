@@ -2,6 +2,7 @@
 // Visual cargo sprites, rally turn geometry, curved gauges, and frosted surface helpers.
 #pragma once
 
+#include "hud_motion.h"
 #include "imgui.h"
 #include "logistics.h"
 #include "types.h"
@@ -1255,7 +1256,8 @@ inline void DrawAttitudeBubble(ImDrawList* dl, const ImVec2& center, float radiu
 // Compact multi-stop route progress pips (completed = solid emerald, active = pulsing diamond,
 // upcoming = muted ring) rendered cleanly on the Co-Driver Cue.
 inline float DrawMultiStopPips(ImDrawList* dl, const ImVec2& rightAnchor, int totalStops,
-                               int activeIndex, ImU32 doneCol, ImU32 activeCol) {
+                               int activeIndex, ImU32 doneCol, ImU32 activeCol,
+                               float pulseScale = 1.0f) {
     if (!dl || totalStops < 2) return 0.0f;
     const int shown = std::min(totalStops, 6);
     const float step = 9.5f;
@@ -1267,7 +1269,7 @@ inline float DrawMultiStopPips(ImDrawList* dl, const ImVec2& rightAnchor, int to
         if (i < activeIndex) {
             dl->AddCircleFilled(ImVec2(px, y), 2.8f, doneCol, 10);
         } else if (i == activeIndex) {
-            const float r = 4.0f;
+            const float r = 4.0f * std::clamp(pulseScale, 0.80f, 1.45f);
             const ImVec2 d[4] = {ImVec2(px, y - r), ImVec2(px + r, y), ImVec2(px, y + r),
                                  ImVec2(px - r, y)};
             dl->AddConvexPolyFilled(d, 4, activeCol);
@@ -1276,6 +1278,204 @@ inline float DrawMultiStopPips(ImDrawList* dl, const ImVec2& rightAnchor, int to
         }
     }
     return totalW;
+}
+
+inline float MeasureOdometerDigitAdvance(ImFont* font, float fontSize) {
+    if (!font || fontSize <= 0.0f) return 0.0f;
+    float maxW = 0.0f;
+    for (char ch = '0'; ch <= '9'; ++ch) {
+        const char buf[2] = {ch, '\0'};
+        const float w = font->CalcTextSizeA(fontSize, 40.0f, 0.0f, buf, buf + 1).x;
+        if (w > maxW) maxW = w;
+    }
+    return maxW;
+}
+
+// Stable tabular width for numeric telemetry (prevents horizontal badge jitter as digits roll).
+inline float MeasureOdometerTextWidth(ImFont* font, float fontSize, const char* text) {
+    if (!font || !text || !*text || fontSize <= 0.0f) return 0.0f;
+    const float digitW = MeasureOdometerDigitAdvance(font, fontSize);
+    float totalW = 0.0f;
+    const char* p = text;
+    while (*p != '\0') {
+        if (*p >= '0' && *p <= '9') {
+            totalW += digitW;
+            ++p;
+        } else {
+            const char* runStart = p;
+            while (*p != '\0' && !(*p >= '0' && *p <= '9')) {
+                ++p;
+            }
+            totalW += font->CalcTextSizeA(fontSize, 400.0f, 0.0f, runStart, p).x;
+        }
+    }
+    return totalW;
+}
+
+// Zero-allocation clipped rolling digit wheel (from AffectUI NumberTicker).
+// Draws settled runs cleanly and animates transitioning digits vertically inside per-digit clips.
+inline void DrawOdometerText(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& pos,
+                             ImU32 col, const char* text, const hud_motion::OdometerState& odo,
+                             bool withShadow = false) {
+    if (!dl || !font || !text || !*text || fontSize <= 0.0f) return;
+
+    const float digitW = MeasureOdometerDigitAdvance(font, fontSize);
+    size_t totalDigits = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p >= '0' && *p <= '9') ++totalDigits;
+    }
+
+    const float colAlpha = static_cast<float>((col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+    const ImU32 shadowBase = IM_COL32(0, 0, 0, 170);
+    const float dispY = ImGui::GetIO().DisplaySize.y;
+    const float maxSafeY = (dispY > 32.0f) ? (dispY - fontSize - 1.5f) : 10000.0f;
+    const float travel = std::min(fontSize * 0.52f, 9.5f);
+
+    float cx = pos.x;
+    size_t digitIdx = 0;
+    const char* p = text;
+    while (*p != '\0') {
+        if (*p >= '0' && *p <= '9') {
+            const int rtlSlot = static_cast<int>(totalDigits - 1 - digitIdx);
+            ++digitIdx;
+
+            bool rolling = false;
+            hud_motion::OdometerState::DigitCell cell{};
+            if (rtlSlot >= 0 && static_cast<size_t>(rtlSlot) < odo.digitCount &&
+                static_cast<size_t>(rtlSlot) < hud_motion::OdometerState::kMaxDigits) {
+                cell = odo.digits[rtlSlot];
+                rolling = (cell.progress < 0.999f);
+            }
+
+            if (!rolling) {
+                const char buf[2] = {*p, '\0'};
+                const float gw = font->CalcTextSizeA(fontSize, 40.0f, 0.0f, buf, buf + 1).x;
+                const float gx = cx + (digitW - gw) * 0.5f;
+                if (withShadow) {
+                    dl->AddText(font, fontSize, ImVec2(gx + 1.0f, pos.y + 1.0f),
+                                ScaleAlpha(shadowBase, colAlpha), buf, buf + 1);
+                }
+                dl->AddText(font, fontSize, ImVec2(gx, pos.y), col, buf, buf + 1);
+            } else {
+                const float ease = hud_motion::EaseOutQuart(cell.progress);
+                const float dir = (cell.dir < 0) ? -1.0f : 1.0f;
+                const ImVec2 cmin(cx - 1.0f, std::max(0.0f, pos.y - 1.0f));
+                const ImVec2 cmax(cx + digitW + 1.0f, std::min(dispY > 0.0f ? dispY : 10000.0f,
+                                                               pos.y + fontSize + 1.0f));
+                dl->PushClipRect(cmin, cmax, true);
+
+                if (cell.prevChar >= '0' && cell.prevChar <= '9' && ease < 0.96f) {
+                    const char prevBuf[2] = {cell.prevChar, '\0'};
+                    const float pw =
+                        font->CalcTextSizeA(fontSize, 40.0f, 0.0f, prevBuf, prevBuf + 1).x;
+                    const float px = cx + (digitW - pw) * 0.5f;
+                    const float py = std::clamp(pos.y - dir * ease * travel, 0.0f, maxSafeY);
+                    const float pa = 1.0f - ease;
+                    if (withShadow) {
+                        dl->AddText(font, fontSize, ImVec2(px + 1.0f, py + 1.0f),
+                                    ScaleAlpha(shadowBase, colAlpha * pa), prevBuf, prevBuf + 1);
+                    }
+                    dl->AddText(font, fontSize, ImVec2(px, py), ScaleAlpha(col, pa), prevBuf,
+                                prevBuf + 1);
+                }
+                if (ease > 0.04f) {
+                    const char curBuf[2] = {cell.curChar, '\0'};
+                    const float cw =
+                        font->CalcTextSizeA(fontSize, 40.0f, 0.0f, curBuf, curBuf + 1).x;
+                    const float gx = cx + (digitW - cw) * 0.5f;
+                    const float gy =
+                        std::clamp(pos.y + dir * (1.0f - ease) * travel, 0.0f, maxSafeY);
+                    if (withShadow) {
+                        dl->AddText(font, fontSize, ImVec2(gx + 1.0f, gy + 1.0f),
+                                    ScaleAlpha(shadowBase, colAlpha * ease), curBuf, curBuf + 1);
+                    }
+                    dl->AddText(font, fontSize, ImVec2(gx, gy), ScaleAlpha(col, ease), curBuf,
+                                curBuf + 1);
+                }
+
+                dl->PopClipRect();
+            }
+            cx += digitW;
+            ++p;
+        } else {
+            const char* runStart = p;
+            while (*p != '\0' && !(*p >= '0' && *p <= '9')) {
+                ++p;
+            }
+            const float rw = font->CalcTextSizeA(fontSize, 400.0f, 0.0f, runStart, p).x;
+            if (withShadow) {
+                dl->AddText(font, fontSize, ImVec2(cx + 1.0f, pos.y + 1.0f),
+                            ScaleAlpha(shadowBase, colAlpha), runStart, p);
+            }
+            dl->AddText(font, fontSize, ImVec2(cx, pos.y), col, runStart, p);
+            cx += rw;
+        }
+    }
+}
+
+// Angled 3-band metallic glint sweeping cleanly inside a clipped panel bounds [pmin, pmax].
+inline void DrawShimmerSweep(ImDrawList* dl, const ImVec2& pmin, const ImVec2& pmax, float t,
+                             ImU32 col, float peakAlpha = 0.22f) {
+    if (!dl || t <= 0.0f || t >= 1.0f) return;
+    const float w = pmax.x - pmin.x;
+    const float h = pmax.y - pmin.y;
+    if (w <= 8.0f || h <= 4.0f) return;
+
+    const float env = std::sin(std::clamp(t, 0.0f, 1.0f) * kPi);
+    const float aBase = std::clamp(peakAlpha * env, 0.0f, 0.85f);
+    if (aBase <= 0.005f) return;
+
+    const float minX = pmin.x + 2.0f;
+    const float maxX = pmax.x - 2.0f;
+    if (maxX <= minX) return;
+
+    const float skew = std::min(22.0f, h * 0.45f);
+    const float cx = (pmin.x + 12.0f) + std::max(0.0f, w - 24.0f) * t;
+
+    dl->PushClipRect(pmin, pmax, true);
+    auto drawBand = [&](float halfW, float weight) {
+        const float b0x = std::clamp(cx - halfW - skew * 0.5f, minX, maxX);
+        const float t0x = std::clamp(cx - halfW + skew * 0.5f, minX, maxX);
+        const float t1x = std::clamp(cx + halfW + skew * 0.5f, minX, maxX);
+        const float b1x = std::clamp(cx + halfW - skew * 0.5f, minX, maxX);
+        const ImVec2 quad[4] = {
+            ImVec2(b0x, pmax.y),
+            ImVec2(t0x, pmin.y),
+            ImVec2(t1x, pmin.y),
+            ImVec2(b1x, pmax.y),
+        };
+        dl->AddConvexPolyFilled(quad, 4, ScaleAlpha(col, aBase * weight));
+    };
+    drawBand(28.0f, 0.35f);
+    drawBand(14.0f, 0.68f);
+    drawBand(5.5f, 1.00f);
+    dl->PopClipRect();
+}
+
+// Expanding concentric radar lock-on ring + 4 inward cardinal ticks around active route Stop #1.
+inline void DrawStopLockRipple(ImDrawList* dl, const ImVec2& center, float baseRadius, float t,
+                               ImU32 col, const ImVec2& displaySize) {
+    if (!dl || t <= 0.0f || t >= 1.0f || baseRadius < 4.0f) return;
+    const float e = hud_motion::EaseOutCubic(t);
+    const float fade = (1.0f - t) * (1.0f - t);
+    if (fade <= 0.01f) return;
+
+    const float r = baseRadius + 2.0f + e * 13.0f;
+    const float outerR = r + 2.5f;
+    if (center.x - outerR < 1.0f || center.x + outerR > displaySize.x - 1.0f ||
+        center.y - outerR < 1.0f || center.y + outerR > displaySize.y - 1.0f) {
+        return;
+    }
+
+    dl->AddCircle(center, r, ScaleAlpha(col, 0.72f * fade), 24, 1.8f);
+    const float rIn = std::max(baseRadius * 0.5f, r - 3.5f);
+    const float dirs[4][2] = {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f}};
+    const ImU32 tickCol = ScaleAlpha(col, 0.85f * fade);
+    for (int i = 0; i < 4; ++i) {
+        const ImVec2 a(center.x + dirs[i][0] * outerR, center.y + dirs[i][1] * outerR);
+        const ImVec2 b(center.x + dirs[i][0] * rIn, center.y + dirs[i][1] * rIn);
+        dl->AddLine(a, b, tickCol, 1.6f);
+    }
 }
 
 }  // namespace ui_art

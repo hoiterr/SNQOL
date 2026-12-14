@@ -5,6 +5,7 @@
 // can be cleanly inspected, reset on DX11/save reload, and deterministically unit-tested.
 #pragma once
 
+#include "hud_motion.h"
 #include "road_graph.h"
 #include "types.h"
 
@@ -262,10 +263,12 @@ inline std::string FormatVirtualKeyName(int vk) {
     return std::string(buf);
 }
 
-// Smooth entrance slide + exit fade envelope for HUD confirmation toasts.
+// Smooth entrance slide + exit fade envelope + progress hairline for HUD confirmation toasts.
 struct ToastVisual {
     float alpha = 0.0f;
     float offsetY = 0.0f;
+    float progressFrac = 0.0f;
+    float sheenT = 1.0f;
 };
 
 inline ToastVisual EvaluateToastVisual(float remainingSec, float totalDurationSec) noexcept {
@@ -277,7 +280,10 @@ inline ToastVisual EvaluateToastVisual(float remainingSec, float totalDurationSe
     const float inv = 1.0f - enterT;
     const float enterEase = 1.0f - inv * inv * inv;
     const float exitEase = std::clamp(remainingSec / 0.50f, 0.0f, 1.0f);
-    return ToastVisual{std::clamp(enterEase * exitEase, 0.0f, 1.0f), (1.0f - enterEase) * -8.0f};
+    const float progressFrac = std::clamp(remainingSec / total, 0.0f, 1.0f);
+    const float sheenT = std::clamp(elapsed / 0.36f, 0.0f, 1.0f);
+    return ToastVisual{std::clamp(enterEase * exitEase, 0.0f, 1.0f), (1.0f - enterEase) * -8.0f,
+                       progressFrac, sheenT};
 }
 
 // Clamps an F12 Dispatch Board page index safely into [0, max(0, totalPages - 1)].
@@ -803,11 +809,12 @@ struct AdaptiveMinimapZoom {
     }
 };
 
-// Frame-rate-independent exponential animator for minimap diameter transitions
+// Frame-rate-independent critically damped spring animator for minimap diameter transitions
 // across Cruising (0) -> Regional (1) -> Full Map (2) zoom modes.
 struct MinimapSizeAnimator {
     std::string levelId;
     float currentSize = 0.0f;
+    hud_motion::SpringScalar spring;
     bool initialized = false;
 
     void Reset() { *this = MinimapSizeAnimator{}; }
@@ -817,20 +824,17 @@ struct MinimapSizeAnimator {
             std::clamp(std::isfinite(targetSize) ? targetSize : 280.0f, 140.0f, 560.0f);
         if (!initialized || curLevel != levelId) {
             levelId = curLevel;
+            spring.Snap(clampedTarget);
             currentSize = clampedTarget;
             initialized = true;
             return currentSize;
         }
         if (!std::isfinite(dtSec) || dtSec <= 0.001f) {
+            spring.Snap(clampedTarget);
             currentSize = clampedTarget;
             return currentSize;
         }
-        const float dt = std::min(dtSec, 0.25f);
-        const float alpha = 1.0f - std::exp(-dt * 14.0f);
-        currentSize += (clampedTarget - currentSize) * alpha;
-        if (std::fabs(clampedTarget - currentSize) < 0.35f) {
-            currentSize = clampedTarget;
-        }
+        currentSize = spring.Step(clampedTarget, dtSec, 441.0f, 42.0f, 0.05f, 0.25f);
         return currentSize;
     }
 };
@@ -1292,7 +1296,14 @@ struct HudRuntimeState {
         float smoothRoll = 0.0f;
         float smoothPitch = 0.0f;
         float smoothFuelFrac = 1.0f;
+        hud_motion::SpringScalar rollSpring;
+        hud_motion::SpringScalar pitchSpring;
+        hud_motion::SpringScalar fuelSpring;
         bool bezelInit = false;
+
+        std::string routeRevealKey;
+        float routeRevealSec = 10.0f;
+        hud_motion::OdometerState speedOdo;
     } minimap;
 
     struct CompassState {
@@ -1305,6 +1316,13 @@ struct HudRuntimeState {
         std::string pillLevel;
         float stopPulse = 0.0f;
         float pillW = 0.0f;
+        hud_motion::OlaScalar pillWidthOla;
+        hud_motion::OdometerState distOdo;
+        std::string curVerbStr;
+        std::string curZoneStr;
+        std::string prevVerbStr;
+        std::string prevZoneStr;
+        float stopSwapSec = 1.0f;
 
         float smoothArrowRad = 0.0f;
         std::string arrowStopKey;
@@ -1314,6 +1332,9 @@ struct HudRuntimeState {
         float bayAlpha = 0.0f;
         std::string bayLevel;
         float bayW = 0.0f;
+        hud_motion::OlaScalar bayWidthOla;
+        int lastCarriedUnits = -1;
+        float loadPulseSec = 1.0f;
         std::unordered_map<std::string, float> ringAnim;
     } cargoBay;
 
@@ -1323,7 +1344,27 @@ struct HudRuntimeState {
         float belowThreshSec = 0.0f;
         float drawerAnim = 0.0f;
         float drawerOpenSec = 0.0f;
+        hud_motion::SpringScalar drawerSpring;
     } drawer;
+
+    struct BoardState {
+        bool wasOpen = false;
+        hud_motion::SpringScalar openSpring;
+        int lastTab = -1;
+        float tabElapsedSec = 1.0f;
+        hud_motion::SpringScalar tabPillX;
+        hud_motion::SpringScalar tabPillW;
+        bool tabPillInit = false;
+    } board;
+
+    struct ToastStackState {
+        std::string activeText;
+        uint32_t activeAccent = 0;
+        float lastRemaining = 0.0f;
+        std::string ghostText;
+        uint32_t ghostAccent = 0;
+        float ghostFadeSec = 0.0f;
+    } toastStack;
 
     MilestoneCelebrationTracker milestones;
     TipEdgeHaloSmoother haloSmoother;
@@ -1348,6 +1389,8 @@ struct HudRuntimeState {
         compass = CompassState{};
         cargoBay = CargoBayState{};
         drawer = DrawerState{};
+        board = BoardState{};
+        toastStack = ToastStackState{};
         milestones.Reset();
         haloSmoother.Reset();
         cargoLoss.Reset();

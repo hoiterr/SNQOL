@@ -7,6 +7,7 @@
 #include "progression.h"
 #include "road_graph.h"
 #include "types.h"
+#include "hud_motion.h"
 #include "ui.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -4390,6 +4391,315 @@ int main(int argc, char** argv) {
                       << "+, Legend & Keys Tab vtx=" << legVtx
                       << ", FormatVirtualKeyName, EvaluateToastVisual, "
                          "PNG=/tmp/board_legend_verify.png) verified\n";
+        }
+
+        // --- 33. C++20 HUD Motion Engine & Choreographed In-Game UI Verification ---
+        {
+            // 33a. Pure hud_motion unit tests
+            // (1) SpringScalar: FPS invariance, critical/under/overdamped regimes, StepAngle, NaN
+            {
+                hud_motion::SpringScalar s30, s120, s144;
+                s30.Snap(0.0f);
+                s120.Snap(0.0f);
+                s144.Snap(0.0f);
+                float maxCrit = 0.0f;
+                for (int i = 0; i < 6; ++i) {
+                    const float v = s30.Step(100.0f, 1.0f / 30.0f, 441.0f, 42.0f);
+                    maxCrit = std::max(maxCrit, v);
+                }
+                for (int i = 0; i < 24; ++i) s120.Step(100.0f, 1.0f / 120.0f, 441.0f, 42.0f);
+                for (int i = 0; i < 29; ++i) s144.Step(100.0f, 1.0f / 144.0f, 441.0f, 42.0f);
+                assert(maxCrit <= 100.001f);  // critically damped: zero overshoot
+                assert(std::fabs(s30.value - s120.value) < 0.01f);
+                assert(std::fabs(s30.value - s144.value) < 0.5f);
+
+                hud_motion::SpringScalar under;
+                under.Snap(0.0f);
+                float maxUnder = 0.0f;
+                for (int i = 0; i < 120; ++i) {
+                    maxUnder = std::max(maxUnder, under.Step(100.0f, 1.0f / 60.0f, 300.0f, 14.0f));
+                }
+                assert(maxUnder > 102.0f);  // slight spring overshoot before settle
+                assert(under.IsSettled(100.0f));
+
+                hud_motion::SpringScalar over;
+                over.Snap(0.0f);
+                float maxOver = 0.0f;
+                for (int i = 0; i < 150; ++i) {
+                    maxOver = std::max(maxOver, over.Step(100.0f, 1.0f / 60.0f, 200.0f, 45.0f));
+                }
+                assert(maxOver <= 100.001f && over.IsSettled(100.0f));
+
+                hud_motion::SpringScalar ang;
+                ang.Snap(3.05f);
+                for (int i = 0; i < 4; ++i) {
+                    const float a = ang.StepAngle(-3.05f, 1.0f / 60.0f, 260.0f, 32.0f);
+                    assert(std::fabs(a) > 2.95f && std::fabs(a) <= 3.15f);  // crossed pi, not 0!
+                }
+                const float nanV =
+                    s30.Step(std::numeric_limits<float>::quiet_NaN(), 1.0f / 60.0f, 260.0f, 32.0f);
+                assert(std::isfinite(nanV));
+                assert(std::fabs(s30.Step(55.0f, 0.0f) - 55.0f) < 1e-4f);
+            }
+
+            // (2) OlaScalar: exact C1 cubic Hermite position & velocity continuity on retarget
+            {
+                hud_motion::OlaScalar ola;
+                ola.Snap(0.0f);
+                ola.SetTarget(100.0f, 0.40f);
+                for (int i = 0; i < 12; ++i) ola.Advance(1.0f / 120.0f);  // t = 0.10s
+                const float posBefore = ola.Value();
+                const float velBefore = ola.Velocity();
+                assert(posBefore > 10.0f && posBefore < 50.0f && velBefore > 100.0f);
+
+                ola.SetTarget(20.0f, 0.30f);
+                assert(std::fabs(ola.Value() - posBefore) < 1e-5f);
+                assert(std::fabs(ola.Velocity() - velBefore) < 1e-5f);
+                const float dtEps = 1.0f / 600.0f;
+                const float posAfter = ola.Advance(dtEps);
+                const float slope = (posAfter - posBefore) / dtEps;
+                assert(std::fabs(slope - velBefore) < 5.0f);  // C1 continuous derivative!
+                for (int i = 0; i < 30; ++i) ola.Advance(1.0f / 60.0f);
+                assert(ola.IsSettled() && std::fabs(ola.Value() - 20.0f) < 1e-3f);
+            }
+
+            // (3) OdometerState & StaggerProgress
+            {
+                hud_motion::OdometerState odo;
+                odo.Update("9 km/h", 9.0f, 1.0f / 60.0f, 0.24f);
+                assert(odo.initialized && !odo.AnyRolling());
+                odo.Update("10 km/h", 10.0f, 1.0f / 60.0f, 0.24f);
+                assert(odo.AnyRolling() && odo.digitCount == 2);
+                assert(odo.digits[0].prevChar == '9' && odo.digits[0].curChar == '0' &&
+                       odo.digits[0].dir == 1);
+                assert(odo.digits[1].prevChar == ' ' && odo.digits[1].curChar == '1' &&
+                       odo.digits[1].dir == 1);
+                for (int i = 0; i < 20; ++i) odo.Update("10 km/h", 10.0f, 1.0f / 60.0f, 0.24f);
+                assert(!odo.AnyRolling());
+
+                odo.Update("100m", 100.0f, 0.0f, 0.24f);  // dt=0 instant snap
+                assert(!odo.AnyRolling() && odo.digitCount == 3);
+                odo.Update("99m", 99.0f, 1.0f / 60.0f, 0.24f);
+                assert(odo.AnyRolling() && odo.digits[0].dir == -1 && odo.digits[1].dir == -1);
+
+                const float sp0 = hud_motion::StaggerProgress(0.12f, 0, 0.05f, 0.20f);
+                const float sp1 = hud_motion::StaggerProgress(0.12f, 1, 0.05f, 0.20f);
+                const float sp2 = hud_motion::StaggerProgress(0.12f, 2, 0.05f, 0.20f);
+                assert(sp0 > sp1 && sp1 > sp2 && sp2 >= 0.0f);
+            }
+
+            // 33b. Live multi-frame animated DrawOverlay integration & vertex bounds verification
+            auto checkDrawDataBounds = [](const ImDrawData* dd) -> int {
+                int vtx = 0;
+                for (int li = 0; li < dd->CmdListsCount; ++li) {
+                    const ImDrawList* cl = dd->CmdLists[li];
+                    vtx += cl->VtxBuffer.Size;
+                    for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                        const ImVec2& p = cl->VtxBuffer[vi].pos;
+                        assert(std::isfinite(p.x) && std::isfinite(p.y));
+                        assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                    }
+                }
+                return vtx;
+            };
+
+            HudRuntimeState animState;
+            Config animCfg = hudCfg;
+            animCfg.circularMinimap = true;
+            animCfg.showInstruments = true;
+            animCfg.showNearbyNeeds = true;
+            animCfg.showBreadcrumbs = true;
+
+            GameState animGs = hudGs;
+            animGs.speedKmh = 9.0f;
+            animGs.rollDeg = 4.0f;
+            animGs.pitchDeg = 2.0f;
+
+            SaveState animSave = msSave;
+            animSave.totalCarriedUnits = 1;
+            MapLogistics animLogiA = hudLogi;
+            const RoadPathResult pedroLeg =
+                pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            if (pedroLeg.valid && pedroLeg.points.size() >= 2) {
+                animLogiA.route.stops[1].legPoints = pedroLeg.points;
+                animLogiA.route.stops[1].x = pedroLeg.points.back().x;
+                animLogiA.route.stops[1].z = pedroLeg.points.back().z;
+            }
+            animLogiA.route.stops[1].distFromPlayer = 100.0f;
+
+            UiToast toastA;
+            toastA.text = "Route selected: Deliver Wooden Planks -> Factory";
+            toastA.remainingSec = 2.1f;
+            toastA.totalDurationSec = 2.4f;
+            toastA.accent = IM_COL32(236, 179, 32, 255);
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            io.DeltaTime = 1.0f / 60.0f;
+
+            OverlayFrame af;
+            af.gs = &animGs;
+            af.save = &animSave;
+            af.cfg = &animCfg;
+            af.level = &pedro;
+            af.mapTex = kMapId;
+            af.strings = &strings;
+            af.fonts = &uiFonts;
+            af.planner = &hudPlan;
+            af.toast = &toastA;
+            af.worldVehicles = &worldVehicles["level_us_02_04_new"];
+            af.precomputedLogi = &animLogiA;
+            af.state = &animState;
+
+            // Prime frame 1 (sets baseline keys so frame 2 transitions trigger cleanly)
+            ImGui::NewFrame();
+            DrawOverlay(af);
+            ImGui::Render();
+            assert(checkDrawDataBounds(ImGui::GetDrawData()) > 400);
+
+            // Switch active stop + increment cargo + change speed (9->28) + overwrite toast!
+            MapLogistics animLogiB = animLogiA;
+            animLogiB.route.activeStopIndex = 2;  // Stop #3 Fuel Station
+            animLogiB.route.stops[2].distFromPlayer = 99.0f;
+            animLogiB.route.stops[2].legPoints = animLogiA.route.stops[1].legPoints;
+            animLogiB.afterDrop.valid = false;
+            animGs.speedKmh = 28.0f;
+            animGs.rollDeg = 16.0f;
+            animGs.pitchDeg = -7.0f;
+            animSave.totalCarriedUnits = 2;
+
+            UiToast toastB;
+            toastB.text = "Auto-Bundle Active · +Fuel Pit Stop · 2 slots loaded";
+            toastB.remainingSec = 2.22f;
+            toastB.totalDurationSec = 2.4f;
+            toastB.accent = IM_COL32(52, 211, 153, 255);
+
+            // Inject an active MilestoneBanner mid-choreography via PushBanner()
+            {
+                MilestoneBanner mb;
+                mb.kind = MilestoneKind::MissionComplete;
+                mb.kicker = "CONTRACT COMPLETE";
+                mb.headline = "TIMBER MILL SUPPLY";
+                mb.subline = "+$4,800  ·  Stop #3 Auto-Locked";
+                mb.elapsedSec = 0.05f;
+                mb.durationSec = 3.2f;
+                animState.milestones.PushBanner(std::move(mb));
+            }
+
+            af.save = &animSave;
+            af.precomputedLogi = &animLogiB;
+            af.toast = &toastB;
+
+            // Step 12 frames (0.20s): verify live mid-flight motion states & render visual proof
+            int driveVtx = 0;
+            for (int f = 0; f < 12; ++f) {
+                toastB.remainingSec = std::max(0.2f, toastB.remainingSec - 1.0f / 60.0f);
+                ImGui::NewFrame();
+                if (f == 8) {
+                    ImDrawList* bgDrv = ImGui::GetBackgroundDrawList();
+                    bgDrv->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                                   IM_COL32(28, 36, 48, 255),
+                                                   IM_COL32(22, 28, 38, 255),
+                                                   IM_COL32(46, 52, 54, 255),
+                                                   IM_COL32(38, 44, 46, 255));
+                }
+                DrawOverlay(af);
+                ImGui::Render();
+                const int fv = checkDrawDataBounds(ImGui::GetDrawData());
+                if (f == 0) {
+                    assert(animState.compass.stopSwapSec < 0.30f);
+                    assert(animState.toastStack.ghostFadeSec > 0.0f);
+                    assert(animState.minimap.speedOdo.AnyRolling());
+                    assert(animState.cargoBay.loadPulseSec < 0.48f);
+                }
+                if (f == 8) {
+                    driveVtx = fv;
+                    ImageRGBA drvImg{1920, 1080,
+                                     std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                    Rasterize(ImGui::GetDrawData(), drvImg,
+                              {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                    assert(stbi_write_png("/tmp/hud_motion_drive.png", drvImg.w, drvImg.h, 4,
+                                          drvImg.px.data(), drvImg.w * 4) != 0);
+                }
+            }
+            assert(driveVtx > 500);
+            assert(animState.minimap.rollSpring.value > 6.0f &&
+                   animState.minimap.rollSpring.value <= 17.5f);
+
+            // Stopped Drawer + F12 Dispatch Board sliding tab pill & staggered tile proof
+            animState.milestones.queue.clear();
+            af.toast = nullptr;
+            animGs.speedKmh = 0.0f;
+            for (int f = 0; f < 105; ++f) {  // 1.75s stationary -> drawer opens & cascades
+                ImGui::NewFrame();
+                DrawOverlay(af);
+                ImGui::Render();
+                checkDrawDataBounds(ImGui::GetDrawData());
+            }
+            assert(animState.drawer.drawerAnim > 0.5f);
+
+            // Open F12 Board on Tab 1 -> switch to Tab 0 mid-glide so tabPillX & tile stagger are visible
+            animCfg.showLogisticsBoard = true;
+            animCfg.boardTab = 1;
+            for (int f = 0; f < 12; ++f) {
+                ImGui::NewFrame();
+                DrawOverlay(af);
+                ImGui::Render();
+                checkDrawDataBounds(ImGui::GetDrawData());
+            }
+            const float tab1PillX = animState.board.tabPillX.value;
+            animCfg.boardTab = 0;
+            int boardVtx = 0;
+            for (int f = 0; f < 4; ++f) {
+                ImGui::NewFrame();
+                if (f == 3) {
+                    ImDrawList* bgBrd = ImGui::GetBackgroundDrawList();
+                    bgBrd->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                                   IM_COL32(28, 36, 48, 255),
+                                                   IM_COL32(22, 28, 38, 255),
+                                                   IM_COL32(46, 52, 54, 255),
+                                                   IM_COL32(38, 44, 46, 255));
+                }
+                DrawOverlay(af);
+                ImGui::Render();
+                boardVtx = checkDrawDataBounds(ImGui::GetDrawData());
+            }
+            // Sliding pill actively moved leftward from Tab 1 toward Tab 0
+            assert(animState.board.tabPillX.value < tab1PillX - 10.0f);
+            assert(animState.board.tabElapsedSec < 0.25f);
+            {
+                ImageRGBA brdImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                Rasterize(ImGui::GetDrawData(), brdImg, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                assert(stbi_write_png("/tmp/hud_motion_board.png", brdImg.w, brdImg.h, 4,
+                                      brdImg.px.data(), brdImg.w * 4) != 0);
+            }
+
+            // Benchmark 60 animated frames of DrawOverlay() CPU latency (< 5000 us/frame)
+            animCfg.showLogisticsBoard = false;
+            const auto tStart = std::chrono::steady_clock::now();
+            for (int f = 0; f < 60; ++f) {
+                animGs.speedKmh = 18.0f + static_cast<float>(f % 15);
+                ImGui::NewFrame();
+                DrawOverlay(af);
+                ImGui::Render();
+            }
+            const auto tEnd = std::chrono::steady_clock::now();
+            const double usPerFrame =
+                std::chrono::duration<double, std::micro>(tEnd - tStart).count() / 60.0;
+            assert(usPerFrame < 5000.0);
+
+            // Reset() cleanly wipes all new motion fields
+            animState.Reset();
+            assert(!animState.board.wasOpen && !animState.board.tabPillInit);
+            assert(animState.toastStack.activeText.empty() &&
+                   animState.toastStack.ghostFadeSec == 0.0f);
+            assert(!animState.minimap.speedOdo.initialized && !animState.compass.distOdo.initialized);
+            assert(!animState.compass.pillWidthOla.initialized &&
+                   !animState.cargoBay.bayWidthOla.initialized);
+            assert(!animState.drawer.drawerSpring.initialized);
+
+            std::cout << "[PASS] C++20 HUD Motion Architecture verified (driveVtx=" << driveVtx
+                      << ", boardVtx=" << boardVtx << ", DrawOverlay=" << static_cast<int>(usPerFrame)
+                      << " us/frame, PNG=/tmp/hud_motion_drive.png & /tmp/hud_motion_board.png)\n";
         }
     }
 
