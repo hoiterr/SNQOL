@@ -4871,14 +4871,17 @@ int main(int argc, char** argv) {
                        logiLoaded.route.stops[0].items[0].count == 2);
             }
 
-            // Test B: Partial loose cargo (only 1 Concrete Block loose on map, 2 needed)
+            std::vector<WorldVehicleEntry> ilVehiclesNoCargo = ilVehicles;
+            for (WorldVehicleEntry& v : ilVehiclesNoCargo) v.cargo.clear();
+
+            // Test B: Partial loose cargo (only 1 Concrete Block loose on map, 2 needed, no pre-loaded trailers)
             {
                 SaveState sv = baseSave;
                 sv.worldCargoPositions["CargoConcreteBlocks"] = {
                     Vec3{134.53f, 1.2f, -273.65f},
                 };
                 const MapLogistics logi = BuildMapLogistics(
-                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehiclesNoCargo);
                 const TrackedCargoRow* cbRow = nullptr;
                 for (const auto& r : logi.tracked.cargoRows) {
                     if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
@@ -4898,12 +4901,12 @@ int main(int argc, char** argv) {
                        logi.route.reloadNeeded[0].count == 1);
             }
 
-            // Test C: No loose world cargo + empty truck + autoBundle ON -> GATEWAY -> Smithville Dam
+            // Test C: No loose world cargo + no pre-loaded trailers + empty truck + autoBundle ON -> GATEWAY -> Smithville Dam
             {
                 RoutePlannerState gwPl = basePl;
                 gwPl.autoBundle = true;
                 const MapLogistics logi = BuildMapLogistics(
-                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &gwPl, &ilVehicles);
+                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &gwPl, &ilVehiclesNoCargo);
                 const TrackedCargoRow* cbRow = nullptr;
                 for (const auto& r : logi.tracked.cargoRows) {
                     if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
@@ -4934,7 +4937,7 @@ int main(int argc, char** argv) {
 
                 // Also render pure tracked (autoBundle=false) so GATEWAY is Stop #1 clearly visible
                 const MapLogistics logiGwOnly = BuildMapLogistics(
-                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &basePl, &ilVehiclesNoCargo);
                 assert(logiGwOnly.route.stops.size() >= 2);
                 assert(logiGwOnly.route.stops[0].isGateway &&
                        logiGwOnly.route.stops[0].kind == RouteStopKind::Pickup);
@@ -4950,7 +4953,7 @@ int main(int argc, char** argv) {
                 sv.carriedCargos["CargoConcreteBlocks"].packedCount = 1;
                 sv.totalCarriedUnits = 1;
                 const MapLogistics logi = BuildMapLogistics(
-                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    islandLake, ilGs, sv, ilCfg, strings, ilSibs, &basePl, &ilVehiclesNoCargo);
                 assert(!logi.route.stops.empty());
                 assert(logi.route.stops[0].kind == RouteStopKind::Dropoff);
                 assert(logi.route.stops[0].zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
@@ -4961,11 +4964,11 @@ int main(int argc, char** argv) {
                        logi.route.reloadNeeded[0].count == 1);
             }
 
-            // Test E: Empty truck, no loose cargo, no sibling maps -> suppress bogus bare DELIVER
+            // Test E: Empty truck, no loose cargo, no pre-loaded trailers, no sibling maps -> suppress bogus bare DELIVER
             {
                 std::vector<LevelInfo> noSibs;
                 const MapLogistics logi = BuildMapLogistics(
-                    islandLake, ilGs, baseSave, ilCfg, strings, noSibs, &basePl, &ilVehicles);
+                    islandLake, ilGs, baseSave, ilCfg, strings, noSibs, &basePl, &ilVehiclesNoCargo);
                 for (const auto& st : logi.route.stops) {
                     assert(!(st.kind == RouteStopKind::Dropoff &&
                              st.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION"));
@@ -4977,6 +4980,209 @@ int main(int argc, char** argv) {
 
             std::cout << "[PASS] Suite 34: Island Lake Lumber Mill Revival loose world cargo + gateway routing verified "
                          "(PNG=/tmp/island_lake_loose_cargo.png & /tmp/island_lake_gateway.png)\n";
+
+            // =========================================================================
+            // Suite 35: Pre-Loaded Map Trailer Cargo Routing (Real trucks.json Dataset)
+            // =========================================================================
+            {
+                // Verify real data/roads/trucks.json loaded Island Lake's pre-loaded trailers
+                int ilPreloadedCount = 0;
+                for (const WorldVehicleEntry& v : ilVehicles) {
+                    if (IsFreePreloadedTrailer(v)) ++ilPreloadedCount;
+                }
+                assert(ilPreloadedCount >= 3);
+
+                // Test 35A: Empty truck at Broken Lumber Mill, NO loose cargo, real ilVehicles ->
+                // automatically finds Island Lake's pre-loaded Sideboard Semi at (911.52, -383.52)
+                // with 2x Concrete Blocks instead of sending the player to Smithville Dam!
+                {
+                    const MapLogistics logi = BuildMapLogistics(
+                        islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    const TrackedCargoRow* cbRow = nullptr;
+                    for (const auto& r : logi.tracked.cargoRows) {
+                        if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
+                    }
+                    assert(cbRow != nullptr);
+                    assert(cbRow->hasLocalSource);
+                    assert(cbRow->sourceIsWorldCargo);
+                    assert(cbRow->sourceIsPreloadedTrailer);
+                    assert(cbRow->sourceStock == 2);
+                    assert(cbRow->sourceZoneName.find("Sideboard Semi") != std::string::npos);
+
+                    assert(logi.route.stops.size() >= 2);
+                    const auto& st0 = logi.route.stops[0];
+                    const auto& st1 = logi.route.stops[1];
+                    assert(st0.kind == RouteStopKind::Pickup);
+                    assert(st0.isWorldCargo && st0.isPreloadedTrailer && !st0.isGateway);
+                    assert(std::hypot(st0.x - 911.52f, st0.z - (-383.52f)) < 5.0f);
+                    assert(st0.items.size() == 1 && st0.items[0].cargoId == "CargoConcreteBlocks" &&
+                           st0.items[0].count == 2);
+                    assert(st0.headline.find("TRAILER @ Sideboard Semi") != std::string::npos);
+                    assert(st0.reason.find("packed on trailer:") != std::string::npos);
+                    assert(st1.kind == RouteStopKind::Dropoff &&
+                           st1.zoneId == "US_01_03_LUMBER_MILL_REACTIVATION");
+                    assert(logi.route.reloadNeeded.empty());
+
+                    renderIslandHud(logi, baseSave, ilCfg, basePl,
+                                    "/tmp/island_lake_preloaded_trailer.png");
+
+                    // Test 35F-1: Pressing Alt+N (adding trailer visitKey to visitedPickupKeys)
+                    // skips the pre-loaded trailer and falls back cleanly to GATEWAY -> Smithville Dam!
+                    RoutePlannerState skipPl = basePl;
+                    skipPl.visitedPickupKeys.insert(st0.visitKey);
+                    const MapLogistics logiSkipped = BuildMapLogistics(
+                        islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &skipPl, &ilVehicles);
+                    assert(logiSkipped.route.stops.size() >= 2);
+                    assert(logiSkipped.route.stops[0].isGateway &&
+                           logiSkipped.route.stops[0].kind == RouteStopKind::Pickup);
+                    assert(logiSkipped.route.stops[0].zoneId.find("MAP_TRANSITION_01_02A") !=
+                           std::string::npos);
+                }
+
+                // Test 35B: Multi-cargo synergy on ONE pre-loaded trailer!
+                // Lumber Mill Revival Stage 2/2 needing BOTH 2x Concrete Blocks AND 1x Metal Beams
+                // must coalesce BOTH onto the SINGLE Sideboard Semi stop at (911.52, -383.52)!
+                {
+                    SaveState svBoth = baseSave;
+                    for (CargoNeed& cn : svBoth.active[0].cargos) {
+                        if (cn.cargo == "CargoMetalPlanks") cn.cur = 0;
+                    }
+                    RoutePlannerState plBoth = basePl;
+                    plBoth.slotBudget = 4;
+                    const MapLogistics logiBoth = BuildMapLogistics(
+                        islandLake, ilGs, svBoth, ilCfg, strings, ilSibs, &plBoth, &ilVehicles);
+                    assert(logiBoth.route.stops.size() == 2);
+                    const auto& pk = logiBoth.route.stops[0];
+                    assert(pk.kind == RouteStopKind::Pickup && pk.isPreloadedTrailer);
+                    assert(std::hypot(pk.x - 911.52f, pk.z - (-383.52f)) < 5.0f);
+                    assert(pk.items.size() == 2);
+                    bool sawBlocks = false, sawBeams = false;
+                    for (const auto& it : pk.items) {
+                        if (it.cargoId == "CargoConcreteBlocks" && it.count == 2) sawBlocks = true;
+                        if (it.cargoId == "CargoMetalPlanks" && it.count == 1) sawBeams = true;
+                    }
+                    assert(sawBlocks && sawBeams);
+                }
+
+                // Test 35C: Closer sufficient pre-loaded trailer beats farther local warehouse!
+                // Player near (-260, 340) delivering 2x Metal Beams to western US_01_03_ABANDONED_DS_03
+                // (-329, 119): pre-loaded Sideboard Semi at (-275.8, 350.82) saves >700m round-trip
+                // vs driving east to US_01_03_METAL_LOADING (76, 342) and back!
+                {
+                    GameState nearTrailerGs = ilGs;
+                    nearTrailerGs.position = Vec3{-260.0f, 1.0f, 340.0f};
+                    SaveState svBeams = baseSave;
+                    svBeams.active[0].cargos = {
+                        CargoNeed{"level_us_01_03", "US_01_03_ABANDONED_DS_03",
+                                  "CargoMetalPlanks", 0, 2, 0},
+                    };
+                    RoutePlannerState plBeams = basePl;
+                    plBeams.slotBudget = 4;
+                    const MapLogistics logiBeams = BuildMapLogistics(
+                        islandLake, nearTrailerGs, svBeams, ilCfg, strings, ilSibs, &plBeams,
+                        &ilVehicles);
+                    assert(!logiBeams.tracked.cargoRows.empty());
+                    const auto& row = logiBeams.tracked.cargoRows[0];
+                    assert(row.hasLocalSource && row.sourceIsWorldCargo &&
+                           row.sourceIsPreloadedTrailer);
+                    assert(std::hypot(row.sourceX - (-275.8f), row.sourceZ - 350.82f) < 5.0f);
+                    assert(!logiBeams.route.stops.empty() &&
+                           logiBeams.route.stops[0].isPreloadedTrailer);
+                }
+
+                // Test 35D: Insufficient pre-loaded trailer keeps local warehouse!
+                // Same position & dropoff, but needing 3x Metal Beams (largest Island Lake trailer
+                // only has 2x), so unlimited US_01_03_METAL_LOADING warehouse MUST win!
+                {
+                    GameState nearTrailerGs = ilGs;
+                    nearTrailerGs.position = Vec3{-260.0f, 1.0f, 340.0f};
+                    SaveState sv3Beams = baseSave;
+                    sv3Beams.active[0].cargos = {
+                        CargoNeed{"level_us_01_03", "US_01_03_ABANDONED_DS_03",
+                                  "CargoMetalPlanks", 0, 3, 0},
+                    };
+                    RoutePlannerState pl3 = basePl;
+                    pl3.slotBudget = 6;
+                    const MapLogistics logi3 = BuildMapLogistics(
+                        islandLake, nearTrailerGs, sv3Beams, ilCfg, strings, ilSibs, &pl3,
+                        &ilVehicles);
+                    assert(!logi3.tracked.cargoRows.empty());
+                    const auto& row = logi3.tracked.cargoRows[0];
+                    assert(row.hasLocalSource && !row.sourceIsWorldCargo &&
+                           !row.sourceIsPreloadedTrailer);
+                    assert(!logi3.route.stops.empty() &&
+                           !logi3.route.stops[0].isPreloadedTrailer);
+                }
+
+                // Test 35E: Live loose cargo dedup within 40m of pre-loaded trailer ->
+                // trusts live loose count (1 crate) and does NOT double-count static trailer (+2)!
+                {
+                    SaveState svUnpacked = baseSave;
+                    svUnpacked.worldCargoPositions["CargoConcreteBlocks"] = {
+                        Vec3{912.0f, 1.0f, -384.0f},
+                    };
+                    const MapLogistics logiDedup = BuildMapLogistics(
+                        islandLake, ilGs, svUnpacked, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    const TrackedCargoRow* cbRow = nullptr;
+                    for (const auto& r : logiDedup.tracked.cargoRows) {
+                        if (r.cargoId == "CargoConcreteBlocks") cbRow = &r;
+                    }
+                    assert(cbRow != nullptr);
+                    assert(cbRow->sourceIsWorldCargo && !cbRow->sourceIsPreloadedTrailer);
+                    assert(cbRow->sourceStock == 1);
+                }
+
+                // Test 35F-2: No-warehouse consumption guard -> if 2 Concrete Blocks were already
+                // delivered on Island Lake (e.g. cur=2 out of aim=4), static trailer stock is
+                // depleted to 0 and router falls back to GATEWAY -> Smithville Dam!
+                {
+                    SaveState svConsumed = baseSave;
+                    svConsumed.active[0].cargos = {
+                        CargoNeed{"level_us_01_03", "US_01_03_LUMBER_MILL_REACTIVATION",
+                                  "CargoConcreteBlocks", 2, 4, 0},
+                    };
+                    const MapLogistics logiConsumed = BuildMapLogistics(
+                        islandLake, ilGs, svConsumed, ilCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    assert(!logiConsumed.route.stops.empty());
+                    assert(logiConsumed.route.stops[0].isGateway &&
+                           logiConsumed.route.stops[0].kind == RouteStopKind::Pickup);
+                }
+
+                // Test 35G: Mission-linked trailer exclusion (linkedObj or task non-empty)
+                {
+                    WorldVehicleEntry missionTr;
+                    missionTr.id = "semitrailer_sideboard_5";
+                    missionTr.displayName = "Sideboard Semi-Trailer";
+                    missionTr.kind = "trailer";
+                    missionTr.linkedObj = "RU_04_01_HELP_TSK";
+                    missionTr.cargo = {"CargoConcreteBlocks", "CargoConcreteBlocks"};
+                    missionTr.x = 400.0f;
+                    missionTr.z = -200.0f;
+                    assert(!IsFreePreloadedTrailer(missionTr));
+
+                    std::vector<WorldVehicleEntry> onlyMission{missionTr};
+                    const MapLogistics logiNoSteal = BuildMapLogistics(
+                        islandLake, ilGs, baseSave, ilCfg, strings, ilSibs, &basePl, &onlyMission);
+                    assert(!logiNoSteal.route.stops.empty());
+                    assert(logiNoSteal.route.stops[0].isGateway);
+                }
+
+                // Test 35H: Render F12 World Vehicles Board on Island Lake showing pre-loaded cargo
+                {
+                    Config boardCfg = ilCfg;
+                    boardCfg.showLogisticsBoard = true;
+                    boardCfg.boardTab = 2;  // World Vehicles tab
+                    const MapLogistics logiBoard = BuildMapLogistics(
+                        islandLake, ilGs, baseSave, boardCfg, strings, ilSibs, &basePl, &ilVehicles);
+                    renderIslandHud(logiBoard, baseSave, boardCfg, basePl,
+                                    "/tmp/island_lake_vehicles_board.png");
+                }
+
+                std::cout << "[PASS] Suite 35: Pre-loaded map trailer cargo routing, synergy, "
+                             "sufficiency, dedup, skip/consumption & F12 board verified "
+                             "(PNG=/tmp/island_lake_preloaded_trailer.png & "
+                             "/tmp/island_lake_vehicles_board.png)\n";
+            }
         }
 
         // 35. UX/UI Polish Passes 1-2: CPU odometer clipping, 4-corner circular crown, F12 Tabs 0/1/3

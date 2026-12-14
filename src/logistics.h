@@ -72,6 +72,7 @@ struct TrackedCargoRow {
     bool hasLocalSource = false;
     bool sourceIsCraft = false;
     bool sourceIsWorldCargo = false;
+    bool sourceIsPreloadedTrailer = false;
     std::string craftRecipeHint;
     std::vector<ZoneCargo> craftInputs;
     int craftOutCount = 1;
@@ -312,6 +313,8 @@ struct TripSuggestion {
     bool isVehicleRecovery = false;
     bool isOnboardTopUp = false;    // carrying partial cargo; collect remaining units (up to capacity/overpack) before dropoff
     bool isSpawnPickup = false;     // pickup came from mission spawn/dropped spots (do not overwrite with warehouse)
+    bool isWorldCargoPickup = false;
+    bool isPreloadedTrailerPickup = false;
     bool couldOverpackFull = false; // truncated by slotBudget without overpack; Alt+O would collect the full mission in 1 run
     int additionalSlots = 0;        // extra slots beyond already-carried cargo needed for this leg (for autoBundle budget)
     int stopCount = 1;  // total legs/stops including giver detour, pickups, and multi-visit chain
@@ -401,6 +404,7 @@ struct RouteStop {
     bool isCraft = false;
     bool isGateway = false;
     bool isWorldCargo = false;
+    bool isPreloadedTrailer = false;
     std::string craftRecipeHint;
     std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
     std::vector<RouteStopItem> items;

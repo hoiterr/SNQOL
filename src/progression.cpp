@@ -679,6 +679,64 @@ bool IsUsableFreeCargoTrailer(const WorldVehicleEntry& v, bool needLogs) {
     return !isLogTrailer;
 }
 
+bool IsFreePreloadedTrailer(const WorldVehicleEntry& v) {
+    if (!v.task.empty() || !v.linkedObj.empty()) return false;
+    if (v.cargo.empty()) return false;
+    return v.kind == "trailer" || v.kind.find("trailer") != std::string::npos;
+}
+
+int PreloadedCargoCount(const WorldVehicleEntry& v, const std::string& cargoId) {
+    if (cargoId.empty() || v.cargo.empty()) return 0;
+    int count = 0;
+    for (const std::string& c : v.cargo) {
+        if (c == cargoId) ++count;
+    }
+    return count;
+}
+
+std::string ShortTrailerLabel(const WorldVehicleEntry& v) {
+    const std::string low = LowerAscii(v.id);
+    if (low.find("scout") != std::string::npos) {
+        if (low.find("flatbed") != std::string::npos) return "Scout Flatbed";
+        if (low.find("sideboard") != std::string::npos) return "Scout Sideboard";
+        return "Scout Trailer";
+    }
+    if (low.find("semitrailer") != std::string::npos) {
+        if (low.find("sideboard") != std::string::npos) return "Sideboard Semi";
+        if (low.find("flatbed") != std::string::npos) return "Flatbed Semi";
+        if (low.find("gooseneck") != std::string::npos) return "Gooseneck Semi";
+        if (low.find("stepdeck") != std::string::npos) return "Stepdeck Semi";
+        if (low.find("superheavy") != std::string::npos) return "Superheavy Semi";
+        return "Semi-Trailer";
+    }
+    if (low.find("ramp") != std::string::npos) return "Ramp Flatbed";
+    if (low.find("sideboard") != std::string::npos) return "Sideboard Trailer";
+    if (low.find("flatbed") != std::string::npos) return "Flatbed Trailer";
+    if (low.find("log") != std::string::npos) return "Log Trailer";
+    if (!v.displayName.empty()) return v.displayName;
+    return "Cargo Trailer";
+}
+
+std::string FormatTrailerCargoSummary(const WorldVehicleEntry& v, const StringTable& strings) {
+    if (v.cargo.empty()) return {};
+    std::vector<std::string> order;
+    std::unordered_map<std::string, int> counts;
+    for (const std::string& cid : v.cargo) {
+        if (cid.empty()) continue;
+        if (counts.find(cid) == counts.end()) order.push_back(cid);
+        ++counts[cid];
+    }
+    std::string out;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (i > 0) out += ", ";
+        const std::string& cid = order[i];
+        const int n = counts[cid];
+        if (n > 1) out += std::to_string(n) + "x ";
+        out += strings.CargoName(cid);
+    }
+    return out;
+}
+
 bool HasFuelTankDisplay(const WorldVehicleEntry& v) {
     if (v.fuelLitres <= 0.0f) return false;
     if (v.kind == "truck") return true;
@@ -720,6 +778,17 @@ bool LoadWorldVehiclesJson(const std::string& jsonText,
             }
             if (item.contains("task") && item["task"].is_string()) {
                 v.task = item["task"].get<std::string>();
+            }
+            if (item.contains("linkedObj") && item["linkedObj"].is_string()) {
+                v.linkedObj = item["linkedObj"].get<std::string>();
+            }
+            if (item.contains("cargo") && item["cargo"].is_array()) {
+                for (const auto& c : item["cargo"]) {
+                    if (c.is_string()) {
+                        std::string cid = c.get<std::string>();
+                        if (!cid.empty()) v.cargo.push_back(std::move(cid));
+                    }
+                }
             }
             if (item.contains("x") && item["x"].is_number()) {
                 v.x = static_cast<float>(item["x"].get<double>());

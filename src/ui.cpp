@@ -1753,15 +1753,17 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             if (cfg.showMinimapLabels && (isNext || i == firstIdx + 1 || isFullMap)) {
                 const char* verb = st.isGateway
                                        ? "GATEWAY "
-                                       : (st.isCraft
-                                              ? "CRAFT "
-                                              : (st.kind == RouteStopKind::Pickup
-                                                     ? "PICKUP "
-                                                     : (st.kind == RouteStopKind::Dropoff
-                                                            ? "DROP "
-                                                            : (st.kind == RouteStopKind::Accept
-                                                                   ? "ACCEPT "
-                                                                   : "VISIT "))));
+                                       : (st.isPreloadedTrailer
+                                              ? "TRAILER "
+                                              : (st.isCraft
+                                                     ? "CRAFT "
+                                                     : (st.kind == RouteStopKind::Pickup
+                                                            ? "PICKUP "
+                                                            : (st.kind == RouteStopKind::Dropoff
+                                                                   ? "DROP "
+                                                                   : (st.kind == RouteStopKind::Accept
+                                                                          ? "ACCEPT "
+                                                                          : "VISIT ")))));
                 labels.push_back(MicroLabel{
                     p, std::to_string(st.stepNumber) + ". " + verb + Shorten(st.zoneName, 14), col,
                     isNext ? 112 : 98});
@@ -2301,6 +2303,7 @@ const char* StopKindVerb(RouteStopKind kind) {
 
 const char* StopKindVerb(const RouteStop& st) {
     if (st.isGateway) return "GATEWAY";
+    if (st.isPreloadedTrailer) return st.completed ? "LOADED" : "TRAILER";
     if (st.isCraft) return st.completed ? "CRAFTED" : "CRAFT";
     return StopKindVerb(st.kind);
 }
@@ -4046,7 +4049,11 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
     float ry = yTop;
     for (size_t i = begin; i < end; ++i) {
         const WorldVehicleEntry& v = vehicles[i];
-        if (ry + szReg + szSmall + 16.0f > yMax) break;
+        const bool hasTask = !v.task.empty();
+        const bool hasCargo = !v.cargo.empty();
+        const float needH = szReg + (hasTask ? (szSmall + 3.0f) : 0.0f) +
+                            (hasCargo ? (szSmall + 3.0f) : 0.0f) + 12.0f;
+        if (ry + needH > yMax) break;
         const ImU32 vc = VehicleKindColor(v);
         const ImVec2 bs = DrawBadge(dl, fSmall, bsz, ImVec2(x0, ry + 1.0f),
                                     VehicleKindBadge(v), kColBgPill, vc, ScaleAlpha(vc, 0.5f));
@@ -4067,7 +4074,15 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
         dl->AddText(fReg, szReg, ImVec2(x0 + bs.x + 8.0f, ry), kColTextPrimary,
                     FitText(fReg, szReg, v.displayName, x1 - rightW - (x0 + bs.x + 8.0f)).c_str());
         ry += std::max(szReg + 2.0f, 1.0f + bs.y + 3.0f);
-        if (!v.task.empty()) {
+        if (hasCargo) {
+            const std::string cargoDetail =
+                "Cargo: " + FormatTrailerCargoSummary(v, strings);
+            const ImU32 cargoCol = IsFreePreloadedTrailer(v) ? kColEmerald : kColTextSecondary;
+            dl->AddText(fSmall, szSmall, ImVec2(x0 + bs.x + 8.0f, ry), cargoCol,
+                        FitText(fSmall, szSmall, cargoDetail, x1 - (x0 + bs.x + 8.0f)).c_str());
+            ry += szSmall + 3.0f;
+        }
+        if (hasTask) {
             const std::string detail =
                 "Task: " + strings.QuestName(v.task, PrettifyName(v.task));
             dl->AddText(fSmall, szSmall, ImVec2(x0 + bs.x + 8.0f, ry), kColTextMuted,
@@ -4380,9 +4395,14 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                              " (" + FormatDistCompact(cr.sourceDist, metric) + ")";
                     srcCol = kColEmerald;
                 } else if (cr.localSpawnUnits > 0) {
-                    srcStr = "Spawn: " + cr.localSpawnSummary + " (" +
-                             std::to_string(cr.localSpawnUnits) + ")";
-                    srcCol = kColCyan;
+                    const bool isMapTrailer =
+                        cr.localSpawnSummary.find("Semi") != std::string::npos ||
+                        cr.localSpawnSummary.find("Trailer") != std::string::npos ||
+                        cr.localSpawnSummary.find("Flatbed") != std::string::npos ||
+                        cr.localSpawnSummary.find("Carrier") != std::string::npos;
+                    srcStr = std::string(isMapTrailer ? "Trailer: " : "Map: ") +
+                             cr.localSpawnSummary + " (" + std::to_string(cr.localSpawnUnits) + ")";
+                    srcCol = kColEmerald;
                 } else if (!cr.unlockQuestTitle.empty()) {
                     srcStr = "Unlock via " + cr.unlockQuestTitle;
                     srcCol = kColCyan;

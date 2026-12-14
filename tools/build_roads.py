@@ -243,18 +243,23 @@ def extract_world_trucks(level: str, lj: dict) -> list[dict]:
         is_trailer = "trailer" in name.lower()
         is_fuel = any(k in name.lower() for k in ("fuel", "cistern", "tank"))
         is_service = any(k in name.lower() for k in ("service", "repair", "maint"))
-        out.append(
-            {
-                "id": name,
-                "x": x,
-                "z": z,
-                "kind": "fuel_trailer"
-                if (is_trailer and is_fuel)
-                else ("service_trailer" if (is_trailer and is_service) else ("trailer" if is_trailer else "truck")),
-                "task": str(t.get("task") or ""),
-                "fuel": float(t.get("fuel") or 0.0),
-            }
-        )
+        entry: dict = {
+            "id": name,
+            "x": x,
+            "z": z,
+            "kind": "fuel_trailer"
+            if (is_trailer and is_fuel)
+            else ("service_trailer" if (is_trailer and is_service) else ("trailer" if is_trailer else "truck")),
+            "task": str(t.get("task") or ""),
+            "fuel": float(t.get("fuel") or 0.0),
+        }
+        linked = str(t.get("linkedObj") or t.get("uTask") or t.get("uContract") or "")
+        if linked:
+            entry["linkedObj"] = linked
+        cargo = [str(c) for c in (t.get("cargo") or []) if isinstance(c, str) and c]
+        if cargo:
+            entry["cargo"] = cargo
+        out.append(entry)
     return out
 
 

@@ -67,13 +67,15 @@ struct MissionBoardEntry {
 struct WorldVehicleEntry {
     std::string id;
     std::string displayName;
-    std::string kind;  // "truck", "fuel_trailer", "service_trailer", "trailer"
-    std::string task;  // non-empty when tied to a task/rescue objective
-    std::string levelId;  // map the vehicle sits on; lets cross-map trailer tasks resolve
+    std::string kind;       // "truck", "fuel_trailer", "service_trailer", "trailer"
+    std::string task;       // non-empty when tied to a task/rescue objective
+    std::string levelId;    // map the vehicle sits on; lets cross-map trailer tasks resolve
     float x = 0.0f;
     float z = 0.0f;
     float distMeters = 0.0f;
     float fuelLitres = 0.0f;
+    std::string linkedObj;  // non-empty when tied to a mission/contract objective
+    std::vector<std::string> cargo;  // pre-loaded packed cargo IDs spawned on this trailer/truck
 };
 
 struct MapProgressionSummary {
@@ -105,6 +107,18 @@ bool IsWaterTankVehicle(const WorldVehicleEntry& v);
 // water tankers, service/radar/generator/farming/scout/mission-bound trailers, and log carriers
 // unless `needLogs` is true).
 bool IsUsableFreeCargoTrailer(const WorldVehicleEntry& v, bool needLogs = false);
+
+// True if a world trailer/vehicle is spawned free (not tied to a mission/task) with packed cargo.
+bool IsFreePreloadedTrailer(const WorldVehicleEntry& v);
+
+// Count units of `cargoId` pre-loaded on a world vehicle/trailer.
+int PreloadedCargoCount(const WorldVehicleEntry& v, const std::string& cargoId);
+
+// Concise HUD-friendly label for a world cargo trailer (e.g. "Sideboard Semi", "Flatbed Trailer").
+std::string ShortTrailerLabel(const WorldVehicleEntry& v);
+
+// Human-readable summary of packed cargo on a trailer (e.g. "2x Concrete Blocks, 1x Metal Beams").
+std::string FormatTrailerCargoSummary(const WorldVehicleEntry& v, const StringTable& strings);
 
 // True if a world vehicle has a real fuel tank worth displaying on the Vehicle Board
 // (trucks, fuel trailers, and maintenance trailers — excludes bare flatbed/sideboard/log trailers).
