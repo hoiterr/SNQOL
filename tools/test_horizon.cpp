@@ -9,6 +9,7 @@
 #include "types.h"
 #include "hud_motion.h"
 #include "ui.h"
+#include "ui_art.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -4976,6 +4977,196 @@ int main(int argc, char** argv) {
 
             std::cout << "[PASS] Suite 34: Island Lake Lumber Mill Revival loose world cargo + gateway routing verified "
                          "(PNG=/tmp/island_lake_loose_cargo.png & /tmp/island_lake_gateway.png)\n";
+        }
+
+        // 35. UX/UI Polish Passes 1-2: CPU odometer clipping, 4-corner circular crown, F12 Tabs 0/1/3
+        {
+            auto checkBounds34 = [](const ImDrawData* dd) -> int {
+                int vtx = 0;
+                for (int li = 0; li < dd->CmdListsCount; ++li) {
+                    const ImDrawList* cl = dd->CmdLists[li];
+                    vtx += cl->VtxBuffer.Size;
+                    for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                        const ImVec2& p = cl->VtxBuffer[vi].pos;
+                        assert(std::isfinite(p.x) && std::isfinite(p.y));
+                        assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                    }
+                }
+                return vtx;
+            };
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            io.DeltaTime = 1.0f / 60.0f;
+
+            // 34a. Rolling odometer CPU-clipped vertex bounds at top & bottom screen edges
+            {
+                hud_motion::OdometerState odoEdge;
+                odoEdge.Update("99 km/h", 99.0f, 1.0f / 60.0f, 0.24f);
+                odoEdge.Update("100 km/h", 100.0f, 1.0f / 60.0f, 0.24f);
+                assert(odoEdge.AnyRolling());
+                for (int f = 0; f < 4; ++f) {
+                    odoEdge.Update("100 km/h", 100.0f, 1.0f / 60.0f, 0.24f);
+                    ImGui::NewFrame();
+                    ImDrawList* fg = ImGui::GetForegroundDrawList();
+                    ui_art::DrawOdometerText(fg, uiFonts.bold, 22.0f, ImVec2(120.0f, 60.0f),
+                                             IM_COL32(244, 242, 236, 255), "100 km/h", odoEdge,
+                                             true);
+                    ui_art::DrawOdometerText(fg, uiFonts.bold, 22.0f, ImVec2(120.0f, 1058.0f),
+                                             IM_COL32(244, 242, 236, 255), "100 km/h", odoEdge,
+                                             true);
+                    ImGui::Render();
+                    assert(checkBounds34(ImGui::GetDrawData()) > 0);
+                }
+                odoEdge.Update("99 km/h", 99.0f, 1.0f / 60.0f, 0.24f);
+                for (int f = 0; f < 4; ++f) {
+                    odoEdge.Update("99 km/h", 99.0f, 1.0f / 60.0f, 0.24f);
+                    ImGui::NewFrame();
+                    ImDrawList* fg = ImGui::GetForegroundDrawList();
+                    ui_art::DrawOdometerText(fg, uiFonts.bold, 22.0f, ImVec2(120.0f, 1058.0f),
+                                             IM_COL32(244, 242, 236, 255), "99 km/h", odoEdge,
+                                             false);
+                    ImGui::Render();
+                    assert(checkBounds34(ImGui::GetDrawData()) > 0);
+                }
+            }
+
+            // 34b. Circular Regional crown badge across all 4 minimap corners + visual capture
+            HudRuntimeState pState;
+            Config pCfg = hudCfg;
+            pCfg.circularMinimap = true;
+            pCfg.minimapZoomStep = 1;  // REGIONAL · 0
+            pCfg.showInstruments = true;
+            pCfg.showNearbyNeeds = false;
+            pCfg.showBreadcrumbs = true;
+            pCfg.showLogisticsBoard = false;
+
+            GameState pGs = hudGs;
+            pGs.forward = {0.0f, 0.0f, 1.0f};  // heading South -> (N) badge stresses 6 o'clock gap
+            pGs.speedKmh = 31.0f;
+            pGs.rollDeg = 8.0f;
+
+            SaveState pSave = msSave;
+            pSave.totalCarriedUnits = 6;
+            pSave.totalLooseUnits = 1;
+
+            RoutePlannerState pPlan = hudPlan;
+            pPlan.autoBundle = true;
+            pPlan.locked = true;
+            pPlan.allowOverpack = true;
+            pPlan.slotBudget = 4;
+            pPlan.slotBudgetManual = true;
+
+            OverlayFrame pf;
+            pf.gs = &pGs;
+            pf.save = &pSave;
+            pf.cfg = &pCfg;
+            pf.level = &pedro;
+            pf.mapTex = kMapId;
+            pf.strings = &strings;
+            pf.fonts = &uiFonts;
+            pf.planner = &pPlan;
+            pf.worldVehicles = &worldVehicles["level_us_02_04_new"];
+            pf.precomputedLogi = &hudLogi;
+            pf.state = &pState;
+
+            int regVtx = 0;
+            for (int corner = 3; corner >= 0; --corner) {
+                pCfg.minimapCorner = corner;
+                for (int f = 0; f < 3; ++f) {
+                    ImGui::NewFrame();
+                    if (corner == 0 && f == 2) {
+                        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+                        bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                                    IM_COL32(28, 36, 48, 255),
+                                                    IM_COL32(22, 28, 38, 255),
+                                                    IM_COL32(46, 52, 54, 255),
+                                                    IM_COL32(38, 44, 46, 255));
+                    }
+                    DrawOverlay(pf);
+                    ImGui::Render();
+                    regVtx = checkBounds34(ImGui::GetDrawData());
+                    assert(regVtx > 400);
+                }
+                if (corner == 0) {
+                    ImageRGBA regImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                    Rasterize(ImGui::GetDrawData(), regImg, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                    assert(stbi_write_png("/tmp/hud_polish_regional.png", regImg.w, regImg.h, 4,
+                                          regImg.px.data(), regImg.w * 4) != 0);
+                }
+            }
+
+            // 34c. F12 Board Polish: Tab 0 Frame-1, Tab 1 Missions, Tab 3 Color-Coded Status Chips
+            pState.Reset();
+            pCfg.minimapCorner = 0;
+            pCfg.minimapZoomStep = 0;
+            pCfg.showLogisticsBoard = true;
+            pCfg.boardTab = 0;
+
+            ImGui::NewFrame();
+            ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(
+                ImVec2(0, 0), ImVec2(1920, 1080), IM_COL32(24, 30, 40, 255),
+                IM_COL32(20, 24, 32, 255), IM_COL32(38, 44, 46, 255), IM_COL32(32, 36, 40, 255));
+            DrawOverlay(pf);
+            ImGui::Render();
+            const int t0Vtx = checkBounds34(ImGui::GetDrawData());
+            assert(t0Vtx > 600);
+            assert(pState.board.openSpring.value >= 0.55f);
+            {
+                ImageRGBA t0Img{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                Rasterize(ImGui::GetDrawData(), t0Img, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                assert(stbi_write_png("/tmp/hud_polish_board_t0.png", t0Img.w, t0Img.h, 4,
+                                      t0Img.px.data(), t0Img.w * 4) != 0);
+            }
+
+            pCfg.boardTab = 1;
+            for (int f = 0; f < 2; ++f) {
+                ImGui::NewFrame();
+                DrawOverlay(pf);
+                ImGui::Render();
+                assert(checkBounds34(ImGui::GetDrawData()) > 500);
+            }
+
+            pCfg.boardTab = 3;
+            int t3Vtx = 0;
+            for (int f = 0; f < 16; ++f) {
+                ImGui::NewFrame();
+                if (f == 15) {
+                    ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(
+                        ImVec2(0, 0), ImVec2(1920, 1080), IM_COL32(24, 30, 40, 255),
+                        IM_COL32(20, 24, 32, 255), IM_COL32(38, 44, 46, 255),
+                        IM_COL32(32, 36, 40, 255));
+                }
+                DrawOverlay(pf);
+                ImGui::Render();
+                t3Vtx = checkBounds34(ImGui::GetDrawData());
+                assert(t3Vtx > 500);
+            }
+            {
+                ImageRGBA t3Img{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                Rasterize(ImGui::GetDrawData(), t3Img, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                assert(stbi_write_png("/tmp/hud_polish_board_t3.png", t3Img.w, t3Img.h, 4,
+                                      t3Img.px.data(), t3Img.w * 4) != 0);
+            }
+
+            // 34d. 60-frame latency check
+            pCfg.showLogisticsBoard = false;
+            const auto tStart34 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 60; ++f) {
+                pGs.speedKmh = 20.0f + static_cast<float>(f % 12);
+                ImGui::NewFrame();
+                DrawOverlay(pf);
+                ImGui::Render();
+            }
+            const auto tEnd34 = std::chrono::steady_clock::now();
+            const double us34 =
+                std::chrono::duration<double, std::micro>(tEnd34 - tStart34).count() / 60.0;
+            assert(us34 < 5000.0);
+
+            std::cout << "[PASS] C++20 UX/UI Polish Passes 1-2 verified (regVtx=" << regVtx
+                      << ", t0Vtx=" << t0Vtx << ", t3Vtx=" << t3Vtx
+                      << ", DrawOverlay=" << static_cast<int>(us34)
+                      << " us/frame, PNG=/tmp/hud_polish_regional.png, "
+                         "/tmp/hud_polish_board_t0.png, /tmp/hud_polish_board_t3.png)\n";
         }
     }
 
