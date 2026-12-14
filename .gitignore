@@ -1,6 +1,9 @@
 # Download cache for tools/build_data.py; regenerated on demand.
 /tools/cache/
 
+# Incremental object files from build.sh (build/obj/).
+/build/
+
 # Python bytecode
 __pycache__/
 *.py[cod]

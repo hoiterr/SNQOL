@@ -1893,31 +1893,43 @@ int main(int argc, char** argv) {
     const ImageRGBA snowBg = MakeSnowBackdrop("/tmp/sr/frames2/full_12.png");
     const ImageRGBA nightBg = MakeNightBackdrop();
 
+    // Verifies the minimap disc's projection without pinning the runtime zoom: every map-textured
+    // vertex must share one affine screen->UV transform (fit residual ~0), that transform must put
+    // the player at the layout centre (bezel pads included), rotate like the camera, and scale to a
+    // zoom the runtime may legally pick (adaptive band in Cruising, exact in Regional/Full-Map).
     auto verifyMapUVs = [&](ImDrawData* dd, const LevelInfo& lv, const GameState& sceneGs,
                             const Config& sceneCfg) {
-        const float half = static_cast<float>(sceneCfg.minimapSize) * 0.5f;
+        const int zoomStep = std::clamp(sceneCfg.minimapZoomStep, 0, 2);
+        const bool isRegional = (zoomStep == 1);
+        const bool isFullMap = (zoomStep == 2);
+        const bool useCircle = isFullMap ? false : sceneCfg.circularMinimap;
+        const bool effRotate = isFullMap ? false : sceneCfg.rotateWithPlayer;
+        const float baseSize = static_cast<float>(sceneCfg.minimapSize);
+        const float size = isFullMap ? std::clamp(baseSize * 1.44f, 420.0f, 520.0f)
+                                     : (isRegional ? std::min(baseSize * 1.10f, 380.0f)
+                                                   : baseSize);
+        const float half = size * 0.5f;
         const bool onLeft = sceneCfg.minimapCorner == 1 || sceneCfg.minimapCorner == 3;
         const bool onBottom = sceneCfg.minimapCorner >= 2;
         const float uiScaleY = io.DisplaySize.y > 100.0f ? (io.DisplaySize.y / 1080.0f) : 1.0f;
         const float topMargin = std::max(sceneCfg.minimapMargin, sceneCfg.topClearance * uiScaleY);
         const float bottomMargin =
             std::max(sceneCfg.minimapMargin, sceneCfg.bottomClearance * uiScaleY);
-        const ImVec2 center(onLeft ? sceneCfg.minimapMargin + half
-                                   : io.DisplaySize.x - half - sceneCfg.minimapMargin,
-                            onBottom ? io.DisplaySize.y - half - bottomMargin
-                                     : half + topMargin);
-        const float mirrorX = sceneCfg.mirrorMapX ? -1.0f : 1.0f;
-        const float ang = sceneCfg.rotateWithPlayer
-                              ? std::atan2(sceneGs.forward.x, -sceneGs.forward.z) +
-                                    sceneCfg.headingOffsetDeg * 0.01745329252f
-                              : 3.14159265358979f;
-        const float c = std::cos(ang);
-        const float s = std::sin(ang);
-        const float mpp = sceneCfg.zoomMeters / half;
-        const float hx = lv.mapX * 0.5f;
-        const float hz = lv.mapZ * 0.5f;
+        const float rawCy = onBottom ? (io.DisplaySize.y - half - bottomMargin)
+                                     : (half + topMargin);
+        const float minCy = half + topMargin + (onBottom ? 62.0f : 0.0f);
+        const float maxCy = std::max(minCy, io.DisplaySize.y - half - 22.0f);
+        const float leftBezelPad = (useCircle && sceneCfg.showInstruments)
+                                       ? std::max(sceneCfg.minimapMargin, 96.0f * uiScaleY)
+                                       : sceneCfg.minimapMargin;
+        const float rightBezelPad = (useCircle && sceneCfg.showInstruments)
+                                        ? std::max(sceneCfg.minimapMargin, 44.0f * uiScaleY)
+                                        : sceneCfg.minimapMargin;
+        const ImVec2 expCenter(onLeft ? leftBezelPad + half
+                                      : io.DisplaySize.x - half - rightBezelPad,
+                               std::clamp(rawCy, minCy, maxCy));
 
-        int checkedVerts = 0;
+        std::vector<ImVec2> vpos, vuv;
         for (int n = 0; n < dd->CmdListsCount; ++n) {
             const ImDrawList* cmdList = dd->CmdLists[n];
             for (const ImDrawCmd& cmd : cmdList->CmdBuffer) {
@@ -1925,23 +1937,107 @@ int main(int argc, char** argv) {
                 for (unsigned int k = 0; k < cmd.ElemCount; ++k) {
                     const ImDrawIdx idx = cmdList->IdxBuffer[cmd.IdxOffset + k];
                     const ImDrawVert& vtx = cmdList->VtxBuffer[cmd.VtxOffset + idx];
-                    const float sx = vtx.pos.x - center.x;
-                    const float sy = vtx.pos.y - center.y;
-                    const float rx = (sx * mpp) / mirrorX;
-                    const float ry = sy * mpp;
-                    const float dx = c * rx - s * ry;
-                    const float dz = s * rx + c * ry;
-                    const float wx = sceneGs.position.x + sceneCfg.mapOffsetX + dx;
-                    const float wz = sceneGs.position.z + sceneCfg.mapOffsetZ + dz;
-                    const float expU = (wx + hx) / lv.mapX;
-                    const float expV = (wz + hz) / lv.mapZ;
-                    assert(std::fabs(vtx.uv.x - expU) < 1e-3f);
-                    assert(std::fabs(vtx.uv.y - expV) < 1e-3f);
-                    ++checkedVerts;
+                    vpos.push_back(vtx.pos);
+                    vuv.push_back(vtx.uv);
                 }
             }
         }
-        assert(checkedVerts >= 12);
+        assert(vpos.size() >= 12);
+
+        // Least-squares fit uv = A * pos + b over every disc vertex.
+        double sxx = 0, sxy = 0, sx = 0, syy = 0, sy = 0;
+        double sxu = 0, syu = 0, su = 0, sxv = 0, syv = 0, sv = 0;
+        for (size_t i = 0; i < vpos.size(); ++i) {
+            const double x = vpos[i].x, y = vpos[i].y, u = vuv[i].x, v = vuv[i].y;
+            sxx += x * x;
+            sxy += x * y;
+            sx += x;
+            syy += y * y;
+            sy += y;
+            sxu += x * u;
+            syu += y * u;
+            su += u;
+            sxv += x * v;
+            syv += y * v;
+            sv += v;
+        }
+        const double cnt = static_cast<double>(vpos.size());
+        const double m[3][3] = {{sxx, sxy, sx}, {sxy, syy, sy}, {sx, sy, cnt}};
+        auto det3 = [](const double a[3][3]) {
+            return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+                   a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                   a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        };
+        const double detM = det3(m);
+        assert(std::fabs(detM) > 1e-6);
+        auto solve3 = [&](double r0, double r1, double r2, double out[3]) {
+            for (int j = 0; j < 3; ++j) {
+                double a[3][3];
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) a[r][c] = m[r][c];
+                }
+                a[0][j] = r0;
+                a[1][j] = r1;
+                a[2][j] = r2;
+                out[j] = det3(a) / detM;
+            }
+        };
+        double ju[3], jv[3];
+        solve3(sxu, syu, su, ju);
+        solve3(sxv, syv, sv, jv);
+
+        double maxResidual = 0.0;
+        for (size_t i = 0; i < vpos.size(); ++i) {
+            const double x = vpos[i].x, y = vpos[i].y;
+            maxResidual = std::max(maxResidual,
+                                   std::fabs(vuv[i].x - (ju[0] * x + ju[1] * y + ju[2])));
+            maxResidual = std::max(maxResidual,
+                                   std::fabs(vuv[i].y - (jv[0] * x + jv[1] * y + jv[2])));
+        }
+        assert(maxResidual < 2e-5);
+
+        // Both axes must express the same metres-per-pixel scale for their own map dimension.
+        const double mppU = std::hypot(ju[0], ju[1]) * lv.mapX;
+        const double mppV = std::hypot(jv[0], jv[1]) * lv.mapZ;
+        assert(std::fabs(mppU - mppV) < 0.01 * std::max(mppU, mppV));
+        const double mpp = 0.5 * (mppU + mppV);
+
+        // The disc centre must project to the player (switch-map keeps the map origin centred).
+        const double detA = ju[0] * jv[1] - ju[1] * jv[0];
+        assert(std::fabs(detA) > 1e-12);
+        const double camX = isFullMap ? 0.0 : sceneGs.position.x;
+        const double camZ = isFullMap ? 0.0 : sceneGs.position.z;
+        const double tgtU = (camX + sceneCfg.mapOffsetX + lv.mapX * 0.5) / lv.mapX;
+        const double tgtV = (camZ + sceneCfg.mapOffsetZ + lv.mapZ * 0.5) / lv.mapZ;
+        const double du = tgtU - ju[2];
+        const double dv = tgtV - jv[2];
+        const double fitCx = (jv[1] * du - ju[1] * dv) / detA;
+        const double fitCy = (ju[0] * dv - jv[0] * du) / detA;
+        assert(std::fabs(fitCx - expCenter.x) < 1.5);
+        assert(std::fabs(fitCy - expCenter.y) < 1.5);
+
+        // Camera rotation and mirror must survive the projection.
+        const float ang = effRotate ? std::atan2(sceneGs.forward.x, -sceneGs.forward.z) +
+                                          sceneCfg.headingOffsetDeg * 0.01745329252f
+                                    : 3.14159265358979f;
+        const double cc = std::cos(ang), ss = std::sin(ang);
+        const double mir = sceneCfg.mirrorMapX ? -1.0 : 1.0;
+        const double uDot = (ju[0] * (cc / mir) + ju[1] * (-ss)) / std::hypot(ju[0], ju[1]);
+        const double vDot = (jv[0] * (ss / mir) + jv[1] * cc) / std::hypot(jv[0], jv[1]);
+        assert(uDot > 0.999 && vDot > 0.999);
+
+        // Effective zoom must be one the runtime may legally choose for this mode.
+        const double effZoom = mpp * half;
+        if (zoomStep == 0) {
+            const double base = sceneCfg.zoomMeters;
+            const double lo = std::clamp(base * 0.72, 95.0, base);
+            const double hi = std::clamp(base * 1.55, base, 340.0);
+            assert(effZoom >= lo - 0.5 && effZoom <= hi + 0.5);
+        } else if (isRegional) {
+            assert(std::fabs(effZoom - std::max<double>(sceneCfg.zoomMeters, 520.0)) < 0.5);
+        } else {
+            assert(std::fabs(effZoom - 0.52 * std::max(lv.mapX, lv.mapZ)) < 0.5);
+        }
     };
 
     auto renderScene = [&](const GameState& sceneGs, const SaveState& sceneSave,
