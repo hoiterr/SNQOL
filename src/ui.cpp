@@ -251,38 +251,29 @@ void DrawBearingArrow(ImDrawList* dl, const ImVec2& center, float radius, float 
 
 // --- Minimap polygon clipper & textured disc drawer ---
 
-struct MapVert {
-    ImVec2 pos;
-    ImVec2 uv;
-};
-
 template <typename EvalFn>
-void ClipPolygonHalfPlane(const std::vector<MapVert>& in, std::vector<MapVert>& out,
-                          EvalFn&& eval) {
+void ClipPolygonHalfPlane(const std::vector<HudMapVertScratch>& in,
+                          std::vector<HudMapVertScratch>& out, EvalFn&& eval) {
     out.clear();
     if (in.empty()) return;
     const size_t n = in.size();
     for (size_t i = 0; i < n; ++i) {
-        const MapVert& a = in[i];
-        const MapVert& b = in[(i + 1) % n];
-        const float fa = eval(a.uv);
-        const float fb = eval(b.uv);
+        const HudMapVertScratch& a = in[i];
+        const HudMapVertScratch& b = in[(i + 1) % n];
+        const float fa = eval(a.u, a.v);
+        const float fb = eval(b.u, b.v);
         const bool ina = fa >= 0.0f;
         const bool inb = fb >= 0.0f;
         if (ina && inb) {
             out.push_back(b);
         } else if (ina && !inb) {
             const float t = fa / (fa - fb);
-            out.push_back(MapVert{ImVec2(a.pos.x + t * (b.pos.x - a.pos.x),
-                                         a.pos.y + t * (b.pos.y - a.pos.y)),
-                                  ImVec2(a.uv.x + t * (b.uv.x - a.uv.x),
-                                         a.uv.y + t * (b.uv.y - a.uv.y))});
+            out.push_back(HudMapVertScratch{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
+                                            a.u + t * (b.u - a.u), a.v + t * (b.v - a.v)});
         } else if (!ina && inb) {
             const float t = fa / (fa - fb);
-            out.push_back(MapVert{ImVec2(a.pos.x + t * (b.pos.x - a.pos.x),
-                                         a.pos.y + t * (b.pos.y - a.pos.y)),
-                                  ImVec2(a.uv.x + t * (b.uv.x - a.uv.x),
-                                         a.uv.y + t * (b.uv.y - a.uv.y))});
+            out.push_back(HudMapVertScratch{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
+                                            a.u + t * (b.u - a.u), a.v + t * (b.v - a.v)});
             out.push_back(b);
         }
     }
@@ -290,14 +281,15 @@ void ClipPolygonHalfPlane(const std::vector<MapVert>& in, std::vector<MapVert>& 
 
 void DrawTexturedMapPoly(ImDrawList* dl, ImTextureID texture, const ImVec2& center, float half,
                          bool circular, float mapPx, float mapPz, float c, float s, float mpp,
-                         float mirrorX, float mapX, float mapZ, ImU32 tint) {
+                         float mirrorX, float mapX, float mapZ, ImU32 tint,
+                         HudRuntimeState::FrameScratch& scratch) {
     if (!texture || mapX <= 0.0f || mapZ <= 0.0f || (tint & IM_COL32_A_MASK) == 0) return;
 
     const float hx = mapX * 0.5f;
     const float hz = mapZ * 0.5f;
-    auto screenToUv = [&](const ImVec2& p) -> ImVec2 {
-        const float sx = p.x - center.x;
-        const float sy = p.y - center.y;
+    auto screenToUv = [&](float px, float py) -> ImVec2 {
+        const float sx = px - center.x;
+        const float sy = py - center.y;
         const float rx = (sx * mpp) / mirrorX;
         const float ry = sy * mpp;
         const float dx = c * rx - s * ry;
@@ -307,15 +299,19 @@ void DrawTexturedMapPoly(ImDrawList* dl, ImTextureID texture, const ImVec2& cent
         return ImVec2((wx + hx) / mapX, (wz + hz) / mapZ);
     };
 
-    std::vector<MapVert> poly;
+    auto& poly = scratch.mapPolyA;
+    auto& tmp = scratch.mapPolyB;
+    poly.clear();
     if (circular) {
         constexpr int kSegs = 72;
-        poly.reserve(kSegs);
+        if (poly.capacity() < kSegs) poly.reserve(kSegs);
         const float r = std::max(4.0f, half - 1.0f);
         for (int i = 0; i < kSegs; ++i) {
             const float a = (kTwoPi * static_cast<float>(i)) / static_cast<float>(kSegs);
-            const ImVec2 p(center.x + std::cos(a) * r, center.y + std::sin(a) * r);
-            poly.push_back(MapVert{p, screenToUv(p)});
+            const float px = center.x + std::cos(a) * r;
+            const float py = center.y + std::sin(a) * r;
+            const ImVec2 uv = screenToUv(px, py);
+            poly.push_back(HudMapVertScratch{px, py, uv.x, uv.y});
         }
     } else {
         const ImVec2 corners[4] = {
@@ -324,14 +320,16 @@ void DrawTexturedMapPoly(ImDrawList* dl, ImTextureID texture, const ImVec2& cent
             ImVec2(center.x + half, center.y + half),
             ImVec2(center.x - half, center.y + half),
         };
-        for (const ImVec2& p : corners) poly.push_back(MapVert{p, screenToUv(p)});
+        for (const ImVec2& p : corners) {
+            const ImVec2 uv = screenToUv(p.x, p.y);
+            poly.push_back(HudMapVertScratch{p.x, p.y, uv.x, uv.y});
+        }
     }
 
-    std::vector<MapVert> tmp;
-    ClipPolygonHalfPlane(poly, tmp, [](const ImVec2& uv) { return uv.x; });
-    ClipPolygonHalfPlane(tmp, poly, [](const ImVec2& uv) { return 1.0f - uv.x; });
-    ClipPolygonHalfPlane(poly, tmp, [](const ImVec2& uv) { return uv.y; });
-    ClipPolygonHalfPlane(tmp, poly, [](const ImVec2& uv) { return 1.0f - uv.y; });
+    ClipPolygonHalfPlane(poly, tmp, [](float u, float) { return u; });
+    ClipPolygonHalfPlane(tmp, poly, [](float u, float) { return 1.0f - u; });
+    ClipPolygonHalfPlane(poly, tmp, [](float, float v) { return v; });
+    ClipPolygonHalfPlane(tmp, poly, [](float, float v) { return 1.0f - v; });
 
     if (poly.size() < 3) return;
 
@@ -342,7 +340,7 @@ void DrawTexturedMapPoly(ImDrawList* dl, ImTextureID texture, const ImVec2& cent
     dl->PrimReserve((n - 2) * 3, n);
     const ImDrawIdx baseIdx = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
     for (int i = 0; i < n; ++i) {
-        dl->PrimWriteVtx(poly[i].pos, poly[i].uv, tint);
+        dl->PrimWriteVtx(ImVec2(poly[i].x, poly[i].y), ImVec2(poly[i].u, poly[i].v), tint);
     }
     for (int i = 1; i + 1 < n; ++i) {
         dl->PrimWriteIdx(baseIdx);
@@ -354,36 +352,6 @@ void DrawTexturedMapPoly(ImDrawList* dl, ImTextureID texture, const ImVec2& cent
 }
 
 enum class MarkerShape { TriangleUp, TriangleDown, Diamond, Square, Circle, Ring, Star, Flag };
-
-MarkerShape ShapeFor(const Zone& z) {
-    if (HasType(z, "pickup") || HasType(z, "pickup_manual")) return MarkerShape::TriangleUp;
-    if (HasType(z, "dropoff")) return MarkerShape::TriangleDown;
-    if (HasType(z, "objective") || HasType(z, "objective_cargo")) return MarkerShape::Diamond;
-    if (HasType(z, "garage") || HasType(z, "garage_exit")) return MarkerShape::Square;
-    if (HasType(z, "fuel") || HasType(z, "refuel")) return MarkerShape::Circle;
-    if (HasType(z, "trailer")) return MarkerShape::Diamond;
-    if (HasType(z, "watchpoint")) return MarkerShape::Ring;
-    if (HasType(z, "upgrade")) return MarkerShape::Star;
-    return MarkerShape::Circle;
-}
-
-ImU32 ZoneColor(const Zone& z, const Config& cfg) {
-    if (HasType(z, "pickup") && cfg.showPickup) return IM_COL32(60, 220, 120, 240);
-    if (HasType(z, "pickup_manual") && cfg.showPickup) return IM_COL32(45, 175, 105, 225);
-    if (HasType(z, "dropoff") && cfg.showDropoff) return IM_COL32(255, 140, 48, 240);
-    if (HasType(z, "objective") && cfg.showDropoff) return IM_COL32(255, 85, 165, 240);
-    if (HasType(z, "objective_cargo") && cfg.showDropoff) return IM_COL32(255, 95, 120, 240);
-    if (HasType(z, "garage") && cfg.showGarage) return IM_COL32(80, 155, 255, 240);
-    if (HasType(z, "garage_exit") && cfg.showGarage) return IM_COL32(75, 110, 205, 215);
-    if (HasType(z, "fuel") && cfg.showFuel) return IM_COL32(255, 215, 64, 245);
-    if (HasType(z, "refuel") && cfg.showFuel) return IM_COL32(255, 195, 64, 225);
-    if (HasType(z, "trailer") && cfg.showTrailer) return IM_COL32(185, 120, 255, 235);
-    if (HasType(z, "watchpoint") && cfg.showWatchpoint) return IM_COL32(64, 220, 255, 235);
-    if (HasType(z, "upgrade") && cfg.showUpgrade) return IM_COL32(255, 205, 70, 245);
-    if ((HasType(z, "gateway") || HasType(z, "gateway_winch")) && cfg.showGateway)
-        return IM_COL32(190, 200, 210, 220);
-    return 0;
-}
 
 void DrawShape(ImDrawList* dl, const ImVec2& p, float r, ImU32 color, MarkerShape shape) {
     const ImU32 outline = IM_COL32(6, 10, 14, 230);
@@ -458,6 +426,150 @@ void DrawShape(ImDrawList* dl, const ImVec2& p, float r, ImU32 color, MarkerShap
                                   ImVec2(p.x - r * 0.45f, p.y + r * 0.15f), color);
             break;
         }
+    }
+}
+
+ImU32 MinimapGlyphColor(MinimapZoneGlyph glyph) {
+    switch (glyph) {
+        case MinimapZoneGlyph::Fuel:         return kColFuelYellow;
+        case MinimapZoneGlyph::Garage:       return IM_COL32(82, 162, 255, 245);
+        case MinimapZoneGlyph::TrailerStore: return IM_COL32(94, 214, 208, 245);
+        case MinimapZoneGlyph::Gateway:      return IM_COL32(210, 222, 236, 245);
+        case MinimapZoneGlyph::Warehouse:    return IM_COL32(52, 214, 146, 245);
+        case MinimapZoneGlyph::CraftYard:    return IM_COL32(146, 152, 255, 245);
+        case MinimapZoneGlyph::Watchtower:   return IM_COL32(68, 216, 255, 245);
+        case MinimapZoneGlyph::Upgrade:      return IM_COL32(196, 134, 255, 245);
+        case MinimapZoneGlyph::Dropoff:      return IM_COL32(255, 146, 56, 235);
+        case MinimapZoneGlyph::Objective:    return IM_COL32(255, 102, 152, 235);
+        case MinimapZoneGlyph::GarageExit:   return IM_COL32(82, 128, 214, 210);
+        case MinimapZoneGlyph::None:         return 0;
+    }
+    return 0;
+}
+
+// Draws a zoom-stable, high-contrast minimap landmark badge with an unmistakable pictorial glyph.
+// Facilities (Garage, Warehouse, CraftYard, TrailerStore) use rounded square plates;
+// field landmarks (Fuel, Gateway, Watchtower, Upgrade) use circular plates;
+// ambient zones stay compact geometric dots so they never compete with essential landmarks.
+void DrawMinimapZoneIcon(ImDrawList* dl, const ImVec2& p, float r, MinimapZoneGlyph glyph,
+                         float alpha) {
+    const ImU32 rawCol = MinimapGlyphColor(glyph);
+    if (rawCol == 0 || alpha <= 0.02f) return;
+    const ImU32 col = ScaleAlpha(rawCol, alpha);
+    const ImU32 bg = ScaleAlpha(IM_COL32(10, 14, 19, 234), alpha);
+    const ImU32 halo = ScaleAlpha(IM_COL32(4, 6, 10, 195), alpha);
+
+    auto drawSquarePlate = [&]() {
+        const float hs = r * 0.96f;
+        const float rnd = std::max(2.0f, r * 0.34f);
+        dl->AddRectFilled(ImVec2(p.x - hs - 1.0f, p.y - hs - 1.0f),
+                          ImVec2(p.x + hs + 1.0f, p.y + hs + 1.0f), halo, rnd + 0.8f);
+        dl->AddRectFilled(ImVec2(p.x - hs, p.y - hs), ImVec2(p.x + hs, p.y + hs), bg, rnd);
+        dl->AddRect(ImVec2(p.x - hs, p.y - hs), ImVec2(p.x + hs, p.y + hs), col, rnd, 0, 1.55f);
+    };
+    auto drawCirclePlate = [&]() {
+        dl->AddCircleFilled(p, r + 1.1f, halo, 18);
+        dl->AddCircleFilled(p, r, bg, 18);
+        dl->AddCircle(p, r, col, 18, 1.55f);
+    };
+
+    switch (glyph) {
+        case MinimapZoneGlyph::Fuel: {
+            drawCirclePlate();
+            DrawIconFuelDrop(dl, ImVec2(p.x, p.y + r * 0.04f), r * 0.62f, col);
+            break;
+        }
+        case MinimapZoneGlyph::Garage: {
+            drawSquarePlate();
+            // Peaked garage roof + bay doorway silhouette
+            const ImVec2 roof[3] = {
+                ImVec2(p.x - r * 0.56f, p.y - r * 0.04f),
+                ImVec2(p.x, p.y - r * 0.56f),
+                ImVec2(p.x + r * 0.56f, p.y - r * 0.04f),
+            };
+            dl->AddPolyline(roof, 3, col, 0, 1.65f);
+            dl->AddRectFilled(ImVec2(p.x - r * 0.40f, p.y - r * 0.04f),
+                              ImVec2(p.x + r * 0.40f, p.y + r * 0.52f), col, 0.8f);
+            dl->AddRectFilled(ImVec2(p.x - r * 0.19f, p.y + r * 0.14f),
+                              ImVec2(p.x + r * 0.19f, p.y + r * 0.52f), bg, 0.5f);
+            break;
+        }
+        case MinimapZoneGlyph::TrailerStore: {
+            drawSquarePlate();
+            // Flatbed trailer deck + hitch tongue + dual wheels
+            dl->AddRectFilled(ImVec2(p.x - r * 0.54f, p.y - r * 0.24f),
+                              ImVec2(p.x + r * 0.34f, p.y + r * 0.14f), col, 0.8f);
+            dl->AddLine(ImVec2(p.x + r * 0.32f, p.y + r * 0.06f),
+                        ImVec2(p.x + r * 0.60f, p.y + r * 0.06f), col, 1.5f);
+            dl->AddCircleFilled(ImVec2(p.x - r * 0.26f, p.y + r * 0.34f), r * 0.19f, col, 10);
+            dl->AddCircleFilled(ImVec2(p.x + r * 0.12f, p.y + r * 0.34f), r * 0.19f, col, 10);
+            break;
+        }
+        case MinimapZoneGlyph::Gateway: {
+            drawCirclePlate();
+            // Crisp double-chevron map transition portal (>>)
+            const float dx = r * 0.24f;
+            const float dy = r * 0.38f;
+            for (float ox : {-dx * 0.72f, dx * 0.68f}) {
+                const ImVec2 chev[3] = {
+                    ImVec2(p.x + ox - dx * 0.65f, p.y - dy),
+                    ImVec2(p.x + ox + dx * 0.55f, p.y),
+                    ImVec2(p.x + ox - dx * 0.65f, p.y + dy),
+                };
+                dl->AddPolyline(chev, 3, col, 0, 1.55f);
+            }
+            break;
+        }
+        case MinimapZoneGlyph::Warehouse: {
+            drawSquarePlate();
+            // Cargo crate box with horizontal plank groove
+            const ImVec2 c0(p.x - r * 0.46f, p.y - r * 0.44f);
+            const ImVec2 c1(p.x + r * 0.46f, p.y + r * 0.44f);
+            dl->AddRectFilled(c0, c1, col, 1.0f);
+            dl->AddLine(ImVec2(c0.x + 1.0f, p.y), ImVec2(c1.x - 1.0f, p.y), bg, 1.35f);
+            dl->AddLine(ImVec2(p.x, c0.y + 1.0f), ImVec2(p.x, p.y), bg, 1.25f);
+            break;
+        }
+        case MinimapZoneGlyph::CraftYard: {
+            drawSquarePlate();
+            // Interlocking craft diamond + emerald center spark
+            const ImVec2 pts[4] = {
+                ImVec2(p.x, p.y - r * 0.54f),
+                ImVec2(p.x + r * 0.54f, p.y),
+                ImVec2(p.x, p.y + r * 0.54f),
+                ImVec2(p.x - r * 0.54f, p.y),
+            };
+            dl->AddConvexPolyFilled(pts, 4, col);
+            dl->AddCircleFilled(p, r * 0.20f, ScaleAlpha(kColEmerald, alpha), 10);
+            break;
+        }
+        case MinimapZoneGlyph::Watchtower: {
+            drawCirclePlate();
+            // Tapered lookout tower tripod + glowing apex eye
+            const ImVec2 top(p.x, p.y - r * 0.42f);
+            dl->AddLine(ImVec2(p.x - r * 0.42f, p.y + r * 0.48f), top, col, 1.55f);
+            dl->AddLine(ImVec2(p.x + r * 0.42f, p.y + r * 0.48f), top, col, 1.55f);
+            dl->AddLine(ImVec2(p.x - r * 0.26f, p.y + r * 0.14f),
+                        ImVec2(p.x + r * 0.26f, p.y + r * 0.14f), col, 1.35f);
+            dl->AddCircleFilled(top, r * 0.20f, col, 10);
+            break;
+        }
+        case MinimapZoneGlyph::Upgrade: {
+            drawCirclePlate();
+            DrawShape(dl, p, r * 0.56f, col, MarkerShape::Star);
+            break;
+        }
+        case MinimapZoneGlyph::Dropoff:
+            DrawShape(dl, p, r, col, MarkerShape::TriangleDown);
+            break;
+        case MinimapZoneGlyph::Objective:
+            DrawShape(dl, p, r, col, MarkerShape::Diamond);
+            break;
+        case MinimapZoneGlyph::GarageExit:
+            DrawShape(dl, p, r * 0.90f, col, MarkerShape::Square);
+            break;
+        case MinimapZoneGlyph::None:
+            break;
     }
 }
 
@@ -577,26 +689,15 @@ struct MicroLabel {
     int priority;
 };
 
-void UpdateBreadcrumbs(std::vector<Vec3>& crumbs, std::string& crumbLevel, const LevelInfo& level,
-                       const GameState& gs) {
-    if (crumbLevel != level.id) {
-        crumbLevel = level.id;
-        crumbs.clear();
+ImU32 SurfaceLegColor(ImU32 baseCol, RoadSurfaceKind surf) {
+    switch (surf) {
+        case RoadSurfaceKind::Tarmac: return baseCol;
+        case RoadSurfaceKind::Dirt:
+            return (baseCol == kColAmber) ? IM_COL32(236, 146, 52, 248)
+                                          : IM_COL32(236, 174, 68, 248);
+        case RoadSurfaceKind::MudOffroad: return IM_COL32(232, 82, 62, 255);
     }
-    if (!gs.valid) return;
-    if (!crumbs.empty()) {
-        const Vec3& last = crumbs.back();
-        const float d = std::hypot(gs.position.x - last.x, gs.position.z - last.z);
-        if (d >= 120.0f) {
-            crumbs.clear();
-        } else if (d < 10.0f) {
-            return;
-        }
-    }
-    crumbs.push_back(gs.position);
-    if (crumbs.size() > 160) {
-        crumbs.erase(crumbs.begin());
-    }
+    return baseCol;
 }
 
 bool ClipSegmentToMap(const ImVec2& a, const ImVec2& b, const ImVec2& center, float maxR,
@@ -643,36 +744,67 @@ bool ClipSegmentToMap(const ImVec2& a, const ImVec2& b, const ImVec2& center, fl
 bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, float camX,
                              float camZ, float c, float s, float mpp, float mirrorX,
                              const ImVec2& center, float clipR, bool circular, ImU32 col,
-                             float thickness, bool dashed, bool withChevrons) {
+                             float thickness, bool dashed, bool withChevrons,
+                             HudRuntimeState::FrameScratch& scratch,
+                             const RoadNavGrid* roadGrid = nullptr,
+                             uint64_t activeBlockerMask = 0ULL,
+                             uint64_t builtBlockerMask = 0ULL) {
     if (worldPts.size() < 2) return false;
 
-    struct ClippedSeg {
-        ImVec2 p0;
-        ImVec2 p1;
-        float len;
-    };
-    static std::vector<ClippedSeg> segs;
+    const bool useSurfaceCoding = (!dashed && roadGrid != nullptr && roadGrid->loaded());
+
+    auto& segs = scratch.clippedSegs;
     segs.clear();
-    if (segs.capacity() < worldPts.size()) {
-        segs.reserve(worldPts.size());
+    if (segs.capacity() < worldPts.size() * 2) {
+        segs.reserve(worldPts.size() * 2);
     }
 
-    ImVec2 prev = WorldToMap(worldPts[0].x - camX, worldPts[0].z - camZ, c, s, mpp, mirrorX, center);
-    for (size_t i = 1; i < worldPts.size(); ++i) {
-        const ImVec2 cur =
-            WorldToMap(worldPts[i].x - camX, worldPts[i].z - camZ, c, s, mpp, mirrorX, center);
+    auto emitWorldSubSeg = [&](const Vec2& wa, const Vec2& wb) {
+        const ImVec2 pa = WorldToMap(wa.x - camX, wa.z - camZ, c, s, mpp, mirrorX, center);
+        const ImVec2 pb = WorldToMap(wb.x - camX, wb.z - camZ, c, s, mpp, mirrorX, center);
         float t0 = 0.0f, t1 = 1.0f;
-        if (ClipSegmentToMap(prev, cur, center, clipR, circular, t0, t1)) {
-            const float dx = cur.x - prev.x;
-            const float dy = cur.y - prev.y;
-            const ImVec2 c0(prev.x + dx * t0, prev.y + dy * t0);
-            const ImVec2 c1(prev.x + dx * t1, prev.y + dy * t1);
-            const float clen = std::hypot(c1.x - c0.x, c1.y - c0.y);
-            if (clen >= 0.7f) {
-                segs.push_back(ClippedSeg{c0, c1, clen});
+        if (!ClipSegmentToMap(pa, pb, center, clipR, circular, t0, t1)) return;
+        const float dx = pb.x - pa.x;
+        const float dy = pb.y - pa.y;
+        const ImVec2 c0(pa.x + dx * t0, pa.y + dy * t0);
+        const ImVec2 c1(pa.x + dx * t1, pa.y + dy * t1);
+        const float clen = std::hypot(c1.x - c0.x, c1.y - c0.y);
+        if (clen < 0.7f) return;
+
+        ImU32 segCol = col;
+        float widthBoost = 0.0f;
+        if (useSurfaceCoding) {
+            const float midT = 0.5f * (t0 + t1);
+            const float mx = wa.x + (wb.x - wa.x) * midT;
+            const float mz = wa.z + (wb.z - wa.z) * midT;
+            const float cost =
+                roadGrid->SampleEffectiveCostAt(mx, mz, activeBlockerMask, builtBlockerMask);
+            const RoadSurfaceKind surf = ClassifyRoadSurfaceCost(cost);
+            segCol = SurfaceLegColor(col, surf);
+            if (surf == RoadSurfaceKind::MudOffroad) widthBoost = 0.55f;
+        }
+        segs.push_back(HudPolylineSegScratch{c0.x, c0.y, c1.x, c1.y, clen, segCol, widthBoost});
+    };
+
+    for (size_t i = 1; i < worldPts.size(); ++i) {
+        const Vec2& wa = worldPts[i - 1];
+        const Vec2& wb = worldPts[i];
+        if (useSurfaceCoding) {
+            const float wLen = std::hypot(wb.x - wa.x, wb.z - wa.z);
+            const int divs =
+                (wLen > 20.0f) ? std::min(16, static_cast<int>(std::ceil(wLen / 18.0f))) : 1;
+            if (divs > 1) {
+                Vec2 subPrev = wa;
+                for (int d = 1; d <= divs; ++d) {
+                    const float frac = static_cast<float>(d) / static_cast<float>(divs);
+                    const Vec2 subCur{wa.x + (wb.x - wa.x) * frac, wa.z + (wb.z - wa.z) * frac};
+                    emitWorldSubSeg(subPrev, subCur);
+                    subPrev = subCur;
+                }
+                continue;
             }
         }
-        prev = cur;
+        emitWorldSubSeg(wa, wb);
     }
     if (segs.empty()) return false;
 
@@ -680,17 +812,17 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
         constexpr float kDashLen = 6.5f;
         constexpr float kGapLen = 5.0f;
         float phase = 0.0f;
-        std::vector<DashInterval> dashSegs;
-        dashSegs.reserve(64);
-        for (const ClippedSeg& sg : segs) {
-            const float ux = (sg.p1.x - sg.p0.x) / sg.len;
-            const float uy = (sg.p1.y - sg.p0.y) / sg.len;
+        auto& dashSegs = scratch.dashSegs;
+        if (dashSegs.capacity() < 64) dashSegs.reserve(64);
+        for (const HudPolylineSegScratch& sg : segs) {
+            const float ux = (sg.x1 - sg.x0) / sg.len;
+            const float uy = (sg.y1 - sg.y0) / sg.len;
             StepDashSegment(sg.len, phase, kDashLen, kGapLen, dashSegs);
             for (const DashInterval& iv : dashSegs) {
-                const ImVec2 d0(sg.p0.x + ux * iv.start, sg.p0.y + uy * iv.start);
-                const ImVec2 d1(sg.p0.x + ux * iv.end, sg.p0.y + uy * iv.end);
+                const ImVec2 d0(sg.x0 + ux * iv.start, sg.y0 + uy * iv.start);
+                const ImVec2 d1(sg.x0 + ux * iv.end, sg.y0 + uy * iv.end);
                 dl->AddLine(d0, d1, IM_COL32(6, 10, 16, 150), thickness + 1.8f);
-                dl->AddLine(d0, d1, col, thickness);
+                dl->AddLine(d0, d1, sg.segCol, thickness);
             }
         }
         return true;
@@ -701,9 +833,16 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
     const float haloAlpha = 0.18f + 0.14f * breathe;
     const float haloWidth = thickness + 3.8f + 1.4f * breathe;
 
-    for (const ClippedSeg& sg : segs) {
-        dl->AddLine(sg.p0, sg.p1, ScaleAlpha(col, haloAlpha), haloWidth);
-        dl->AddLine(sg.p0, sg.p1, IM_COL32(6, 10, 16, 200), thickness + 2.2f);
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const HudPolylineSegScratch& sg = segs[si];
+        const ImVec2 p0(sg.x0, sg.y0);
+        const ImVec2 p1(sg.x1, sg.y1);
+        const float segTh = thickness + sg.widthBoost;
+        dl->AddLine(p0, p1, ScaleAlpha(sg.segCol, haloAlpha), haloWidth + sg.widthBoost);
+        dl->AddLine(p0, p1, IM_COL32(6, 10, 16, 200), segTh + 2.2f);
+        if (si > 0 && std::hypot(sg.x0 - segs[si - 1].x1, sg.y0 - segs[si - 1].y1) < 1.5f) {
+            dl->AddCircleFilled(p0, (segTh + 2.2f) * 0.5f, IM_COL32(6, 10, 16, 200), 8);
+        }
     }
 
     // Subtle animated forward-gliding highlight & softly drifting chevrons along active leg
@@ -715,10 +854,17 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
     constexpr float kChevSpacing = 56.0f;
     float nextChevAt = 14.0f + std::fmod(now * 22.0f, kChevSpacing);
     float accumPx = 0.0f;
-    for (const ClippedSeg& sg : segs) {
-        dl->AddLine(sg.p0, sg.p1, col, thickness);
-        const float ux = (sg.p1.x - sg.p0.x) / sg.len;
-        const float uy = (sg.p1.y - sg.p0.y) / sg.len;
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const HudPolylineSegScratch& sg = segs[si];
+        const ImVec2 p0(sg.x0, sg.y0);
+        const ImVec2 p1(sg.x1, sg.y1);
+        const float segTh = thickness + sg.widthBoost;
+        dl->AddLine(p0, p1, sg.segCol, segTh);
+        if (si > 0 && std::hypot(sg.x0 - segs[si - 1].x1, sg.y0 - segs[si - 1].y1) < 1.5f) {
+            dl->AddCircleFilled(p0, segTh * 0.5f, sg.segCol, 8);
+        }
+        const float ux = (sg.x1 - sg.x0) / sg.len;
+        const float uy = (sg.y1 - sg.y0) / sg.len;
 
         // Gliding luminous energy dash every kPulsePeriod px along route. The wrap normalisation
         // can round inWave up to exactly kPulsePeriod (step 0), and a step below float resolution
@@ -733,10 +879,9 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
             float step = 0.0f;
             if (inWave < kPulseLen) {
                 const float span = std::min(rem, kPulseLen - inWave);
-                const ImVec2 h0(sg.p0.x + ux * pCursor, sg.p0.y + uy * pCursor);
-                const ImVec2 h1(sg.p0.x + ux * (pCursor + span),
-                                sg.p0.y + uy * (pCursor + span));
-                dl->AddLine(h0, h1, pulseCol, thickness + 0.9f);
+                const ImVec2 h0(sg.x0 + ux * pCursor, sg.y0 + uy * pCursor);
+                const ImVec2 h1(sg.x0 + ux * (pCursor + span), sg.y0 + uy * (pCursor + span));
+                dl->AddLine(h0, h1, pulseCol, segTh + 0.9f);
                 step = span;
             } else {
                 step = std::min(rem, kPulsePeriod - inWave);
@@ -753,13 +898,13 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
             constexpr int kMaxChevsPerSeg = 128;
             for (int ci = 0; ci < kMaxChevsPerSeg && accumPx + sg.len >= nextChevAt; ++ci) {
                 const float local = nextChevAt - accumPx;
-                const ImVec2 tip(sg.p0.x + ux * local, sg.p0.y + uy * local);
+                const ImVec2 tip(sg.x0 + ux * local, sg.y0 + uy * local);
                 const ImVec2 lWing(tip.x - ux * 5.8f + px * 4.0f, tip.y - uy * 5.8f + py * 4.0f);
                 const ImVec2 rWing(tip.x - ux * 5.8f - px * 4.0f, tip.y - uy * 5.8f - py * 4.0f);
                 dl->AddLine(lWing, tip, IM_COL32(6, 10, 16, 210), 3.0f);
                 dl->AddLine(rWing, tip, IM_COL32(6, 10, 16, 210), 3.0f);
-                dl->AddLine(lWing, tip, col, 1.8f);
-                dl->AddLine(rWing, tip, col, 1.8f);
+                dl->AddLine(lWing, tip, sg.segCol, 1.8f);
+                dl->AddLine(rWing, tip, sg.segCol, 1.8f);
                 const float next = nextChevAt + kChevSpacing;
                 if (!(next > nextChevAt)) break;
                 nextChevAt = next;
@@ -781,10 +926,13 @@ struct MinimapRect {
 MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save,
                         const Config& cfg, const LevelInfo& level, ImTextureID mapTex,
                         const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
-                        ImTextureID blurTex, ImTextureID atlasTex) {
+                        ImTextureID blurTex, ImTextureID atlasTex, HudRuntimeState& state,
+                        const DroppedCargoAlert* droppedCargo = nullptr,
+                        const RouteSurfaceProfile* activeSurfProf = nullptr) {
     MinimapRect outRect{};
     if (!level.loaded || !mapTex) return outRect;
 
+    auto& mm = state.minimap;
     ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
     ImFont* fSmall = fonts.small ? fonts.small : fReg;
     const float szSmall = fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f;
@@ -798,9 +946,10 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
 
     const ImGuiIO& io = ImGui::GetIO();
     const float baseSize = static_cast<float>(cfg.minimapSize);
-    const float size = isFullMap
-                           ? std::clamp(baseSize * 1.44f, 420.0f, 520.0f)
-                           : (isRegional ? std::min(baseSize * 1.10f, 380.0f) : baseSize);
+    const float targetSize = isFullMap
+                                 ? std::clamp(baseSize * 1.44f, 420.0f, 520.0f)
+                                 : (isRegional ? std::min(baseSize * 1.10f, 380.0f) : baseSize);
+    const float size = mm.sizeAnim.Update(level.id, targetSize, std::clamp(io.DeltaTime, 0.0f, 0.25f));
     const float half = size * 0.5f;
     const bool onLeft = cfg.minimapCorner == 1 || cfg.minimapCorner == 3;
     const bool onBottom = cfg.minimapCorner >= 2;
@@ -828,14 +977,13 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
 
     // Speed- and yard-arrival-adaptive minimap zoom in Cruising mode (zoomStep == 0).
     // Automatically yields if the player taps manual +/- zoom keys.
-    thread_local AdaptiveMinimapZoom s_adaptiveZoom;
     float activeStopDistForZoom = -1.0f;
     if (logi.route.active && logi.route.activeStopIndex >= 0 &&
         logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {
         activeStopDistForZoom =
             logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)].distFromPlayer;
     }
-    const float adaptiveCruiseZoom = s_adaptiveZoom.Update(
+    const float adaptiveCruiseZoom = mm.adaptiveZoom.Update(
         level.id, zoomStep, cfg.zoomMeters, gs.valid ? gs.speedKmh : 0.0f, activeStopDistForZoom,
         std::clamp(io.DeltaTime, 0.0f, 0.25f));
     const float effZoomMeters =
@@ -844,34 +992,27 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
     const float camX = isFullMap ? 0.0f : gs.position.x;
     const float camZ = isFullMap ? 0.0f : gs.position.z;
 
-    static std::string lastLevelId;
-    static bool lastRotate = true;
-    static int lastZoomStep = 0;
-    static float lastValidRotAng = kPi;
-    static float smoothAng = 0.0f;
-    static bool haveSmooth = false;
-
     if (effRotate && std::hypot(gs.forward.x, gs.forward.z) > 1e-3f) {
-        lastValidRotAng =
+        mm.lastValidRotAng =
             std::atan2(gs.forward.x, -gs.forward.z) + cfg.headingOffsetDeg * (kPi / 180.0f);
     }
-    const float targetAng = effRotate ? lastValidRotAng : kPi;
-    if (!haveSmooth || lastLevelId != level.id || lastRotate != effRotate ||
-        lastZoomStep != zoomStep) {
-        smoothAng = targetAng;
-        haveSmooth = true;
-        lastLevelId = level.id;
-        lastRotate = effRotate;
-        lastZoomStep = zoomStep;
+    const float targetAng = effRotate ? mm.lastValidRotAng : kPi;
+    if (!mm.haveSmooth || mm.lastLevelId != level.id || mm.lastRotate != effRotate ||
+        mm.lastZoomStep != zoomStep) {
+        mm.smoothAng = targetAng;
+        mm.haveSmooth = true;
+        mm.lastLevelId = level.id;
+        mm.lastRotate = effRotate;
+        mm.lastZoomStep = zoomStep;
     } else if (cfg.smoothHeading) {
         const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
-        const float diff = std::remainder(targetAng - smoothAng, kTwoPi);
-        smoothAng += diff * ExpSmoothAlpha(dt, 14.0f);
+        const float diff = std::remainder(targetAng - mm.smoothAng, kTwoPi);
+        mm.smoothAng += diff * ExpSmoothAlpha(dt, 14.0f);
     } else {
-        smoothAng = targetAng;
+        mm.smoothAng = targetAng;
     }
-    const float c = std::cos(smoothAng);
-    const float s = std::sin(smoothAng);
+    const float c = std::cos(mm.smoothAng);
+    const float s = std::sin(mm.smoothAng);
     const float mpp = effZoomMeters / half;
 
     const ImU32 bg = IM_COL32(9, 12, 17, static_cast<int>(224 * cfg.opacity));
@@ -891,21 +1032,47 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
     const float mapPz = camZ + cfg.mapOffsetZ;
     DrawTexturedMapPoly(dl, mapTex, center, half, useCircle, mapPx, mapPz, c, s, mpp, mirrorX,
                         level.mapX, level.mapZ,
-                        IM_COL32(255, 255, 255, static_cast<int>(255 * cfg.opacity)));
+                        IM_COL32(255, 255, 255, static_cast<int>(255 * cfg.opacity)),
+                        state.scratch);
 
     dl->PushClipRect(pmin, pmax, true);
 
-    static std::vector<Vec3> s_crumbs;
-    static std::string s_crumbLevel;
+    // Terrain-Memory Breadcrumb Trail: connected speed & camber-tilt heat ribbon
     if (cfg.showBreadcrumbs) {
-        UpdateBreadcrumbs(s_crumbs, s_crumbLevel, level, gs);
-        for (size_t i = 0; i < s_crumbs.size(); ++i) {
-            const float age = static_cast<float>(i + 1) / static_cast<float>(s_crumbs.size());
-            const ImVec2 p =
-                WorldToMap(s_crumbs[i].x - camX, s_crumbs[i].z - camZ, c, s, mpp, mirrorX, center);
-            if (!VisibleInMap(p, center, half, useCircle, -4.0f)) continue;
-            const int alpha = static_cast<int>(45.0f + 135.0f * age);
-            dl->AddCircleFilled(p, 2.0f, IM_COL32(110, 210, 250, alpha), 8);
+        mm.trail.Update(level.id, gs);
+        const auto& pts = mm.trail.samples;
+        const size_t nPts = pts.size();
+        for (size_t i = 1; i < nPts; ++i) {
+            const float age = static_cast<float>(i) / static_cast<float>(nPts);
+            const ImVec2 p0 =
+                WorldToMap(pts[i - 1].x - camX, pts[i - 1].z - camZ, c, s, mpp, mirrorX, center);
+            const ImVec2 p1 =
+                WorldToMap(pts[i].x - camX, pts[i].z - camZ, c, s, mpp, mirrorX, center);
+            float t0 = 0.0f, t1 = 1.0f;
+            if (!ClipSegmentToMap(p0, p1, center, half - 4.0f, useCircle, t0, t1)) continue;
+            const ImVec2 c0(p0.x + (p1.x - p0.x) * t0, p0.y + (p1.y - p0.y) * t0);
+            const ImVec2 c1(p0.x + (p1.x - p0.x) * t1, p0.y + (p1.y - p0.y) * t1);
+
+            const BreadcrumbHazard hz = pts[i].hazard;
+            const float alphaF = 0.30f + 0.60f * age;
+            ImU32 segCol = ScaleAlpha(IM_COL32(96, 202, 246, 255), alphaF);
+            float segW = 1.7f;
+            int casingAlpha = static_cast<int>(120.0f * alphaF);
+            if (hz == BreadcrumbHazard::SteepTilt) {
+                segCol = ScaleAlpha(IM_COL32(236, 78, 68, 255), std::min(1.0f, alphaF + 0.14f));
+                segW = 2.4f;
+                casingAlpha = static_cast<int>(175.0f * alphaF);
+            } else if (hz == BreadcrumbHazard::SlowMud) {
+                segCol = ScaleAlpha(IM_COL32(238, 168, 56, 255), std::min(1.0f, alphaF + 0.10f));
+                segW = 2.1f;
+                casingAlpha = static_cast<int>(165.0f * alphaF);
+            }
+            // Subtle dark casing on every segment ensures crisp readability on snowy maps too
+            dl->AddLine(c0, c1, IM_COL32(8, 10, 14, casingAlpha), segW + 1.5f);
+            dl->AddLine(c0, c1, segCol, segW);
+            if (hz != BreadcrumbHazard::Clean && VisibleInMap(p1, center, half, useCircle, -5.0f)) {
+                dl->AddCircleFilled(p1, hz == BreadcrumbHazard::SteepTilt ? 2.6f : 2.1f, segCol, 8);
+            }
         }
     }
 
@@ -982,53 +1149,41 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 isLeg0 ? (logi.route.autoSuggested ? kColCyan : routeStopColor(st))
                        : ScaleAlpha(kColCyan, 0.80f);
             if (st.legPoints.size() >= 2) {
-                DrawClippedRoadPolyline(dl, st.legPoints, camX, camZ, c, s, mpp, mirrorX, center,
+                const RoadNavGrid* surfaceGrid =
+                    (isLeg0 && level.roadGrid && level.roadGrid->loaded()) ? level.roadGrid.get()
+                                                                           : nullptr;
+                // Trim already-driven segments behind the truck into reusable scratch buffer
+                // (zero heap allocation per frame) so the heat trail behind stays unobstructed.
+                const std::vector<Vec2>* drawPts = &st.legPoints;
+                if (isLeg0 && !isFullMap && gs.valid && !logi.route.isOffRoute) {
+                    TrimPolylineFromPlayerInto(st.legPoints, gs.position.x, gs.position.z,
+                                               state.scratch.trimmedLeg, 85.0f);
+                    if (state.scratch.trimmedLeg.size() >= 2) {
+                        drawPts = &state.scratch.trimmedLeg;
+                    }
+                }
+                DrawClippedRoadPolyline(dl, *drawPts, camX, camZ, c, s, mpp, mirrorX, center,
                                         half - 4.0f, useCircle, legCol, isLeg0 ? 2.6f : 1.9f,
-                                        !isLeg0 && !isFullMap, isLeg0 || isFullMap);
+                                        !isLeg0 && !isFullMap, isLeg0 || isFullMap, state.scratch,
+                                        surfaceGrid, logi.activeBlockerMask,
+                                        logi.builtBlockerMask);
+                // Mark the first upcoming Tarmac/Dirt -> Mud/Off-road transition on the route
+                if (isLeg0 && activeSurfProf && activeSurfProf->hasNearestMud &&
+                    activeSurfProf->nearestMudAheadMeters > 16.0f &&
+                    activeSurfProf->mudMeters >= 35.0f) {
+                    const ImVec2 mp = WorldToMap(activeSurfProf->nearestMudX - camX,
+                                                 activeSurfProf->nearestMudZ - camZ, c, s, mpp,
+                                                 mirrorX, center);
+                    if (VisibleInMap(mp, center, half, useCircle, -6.0f)) {
+                        dl->AddCircleFilled(mp, 5.2f, IM_COL32(10, 12, 16, 225), 14);
+                        dl->AddCircle(mp, 4.4f, IM_COL32(236, 92, 68, 245), 14, 1.6f);
+                        dl->AddCircleFilled(mp, 2.0f, IM_COL32(246, 178, 72, 255), 10);
+                    }
+                }
             } else {
                 drawStraightRouteLeg(prevP, curP, legCol, isLeg0 ? 2.3f : 1.7f, !isLeg0, isLeg0);
             }
             prevP = curP;
-        }
-
-        if (level.roadGrid && level.roadGrid->loaded()) {
-            const uint64_t activeBlockerMask = logi.activeBlockerMask;
-            const auto& blockers = level.roadGrid->blockers();
-            if (logi.route.hasRoadDetour) {
-                std::set<std::string> labeledBlockers;
-                for (size_t bi = 0; bi < blockers.size(); ++bi) {
-                    if (bi < 64 && (activeBlockerMask & (uint64_t(1) << bi)) == 0) continue;
-                    const RoadBlocker& rb = blockers[bi];
-                    const ImVec2 bp =
-                        WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
-                    if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
-                    DrawShape(dl, bp, 5.8f * cfg.markerScale, kColWarn, MarkerShape::Diamond);
-                    dl->AddLine(ImVec2(bp.x - 4.0f, bp.y - 4.0f), ImVec2(bp.x + 4.0f, bp.y + 4.0f),
-                                kColDanger, 2.0f);
-                    dl->AddLine(ImVec2(bp.x + 4.0f, bp.y - 4.0f), ImVec2(bp.x - 4.0f, bp.y + 4.0f),
-                                kColDanger, 2.0f);
-                    if (cfg.showMinimapLabels && !rb.questId.empty() &&
-                        labeledBlockers.insert(rb.questId).second) {
-                        const Quest* bq = level.FindQuest(rb.questId);
-                        const std::string bTitle =
-                            strings.QuestName(rb.questId, bq ? bq->name : std::string{});
-                        labels.push_back(
-                            MicroLabel{bp, "OUT: " + Shorten(bTitle, 14), kColWarn, 106});
-                    }
-                }
-            }
-            if (logi.route.crossedBuiltBridge) {
-                const uint64_t builtMask = logi.builtBlockerMask;
-                for (size_t bi = 0; bi < blockers.size() && bi < 64; ++bi) {
-                    if ((builtMask & (uint64_t(1) << bi)) == 0) continue;
-                    const RoadBlocker& rb = blockers[bi];
-                    const ImVec2 bp =
-                        WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
-                    if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
-                    DrawShape(dl, bp, 4.6f * cfg.markerScale, IM_COL32(36, 206, 140, 230),
-                              MarkerShape::Diamond);
-                }
-            }
         }
     } else if (logi.tracked.hasTargetZone) {
         if (const Zone* tz = level.FindZone(logi.tracked.targetZoneId)) {
@@ -1041,13 +1196,20 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
+    // Collect and classify visible world zones into 3 deterministic tiers (zero heap churn):
+    //   Layer 0: Ambient (unfocused dropoffs, objectives, garage exits)
+    //   Layer 1: Logistics & Exploration (Warehouses, Craft Yards, Watchtowers, Upgrades)
+    //   Layer 2: Essential Services (Fuel, Garage, Trailer Store, Gateway)
     const auto& wpMap = save.DiscoveredWatchpoints();
     const auto& upgMap = save.CollectedUpgrades();
     const auto wpIt = wpMap.find(level.id);
     const auto upgIt = upgMap.find(level.id);
-
     const bool focusJob = cfg.focusTrackedJob && logi.tracked.hasTracked && logi.tracked.onCurrentMap;
-    for (const Zone& z : level.zones) {
+
+    auto& visZones = state.scratch.visibleZones;
+    visZones.clear();
+    for (size_t zi = 0; zi < level.zones.size(); ++zi) {
+        const Zone& z = level.zones[zi];
         if (cfg.hideCompletedMarkers) {
             const bool isWp =
                 z.typeMask ? ((z.typeMask & kZoneBitWatchpoint) != 0) : HasType(z, "watchpoint");
@@ -1057,49 +1219,164 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             if (isUpg && upgIt != upgMap.end() && upgIt->second.count(z.name)) continue;
         }
 
-        const bool isSupply = !z.loads.empty() || !z.crafts.empty();
-        constexpr uint32_t kMajorInfraMask =
-            kZoneBitFuel | kZoneBitRefuel | kZoneBitGarage | kZoneBitWatchpoint |
-            kZoneBitUpgrade | kZoneBitGateway | kZoneBitGatewayWinch;
-        const bool isMajorInfra =
-            isSupply ||
-            (z.typeMask ? ((z.typeMask & kMajorInfraMask) != 0)
-                        : (HasType(z, "fuel") || HasType(z, "refuel") || HasType(z, "garage") ||
-                           HasType(z, "watchpoint") || HasType(z, "upgrade") ||
-                           HasType(z, "gateway") || HasType(z, "gateway_winch")));
+        const ClassifiedZoneIcon cls = ClassifyZoneIcon(z, cfg);
+        const bool giver =
+            (!z.task.empty() && cfg.showTaskGiver && !save.HasFinishedQuest(z.task)) ||
+            (!z.contract.empty() && cfg.showContractGiver && !save.HasFinishedQuest(z.contract));
+        if (!cls.visible && !giver) continue;
+
+        const bool isMajor =
+            cls.visible && (cls.category == MinimapIconCategory::Service ||
+                            cls.category == MinimapIconCategory::Logistics);
         const bool isTrackedZone =
             std::find(logi.tracked.stageZoneIds.begin(), logi.tracked.stageZoneIds.end(), z.name) !=
             logi.tracked.stageZoneIds.end();
-        if (isFullMap && !isMajorInfra && !isTrackedZone) continue;
+        if (isFullMap && !isMajor && !isTrackedZone) continue;
 
         const float dx = z.x - camX;
         const float dz = z.z - camZ;
         const float distFromCam = std::sqrt(dx * dx + dz * dz);
-        if (!isFullMap && distFromCam > effZoomMeters * 1.08f) continue;
+        if (!isFullMap && distFromCam > effZoomMeters * 1.06f) continue;
         const ImVec2 p = WorldToMap(dx, dz, c, s, mpp, mirrorX, center);
         if (!VisibleInMap(p, center, half, useCircle, -4.0f)) continue;
 
-        const ImU32 color = ZoneColor(z, cfg);
-        const bool giver =
-            (!z.task.empty() && cfg.showTaskGiver && !save.HasFinishedQuest(z.task)) ||
-            (!z.contract.empty() && cfg.showContractGiver && !save.HasFinishedQuest(z.contract));
-        if (color == 0 && !giver) continue;
-
-        float fade = isFullMap ? 0.90f
-                               : std::clamp(1.15f - distFromCam / effZoomMeters, 0.35f, 1.0f);
-        if ((focusJob || isRegional) && !isTrackedZone && !isMajorInfra) {
-            fade *= isRegional ? 0.35f : 0.45f;
+        float alpha = MinimapRimEdgeAlpha(distFromCam, effZoomMeters, isFullMap);
+        if (!isMajor && !isTrackedZone) {
+            if (isRegional) alpha *= 0.42f;
+            else if (focusJob) alpha *= 0.50f;
+            else alpha *= 0.72f;
         }
-        const float zoomShrink = isFullMap ? 0.86f : (isRegional ? 0.92f : 1.0f);
-        const float r =
-            4.6f * cfg.markerScale * zoomShrink * std::clamp(fade + 0.15f, 0.7f, 1.0f);
-        if (color != 0) DrawShape(dl, p, r, ScaleAlpha(color, fade), ShapeFor(z));
-        if (giver && !isFullMap) {
-            dl->AddCircle(p, r + 3.0f,
-                          ScaleAlpha(z.contract.empty() ? kColCyan : kColSlateBlue, fade), 14, 1.4f);
+
+        HudZoneDrawScratch item;
+        item.zoneIdx = zi;
+        item.px = p.x;
+        item.py = p.y;
+        item.distFromCam = distFromCam;
+        item.alpha = alpha;
+        item.category = cls.visible ? cls.category : MinimapIconCategory::Ambient;
+        item.glyph = cls.visible ? cls.glyph : MinimapZoneGlyph::None;
+        item.shortTag = cls.shortTag;
+        item.hasGiver = giver;
+        item.giverIsContract = !z.contract.empty();
+        item.isTrackedZone = isTrackedZone;
+        visZones.push_back(item);
+    }
+
+    auto isActiveRouteStopZone = [&](const std::string& zoneId) -> bool {
+        if (!hasRouteGuide || zoneId.empty()) return false;
+        const size_t firstIdx = static_cast<size_t>(logi.route.activeStopIndex);
+        for (size_t i = firstIdx; i < logi.route.stops.size(); ++i) {
+            if (logi.route.stops[i].zoneId == zoneId) return true;
+        }
+        return false;
+    };
+
+    // Draw Layers 0 -> 1 -> 2 in strict bottom-to-top category order (zoom-stable sizes!)
+    // Collect passing-by Service/Logistics candidates (<=140m cruising) and cap to the 2 closest
+    // so dense town hubs (Garage + Fuel + Trailer + Warehouse) stay crisp and uncluttered.
+    struct PassByCand {
+        float dist;
+        ImVec2 pos;
+        std::string text;
+        ImU32 col;
+        int prio;
+    };
+    PassByCand passByCands[2];
+    int passByCount = 0;
+
+    for (MinimapIconCategory passCat : {MinimapIconCategory::Ambient,
+                                        MinimapIconCategory::Logistics,
+                                        MinimapIconCategory::Service}) {
+        const float r = MinimapIconRadiusPx(passCat, zoomStep, cfg.markerScale);
+        for (const HudZoneDrawScratch& item : visZones) {
+            if (item.category != passCat) continue;
+            const ImVec2 p(item.px, item.py);
+            if (item.glyph != MinimapZoneGlyph::None) {
+                DrawMinimapZoneIcon(dl, p, r, item.glyph, item.alpha);
+            }
+            if (item.hasGiver && !isFullMap) {
+                dl->AddCircle(p, r + 2.8f,
+                              ScaleAlpha(item.giverIsContract ? kColSlateBlue : kColCyan,
+                                         item.alpha),
+                              16, 1.35f);
+            }
+            if (cfg.showMinimapLabels && zoomStep == 0 &&
+                (passCat == MinimapIconCategory::Service ||
+                 passCat == MinimapIconCategory::Logistics) &&
+                item.distFromCam <= 140.0f) {
+                const Zone& z = level.zones[item.zoneIdx];
+                if (!isActiveRouteStopZone(z.name)) {
+                    const std::string zLbl = strings.ZoneName(z);
+                    const std::string passLbl =
+                        Shorten(FormatPassByLandmarkLabel(item.shortTag, zLbl), 18);
+                    const int prio = (passCat == MinimapIconCategory::Service) ? 64 : 58;
+                    PassByCand cand{item.distFromCam, p, passLbl, MinimapGlyphColor(item.glyph),
+                                    prio};
+                    if (passByCount < 2) {
+                        passByCands[passByCount++] = std::move(cand);
+                        if (passByCount == 2 && passByCands[1].dist < passByCands[0].dist) {
+                            std::swap(passByCands[0], passByCands[1]);
+                        }
+                    } else if (cand.dist < passByCands[1].dist) {
+                        passByCands[1] = std::move(cand);
+                        if (passByCands[1].dist < passByCands[0].dist) {
+                            std::swap(passByCands[0], passByCands[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int pi = 0; pi < passByCount; ++pi) {
+        labels.push_back(MicroLabel{passByCands[pi].pos, std::move(passByCands[pi].text),
+                                    passByCands[pi].col, passByCands[pi].prio});
+    }
+
+    // --- Layer 3: Mission & Tactical Intel (Blockers, Open Pins, Quick-Wins, Loose Crates, Waypoints) ---
+    const float rMission = MinimapIconRadiusPx(MinimapIconCategory::Mission, zoomStep, cfg.markerScale);
+
+    // 3a. Road blockers (broken bridges / rockslides) & built-bridge deck crossings
+    if (hasRouteGuide && level.roadGrid && level.roadGrid->loaded()) {
+        const uint64_t activeBlockerMask = logi.activeBlockerMask;
+        const auto& blockers = level.roadGrid->blockers();
+        if (logi.route.hasRoadDetour) {
+            std::set<std::string> labeledBlockers;
+            for (size_t bi = 0; bi < blockers.size(); ++bi) {
+                if (bi < 64 && (activeBlockerMask & (uint64_t(1) << bi)) == 0) continue;
+                const RoadBlocker& rb = blockers[bi];
+                const ImVec2 bp =
+                    WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
+                if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
+                DrawShape(dl, bp, rMission * 0.92f, kColWarn, MarkerShape::Diamond);
+                dl->AddLine(ImVec2(bp.x - 4.0f, bp.y - 4.0f), ImVec2(bp.x + 4.0f, bp.y + 4.0f),
+                            kColDanger, 2.0f);
+                dl->AddLine(ImVec2(bp.x + 4.0f, bp.y - 4.0f), ImVec2(bp.x - 4.0f, bp.y + 4.0f),
+                            kColDanger, 2.0f);
+                if (cfg.showMinimapLabels && !rb.questId.empty() &&
+                    labeledBlockers.insert(rb.questId).second) {
+                    const Quest* bq = level.FindQuest(rb.questId);
+                    const std::string bTitle =
+                        strings.QuestName(rb.questId, bq ? bq->name : std::string{});
+                    labels.push_back(
+                        MicroLabel{bp, "OUT: " + Shorten(bTitle, 14), kColWarn, 106});
+                }
+            }
+        }
+        if (logi.route.crossedBuiltBridge) {
+            const uint64_t builtMask = logi.builtBlockerMask;
+            for (size_t bi = 0; bi < blockers.size() && bi < 64; ++bi) {
+                if ((builtMask & (uint64_t(1) << bi)) == 0) continue;
+                const RoadBlocker& rb = blockers[bi];
+                const ImVec2 bp =
+                    WorldToMap(rb.x - camX, rb.z - camZ, c, s, mpp, mirrorX, center);
+                if (!VisibleInMap(bp, center, half, useCircle, -5.0f)) continue;
+                DrawShape(dl, bp, rMission * 0.72f, IM_COL32(36, 206, 140, 235),
+                          MarkerShape::Diamond);
+            }
         }
     }
 
+    // 3b. Open mission pins
     if (cfg.showQuestZones) {
         int drawn = 0;
         for (const OpenPin& pin : logi.pins) {
@@ -1124,8 +1401,10 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                                              : (pin.status == QuestStatus::Contract ? kColCyan
                                                                                     : kColTextSecondary));
             const float rad =
-                pin.sharesTrackedCargo ? 7.0f : (pin.status == QuestStatus::Active ? 6.4f : 5.4f);
-            dl->AddCircleFilled(p, rad, IM_COL32(10, 14, 20, 175), 16);
+                pin.sharesTrackedCargo ? rMission
+                                       : (pin.status == QuestStatus::Active ? rMission * 0.90f
+                                                                            : rMission * 0.76f);
+            dl->AddCircleFilled(p, rad, IM_COL32(10, 14, 20, 185), 16);
             dl->AddCircle(p, rad, ringCol, 16,
                           (pin.sharesTrackedCargo || pin.status == QuestStatus::Active) ? 2.0f
                                                                                         : 1.5f);
@@ -1160,6 +1439,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
+    // 3c. Quick-win trip legs & ranked dropoff badges
     if (cfg.showQuestZones && !logi.quickWins.empty()) {
         const size_t shownLegs = std::min<size_t>(logi.quickWins.size(), isFullMap ? 2 : 3);
         const float dimAlpha = logi.route.hasBundled ? 0.36f : 0.72f;
@@ -1176,14 +1456,15 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 if (qw.haulRoadPoints.size() >= 2) {
                     DrawClippedRoadPolyline(dl, qw.haulRoadPoints, camX, camZ, c, s, mpp, mirrorX,
                                             center, half - 4.0f, useCircle,
-                                            ScaleAlpha(qcol, dimAlpha), 1.6f, true, false);
+                                            ScaleAlpha(qcol, dimAlpha), 1.6f, true, false,
+                                            state.scratch);
                 } else {
                     DrawDashedClippedLine(dl, pp, dp, center, half - 4.0f, useCircle,
                                           ScaleAlpha(qcol, dimAlpha), 1.6f, 6.0f, 5.0f);
                 }
                 ppVisible = VisibleInMap(pp, center, half, useCircle, -5.0f);
                 if (ppVisible) {
-                    DrawShape(dl, pp, 4.8f * cfg.markerScale,
+                    DrawShape(dl, pp, rMission * 0.72f,
                               ScaleAlpha(qcol, logi.route.hasBundled ? 0.55f : 1.0f),
                               MarkerShape::Diamond);
                 }
@@ -1226,25 +1507,94 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
-    const bool tankLow =
-        gs.fuelValid && gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.25f;
-    if (logi.hasNearestFuel && (logi.route.lowFuelForRoute || tankLow)) {
-        const ImVec2 fp = WorldToMap(logi.nearestFuelX - camX, logi.nearestFuelZ - camZ, c, s, mpp,
-                                     mirrorX, center);
-        if (!VisibleInMap(fp, center, half, useCircle, -4.0f)) {
-            DrawEdgeChevron(dl, center, fp, half, useCircle, kColFuelYellow);
-        } else {
-            if (logi.nearestFuelIsTrailer) {
-                DrawIconFuelDrop(dl, fp, 4.6f * cfg.markerScale, kColFuelYellow);
+    auto drawCratePin = [&](const ImVec2& cp, ImU32 pinCol, bool isDropped) {
+        const float r = isDropped
+                            ? (MinimapIconRadiusPx(MinimapIconCategory::ActiveNav, zoomStep,
+                                                   cfg.markerScale) *
+                               0.72f)
+                            : (rMission * 0.72f);
+        if (isDropped) {
+            const float pulse =
+                0.5f + 0.5f * static_cast<float>(std::sin(ImGui::GetTime() * kTwoPi * 1.4));
+            dl->AddCircleFilled(cp, r + 3.4f + pulse * 2.2f,
+                                ScaleAlpha(pinCol, 0.24f + 0.18f * pulse), 18);
+            dl->AddCircle(cp, r + 3.6f + pulse * 2.6f, ScaleAlpha(pinCol, 0.55f * pulse), 18,
+                          1.2f);
+        }
+        const ImVec2 sq0(cp.x - r * 0.78f, cp.y - r * 0.78f);
+        const ImVec2 sq1(cp.x + r * 0.78f, cp.y + r * 0.78f);
+        dl->AddRectFilled(ImVec2(sq0.x - 1.2f, sq0.y - 1.2f), ImVec2(sq1.x + 1.2f, sq1.y + 1.2f),
+                          IM_COL32(8, 10, 14, 232), 2.0f);
+        dl->AddRectFilled(sq0, sq1, ScaleAlpha(pinCol, isDropped ? 0.94f : 0.85f), 1.5f);
+        dl->AddLine(ImVec2(sq0.x + 1.5f, cp.y), ImVec2(sq1.x - 1.5f, cp.y),
+                    IM_COL32(14, 16, 20, 210), 1.1f);
+        dl->AddLine(ImVec2(cp.x, sq0.y + 1.5f), ImVec2(cp.x, sq1.y - 1.5f),
+                    IM_COL32(14, 16, 20, 210), 1.1f);
+    };
+
+    // 3d. Loose world mission crates (capped at 12 pins)
+    if (save.worldCargoPositionsValid && !save.worldCargoPositions.empty()) {
+        std::set<std::string> wantedCargos;
+        if (logi.tracked.hasTracked) {
+            for (const TrackedCargoRow& row : logi.tracked.cargoRows) {
+                if (row.kind == TrackedRowKind::Cargo && !row.completed && !row.cargoId.empty()) {
+                    wantedCargos.insert(row.cargoId);
+                }
             }
-            if (cfg.showMinimapLabels) {
-                const std::string tag = logi.nearestFuelIsTrailer ? "Fuel Trl " : "Fuel ";
-                labels.push_back(MicroLabel{fp, tag + FormatDistCompact(logi.nearestFuelDist, metric),
-                                            kColFuelYellow, 105});
+        }
+        if (hasRouteGuide) {
+            for (const RouteStop& st : logi.route.stops) {
+                if (st.completed) continue;
+                for (const RouteStopItem& it : st.items) {
+                    if (!it.cargoId.empty()) wantedCargos.insert(it.cargoId);
+                }
+            }
+        }
+
+        if (!wantedCargos.empty()) {
+            struct CrateCandidate {
+                std::string cargoId;
+                float wx = 0.0f;
+                float wz = 0.0f;
+                float dist = 0.0f;
+            };
+            std::vector<CrateCandidate> cands;
+            for (const std::string& cid : wantedCargos) {
+                const auto wIt = save.worldCargoPositions.find(cid);
+                if (wIt == save.worldCargoPositions.end()) continue;
+                for (const Vec3& wp : wIt->second) {
+                    if (droppedCargo && droppedCargo->active && droppedCargo->cargoId == cid &&
+                        std::hypot(wp.x - droppedCargo->worldX, wp.z - droppedCargo->worldZ) <
+                            8.0f) {
+                        continue;
+                    }
+                    const float d = std::hypot(wp.x - gs.position.x, wp.z - gs.position.z);
+                    cands.push_back(CrateCandidate{cid, wp.x, wp.z, d});
+                }
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const CrateCandidate& a, const CrateCandidate& b) {
+                          return a.dist < b.dist;
+                      });
+            const size_t cap = std::min<size_t>(cands.size(), 12);
+            const bool hasDropped = (droppedCargo && droppedCargo->active);
+            bool labeledOne = false;
+            for (size_t ci = 0; ci < cap; ++ci) {
+                const CrateCandidate& cc = cands[ci];
+                const ImVec2 cp =
+                    WorldToMap(cc.wx - camX, cc.wz - camZ, c, s, mpp, mirrorX, center);
+                if (!VisibleInMap(cp, center, half, useCircle, -4.0f)) continue;
+                drawCratePin(cp, kColAmber, false);
+                if (cfg.showMinimapLabels && !hasDropped && !labeledOne && cc.dist <= 180.0f) {
+                    labels.push_back(MicroLabel{
+                        cp, Shorten(strings.CargoName(cc.cargoId), 14), kColAmber, 88});
+                    labeledOne = true;
+                }
             }
         }
     }
 
+    // 3e. Player custom waypoints
     if (cfg.showWaypoints) {
         for (const Waypoint& wp : save.waypoints) {
             if (wp.map != level.id) continue;
@@ -1260,13 +1610,41 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 DrawEdgeChevron(dl, center, p, half, useCircle, col);
                 continue;
             }
-            DrawShape(dl, p, 5.2f * cfg.markerScale, col, MarkerShape::Flag);
+            DrawShape(dl, p, rMission * 0.82f, col, MarkerShape::Flag);
         }
     }
 
+    // --- Layer 4 (Top Priority): Active Navigation & Urgent Alerts ---
+    const float rActive = MinimapIconRadiusPx(MinimapIconCategory::ActiveNav, zoomStep, cfg.markerScale);
+
+    // 4a. Low-fuel urgent beacon
+    const bool tankLow =
+        gs.fuelValid && gs.fuelMax > 1.0f && (gs.fuelCur / gs.fuelMax) < 0.25f;
+    if (logi.hasNearestFuel && (logi.route.lowFuelForRoute || tankLow)) {
+        const ImVec2 fp = WorldToMap(logi.nearestFuelX - camX, logi.nearestFuelZ - camZ, c, s, mpp,
+                                     mirrorX, center);
+        if (!VisibleInMap(fp, center, half, useCircle, -4.0f)) {
+            DrawEdgeChevron(dl, center, fp, half, useCircle, kColFuelYellow);
+        } else {
+            const float pulse =
+                0.5f + 0.5f * static_cast<float>(std::sin(ImGui::GetTime() * kTwoPi * 1.1));
+            const float fRad = rActive * 0.82f;
+            dl->AddCircleFilled(fp, fRad + 2.5f + pulse * 1.6f,
+                                ScaleAlpha(kColFuelYellow, 0.22f + 0.14f * pulse), 18);
+            DrawMinimapZoneIcon(dl, fp, fRad, MinimapZoneGlyph::Fuel, 1.0f);
+            if (cfg.showMinimapLabels) {
+                const std::string tag = logi.nearestFuelIsTrailer ? "Fuel Trl " : "Fuel ";
+                labels.push_back(MicroLabel{fp, tag + FormatDistCompact(logi.nearestFuelDist, metric),
+                                            kColFuelYellow, 105});
+            }
+        }
+    }
+
+    // 4b. Active Route numbered stops (drawn reverse-order so Stop #1 sits cleanly above Stop #2/#3)
     if (hasRouteGuide) {
         const size_t firstIdx = static_cast<size_t>(logi.route.activeStopIndex);
-        for (size_t i = firstIdx; i < logi.route.stops.size(); ++i) {
+        for (size_t rev = logi.route.stops.size(); rev > firstIdx; --rev) {
+            const size_t i = rev - 1;
             const RouteStop& st = logi.route.stops[i];
             const bool isNext = (i == firstIdx);
             const ImU32 col =
@@ -1278,7 +1656,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 }
                 continue;
             }
-            const float rad = isNext ? 9.8f : 8.0f;
+            const float rad = isNext ? rActive : (rActive * 0.82f);
             if (isNext) {
                 const float breath =
                     0.5f + 0.5f * static_cast<float>(std::sin(ImGui::GetTime() * kTwoPi * 0.85));
@@ -1287,7 +1665,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 dl->AddCircle(p, rad + 3.2f + breath * 2.2f, ScaleAlpha(col, 0.42f * breath), 20,
                               1.1f);
             }
-            dl->AddCircleFilled(p, rad, IM_COL32(12, 16, 24, 242), 20);
+            dl->AddCircleFilled(p, rad, IM_COL32(12, 16, 24, 245), 20);
             dl->AddCircle(p, rad, col, 20, isNext ? 2.3f : 1.7f);
             char numBuf[8];
             std::snprintf(numBuf, sizeof(numBuf), "%d", st.stepNumber);
@@ -1321,9 +1699,9 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                 ++number;
                 continue;
             }
-            dl->AddCircleFilled(p, 11.0f, ScaleAlpha(kColAmber, 0.25f), 20);
-            dl->AddCircleFilled(p, 8.2f, IM_COL32(16, 20, 28, 235), 20);
-            dl->AddCircle(p, 9.0f, kColAmber, 20, 2.0f);
+            dl->AddCircleFilled(p, rActive + 1.4f, ScaleAlpha(kColAmber, 0.25f), 20);
+            dl->AddCircleFilled(p, rActive * 0.86f, IM_COL32(16, 20, 28, 240), 20);
+            dl->AddCircle(p, rActive * 0.92f, kColAmber, 20, 2.0f);
             char numBuf[16];
             std::snprintf(numBuf, sizeof(numBuf), "%d", number++);
             const ImVec2 ts = fSmall->CalcTextSizeA(szSmall, 100.0f, 0.0f, numBuf);
@@ -1335,13 +1713,98 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         }
     }
 
+    // 4c. Active Dropped / Spilled Cargo emergency beacon (highest icon priority)
+    if (droppedCargo && droppedCargo->active) {
+        const ImVec2 dp = WorldToMap(droppedCargo->worldX - camX, droppedCargo->worldZ - camZ,
+                                     c, s, mpp, mirrorX, center);
+        if (!VisibleInMap(dp, center, half, useCircle, -4.0f)) {
+            DrawEdgeChevron(dl, center, dp, half, useCircle, kColDanger);
+        } else {
+            drawCratePin(dp, kColDanger, true);
+            if (cfg.showMinimapLabels) {
+                labels.push_back(
+                    MicroLabel{dp, "LOST: " + Shorten(droppedCargo->cargoName, 14), kColDanger,
+                               118});
+            }
+        }
+    }
+
+    // Pre-compute North badge and Scale Bar footprints so micro-labels never collide with them
+    ImVec2 northDir(mirrorX * s, c);
+    const float nlen = std::sqrt(northDir.x * northDir.x + northDir.y * northDir.y);
+    bool hasNorthBadge = false;
+    ImVec2 northPos{};
+    float northRad = 9.0f;
+    const float northSize = std::max(14.0f, szSmall - 2.0f);
+    if (nlen > 1e-4f) {
+        northDir.x /= nlen;
+        northDir.y /= nlen;
+        hasNorthBadge = true;
+        northRad = std::max(9.0f, northSize * 0.58f);
+        northPos = useCircle ? ImVec2(center.x + northDir.x * (half - northRad - 7.0f),
+                                      center.y + northDir.y * (half - northRad - 7.0f))
+                             : ImVec2(pmax.x - northRad - 9.0f, pmin.y + northRad + 9.0f);
+    }
+
+    bool hasScaleBar = false;
+    float scaleBarPx = 0.0f;
+    std::string scaleStr;
+    const float scaleFontSz = std::max(14.0f, szSmall - 2.0f);
+    ImVec2 scaleTextSz{};
+    ImVec2 scaleMin{};
+    ImVec2 scaleMax{};
+    {
+        float scaleMeters = 50.0f;
+        if (effZoomMeters >= 850.0f) scaleMeters = 500.0f;
+        else if (effZoomMeters >= 320.0f) scaleMeters = 200.0f;
+        else if (effZoomMeters >= 150.0f) scaleMeters = 100.0f;
+        scaleBarPx = scaleMeters / mpp;
+        if (scaleBarPx >= 24.0f && scaleBarPx <= half * 0.75f) {
+            hasScaleBar = true;
+            scaleStr = FormatDist(scaleMeters, metric);
+            if (zoomStep == 0 && mm.adaptiveZoom.manualOverride) {
+                scaleStr += " · MAN";
+            }
+            const float pillH = scaleFontSz + 7.5f;
+            scaleTextSz = fSmall->CalcTextSizeA(scaleFontSz, 120.0f, 0.0f, scaleStr.c_str());
+            const float bx = center.x - half + 12.0f;
+            const float by = center.y + half - pillH - 8.0f;
+            const float pillW = std::max(scaleBarPx, scaleTextSz.x) + 12.0f;
+            const bool northAtBottom = useCircle && hasNorthBadge && northDir.y > 0.65f;
+            scaleMin = useCircle ? ImVec2(center.x - pillW * 0.5f,
+                                          northAtBottom ? (center.y + half - pillH - 40.0f)
+                                                        : (center.y + half - pillH - 18.0f))
+                                 : ImVec2(bx, by);
+            scaleMax = ImVec2(scaleMin.x + pillW, scaleMin.y + pillH);
+        }
+    }
+
     if (cfg.showMinimapLabels && !labels.empty()) {
         std::sort(labels.begin(), labels.end(), [](const MicroLabel& a, const MicroLabel& b) {
             return a.priority > b.priority;
         });
-        std::vector<LabelRect2D> placed;
+        auto& placed = state.scratch.placedLabels;
+        placed.clear();
         placed.push_back(LabelRect2D{playerScreenPos.x - 16.0f, playerScreenPos.y - 16.0f,
                                      playerScreenPos.x + 16.0f, playerScreenPos.y + 16.0f});
+        if (hasNorthBadge) {
+            placed.push_back(LabelRect2D{northPos.x - northRad - 3.0f, northPos.y - northRad - 3.0f,
+                                         northPos.x + northRad + 3.0f,
+                                         northPos.y + northRad + 3.0f});
+        }
+        if (hasScaleBar) {
+            placed.push_back(LabelRect2D{scaleMin.x - 4.0f, scaleMin.y - 4.0f, scaleMax.x + 4.0f,
+                                         scaleMax.y + 4.0f});
+        }
+        // Keep Service & Logistics landmark badges uncovered by neighboring micro-labels
+        for (const HudZoneDrawScratch& item : visZones) {
+            if (item.category != MinimapIconCategory::Service &&
+                item.category != MinimapIconCategory::Logistics) {
+                continue;
+            }
+            const float pad = MinimapIconRadiusPx(item.category, zoomStep, cfg.markerScale) + 1.5f;
+            placed.push_back(LabelRect2D{item.px - pad, item.py - pad, item.px + pad, item.py + pad});
+        }
         const float lblSize = std::max(14.0f, szSmall - 2.0f);
         const int maxLabels = isFullMap ? 8 : (isRegional ? 6 : 5);
         int count = 0;
@@ -1351,7 +1814,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             const float bw = ts.x + 17.0f;
             const float bh = ts.y + 4.0f;
             ImVec2 candPos(lb.anchor.x - bw * 0.5f, lb.anchor.y - 12.0f - bh);
-            const float rimPad = 8.0f;
+            const float rimPad = useCircle ? 12.0f : 8.0f;
             const float rLim = std::max(16.0f, half - rimPad);
             if (useCircle) {
                 const CircularLabelPlacement pl = PlaceCircularLabelRect(
@@ -1378,7 +1841,7 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             placed.push_back(LabelRect2D{candPos.x - 2.0f, candPos.y - 2.0f,
                                          candPos.x + bw + 2.0f, candPos.y + bh + 2.0f});
             const ImVec2 bmax(candPos.x + bw, candPos.y + bh);
-            dl->AddRectFilled(candPos, bmax, IM_COL32(14, 15, 17, 212), 2.0f);
+            dl->AddRectFilled(candPos, bmax, IM_COL32(14, 15, 17, 216), 2.0f);
             dl->AddRect(candPos, bmax, kColBorderStrong, 2.0f, 0, 1.0f);
             dl->AddRectFilled(ImVec2(candPos.x, candPos.y + 1.0f),
                               ImVec2(candPos.x + 2.5f, bmax.y - 1.0f), lb.accent, 0.5f);
@@ -1431,57 +1894,28 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                   IM_COL32(10, 14, 21, 218), kColCyan, ScaleAlpha(kColCyan, 0.55f));
     }
 
-    ImVec2 northDir(mirrorX * s, c);
-    const float nlen = std::sqrt(northDir.x * northDir.x + northDir.y * northDir.y);
-    if (nlen > 1e-4f) {
-        northDir.x /= nlen;
-        northDir.y /= nlen;
-        const float nSize = std::max(14.0f, szSmall - 2.0f);
-        const float nRad = std::max(9.0f, nSize * 0.58f);
-        const ImVec2 np = useCircle
-                              ? ImVec2(center.x + northDir.x * (half - nRad - 7.0f),
-                                       center.y + northDir.y * (half - nRad - 7.0f))
-                              : ImVec2(pmax.x - nRad - 9.0f, pmin.y + nRad + 9.0f);
-        const ImVec2 ts = fSmall->CalcTextSizeA(nSize, 40.0f, 0.0f, "N");
-        dl->AddCircleFilled(np, nRad, IM_COL32(14, 15, 17, 228), 16);
-        dl->AddCircle(np, nRad, kColBorderStrong, 16, 1.0f);
-        dl->AddText(fSmall, nSize, ImVec2(np.x - ts.x * 0.5f, np.y - ts.y * 0.5f),
+    if (hasNorthBadge) {
+        const ImVec2 ts = fSmall->CalcTextSizeA(northSize, 40.0f, 0.0f, "N");
+        dl->AddCircleFilled(northPos, northRad, IM_COL32(14, 15, 17, 228), 16);
+        dl->AddCircle(northPos, northRad, kColBorderStrong, 16, 1.0f);
+        dl->AddText(fSmall, northSize, ImVec2(northPos.x - ts.x * 0.5f, northPos.y - ts.y * 0.5f),
                     kColTextPrimary, "N");
     }
 
     // Scale bar
-    {
-        float scaleMeters = 50.0f;
-        if (effZoomMeters >= 850.0f) scaleMeters = 500.0f;
-        else if (effZoomMeters >= 320.0f) scaleMeters = 200.0f;
-        else if (effZoomMeters >= 150.0f) scaleMeters = 100.0f;
-        const float barPx = scaleMeters / mpp;
-        if (barPx >= 24.0f && barPx <= half * 0.75f) {
-            std::string sstr = FormatDist(scaleMeters, metric);
-            const float bSize = std::max(14.0f, szSmall - 2.0f);
-            const float pillH = bSize + 7.5f;
-            const ImVec2 ts = fSmall->CalcTextSizeA(bSize, 80.0f, 0.0f, sstr.c_str());
-            const float bx = center.x - half + 12.0f;
-            const float by = center.y + half - pillH - 8.0f;
-            const float pillW = std::max(barPx, ts.x) + 12.0f;
-            const bool northAtBottom = useCircle && northDir.y > 0.65f;
-            const ImVec2 smin = useCircle
-                                    ? ImVec2(center.x - pillW * 0.5f,
-                                             northAtBottom ? (center.y + half - pillH - 36.0f)
-                                                           : (center.y + half - pillH - 18.0f))
-                                    : ImVec2(bx, by);
-            const ImVec2 smax(smin.x + pillW, smin.y + pillH);
-            dl->AddRectFilled(smin, smax, IM_COL32(10, 13, 18, 178), 4.0f);
-            const float lx = smin.x + (pillW - barPx) * 0.5f;
-            const float ly = smax.y - 3.0f;
-            dl->AddLine(ImVec2(lx, ly), ImVec2(lx + barPx, ly), kColTextPrimary, 1.4f);
-            dl->AddLine(ImVec2(lx, ly - 3.0f), ImVec2(lx, ly), kColTextPrimary, 1.2f);
-            dl->AddLine(ImVec2(lx + barPx, ly - 3.0f), ImVec2(lx + barPx, ly), kColTextPrimary,
-                        1.2f);
-            dl->AddText(fSmall, bSize,
-                        ImVec2(smin.x + (pillW - ts.x) * 0.5f, smin.y + 1.0f),
-                        kColTextSecondary, sstr.c_str());
-        }
+    if (hasScaleBar) {
+        const float pillW = scaleMax.x - scaleMin.x;
+        dl->AddRectFilled(scaleMin, scaleMax, IM_COL32(10, 13, 18, 212), 4.0f);
+        dl->AddRect(scaleMin, scaleMax, kColBorderStrong, 4.0f, 0, 1.0f);
+        const float lx = scaleMin.x + (pillW - scaleBarPx) * 0.5f;
+        const float ly = scaleMax.y - 3.0f;
+        dl->AddLine(ImVec2(lx, ly), ImVec2(lx + scaleBarPx, ly), kColTextPrimary, 1.4f);
+        dl->AddLine(ImVec2(lx, ly - 3.0f), ImVec2(lx, ly), kColTextPrimary, 1.2f);
+        dl->AddLine(ImVec2(lx + scaleBarPx, ly - 3.0f), ImVec2(lx + scaleBarPx, ly),
+                    kColTextPrimary, 1.2f);
+        dl->AddText(fSmall, scaleFontSz,
+                    ImVec2(scaleMin.x + (pillW - scaleTextSz.x) * 0.5f, scaleMin.y + 1.0f),
+                    kColTextSecondary, scaleStr.c_str());
     }
 
     dl->PopClipRect();
@@ -1530,28 +1964,26 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
         const double nowSec = ImGui::GetTime();
         const float pulse = 0.72f + 0.28f * static_cast<float>(std::sin(nowSec * kTwoPi * 2.5));
 
-        static std::string s_bezelLevel;
-        static float s_smoothRoll = 0.0f;
-        static float s_smoothPitch = 0.0f;
-        static float s_smoothFuelFrac = 1.0f;
-        static bool s_bezelInit = false;
         const float targetRoll = std::clamp(gs.rollDeg, -35.0f, 35.0f);
         const float targetPitch = std::clamp(gs.pitchDeg, -35.0f, 35.0f);
         const float targetFuelFrac =
             (gs.fuelValid && gs.fuelMax > 1.0f) ? std::clamp(gs.fuelCur / gs.fuelMax, 0.0f, 1.0f)
                                                 : 1.0f;
-        if (!s_bezelInit || s_bezelLevel != level.id || dt <= 0.001f) {
-            s_bezelLevel = level.id;
-            s_smoothRoll = targetRoll;
-            s_smoothPitch = targetPitch;
-            s_smoothFuelFrac = targetFuelFrac;
-            s_bezelInit = true;
+        if (!mm.bezelInit || mm.bezelLevel != level.id || dt <= 0.001f) {
+            mm.bezelLevel = level.id;
+            mm.smoothRoll = targetRoll;
+            mm.smoothPitch = targetPitch;
+            mm.smoothFuelFrac = targetFuelFrac;
+            mm.bezelInit = true;
         } else {
             const float k = ExpSmoothAlpha(dt, 14.0f);
-            s_smoothRoll += (targetRoll - s_smoothRoll) * k;
-            s_smoothPitch += (targetPitch - s_smoothPitch) * k;
-            s_smoothFuelFrac += (targetFuelFrac - s_smoothFuelFrac) * k;
+            mm.smoothRoll += (targetRoll - mm.smoothRoll) * k;
+            mm.smoothPitch += (targetPitch - mm.smoothPitch) * k;
+            mm.smoothFuelFrac += (targetFuelFrac - mm.smoothFuelFrac) * k;
         }
+        const float s_smoothRoll = mm.smoothRoll;
+        const float s_smoothPitch = mm.smoothPitch;
+        const float s_smoothFuelFrac = mm.smoothFuelFrac;
 
         // Left Rim Arc (centered at PI = 9 o'clock)
         const TiltStability tilt =
@@ -1591,19 +2023,29 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
             std::snprintf(tBuf, sizeof(tBuf), "%+.0f°", gs.rollDeg);
         }
         const ImVec2 ts = fSmall->CalcTextSizeA(rSz, 120.0f, 0.0f, tBuf);
-        const float tx = std::max(8.0f, center.x - arcR - ts.x - 6.0f * uiScale);
-        DrawShadowText(dl, fSmall, rSz, ImVec2(tx, center.y + 8.0f * uiScale),
-                       (tiltDanger || tiltWarn) ? tiltCol : ScaleAlpha(kColTextMuted, 0.78f),
-                       tBuf);
-        // Compact 2-Axis Cockpit Attitude Bubble (Roll + Pitch) docked cleanly above angle readout
+        const float platePadX = 5.0f * uiScale;
+        const float platePadY = 2.0f * uiScale;
+        const float plateW = ts.x + platePadX * 2.0f;
+        const float plateH = ts.y + platePadY * 2.0f;
+        const float plateX = std::max(6.0f, center.x - arcR - plateW - 6.0f * uiScale);
+        const float plateY = center.y + 7.0f * uiScale;
+        const ImVec2 tMin(plateX, plateY);
+        const ImVec2 tMax(plateX + plateW, plateY + plateH);
+        dl->AddRectFilled(tMin, tMax, IM_COL32(10, 13, 17, 198), 3.0f);
+        dl->AddRect(tMin, tMax,
+                    (tiltDanger || tiltWarn) ? ScaleAlpha(tiltCol, 0.72f) : kColBorderStrong, 3.0f,
+                    0, 1.0f);
+        dl->AddText(fSmall, rSz, ImVec2(plateX + platePadX, plateY + platePadY),
+                    (tiltDanger || tiltWarn) ? tiltCol : kColTextPrimary, tBuf);
+        // Compact 2-Axis Cockpit Attitude Bubble (Roll + Pitch) docked cleanly above angle plate
         const float bubbleR = 14.5f * uiScale;
         const float bubbleX = std::max(bubbleR + 8.0f, center.x - arcR - bubbleR - 10.0f * uiScale);
-        const float bubbleY = center.y - bubbleR + 2.0f * uiScale;
+        const float bubbleY = std::min(center.y - bubbleR + 2.0f * uiScale, plateY - bubbleR - 4.0f);
         const ImU32 bubbleCol =
             tiltDanger ? ScaleAlpha(kColDanger, pulse) : (tiltWarn ? kColAmber : kColCyan);
         DrawAttitudeBubble(dl, ImVec2(bubbleX, bubbleY), bubbleR, s_smoothRoll, s_smoothPitch,
                            bubbleCol, tiltDanger);
-        outRect.x0 = std::min(outRect.x0, std::min(tx - 4.0f, bubbleX - bubbleR - 4.0f));
+        outRect.x0 = std::min(outRect.x0, std::min(plateX - 2.0f, bubbleX - bubbleR - 4.0f));
 
         // Right Rim Arc (centered at 0 = 3 o'clock, filling bottom -> top)
         if (gs.fuelValid && gs.fuelMax > 1.0f) {
@@ -1649,14 +2091,22 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                     std::snprintf(fBuf, sizeof(fBuf), "%.0fg", gs.fuelCur * 0.264172f);
                 }
             }
-            const float fxPos = center.x + (arcR + 6.0f * uiScale) * std::cos(0.68f);
-            const float fyPos = center.y + (arcR + 6.0f * uiScale) * std::sin(0.68f);
+            const float fxPos = center.x + (arcR + 5.0f * uiScale) * std::cos(0.68f);
+            const float fyPos = center.y + (arcR + 5.0f * uiScale) * std::sin(0.68f);
             const ImVec2 fs = fSmall->CalcTextSizeA(rSz, 80.0f, 0.0f, fBuf);
-            const float clampedFx = std::min(io.DisplaySize.x - fs.x - 6.0f, fxPos);
-            DrawShadowText(dl, fSmall, rSz, ImVec2(clampedFx, fyPos - rSz * 0.5f),
-                           (lowFuel || frac < 0.16f) ? fuelCol : ScaleAlpha(kColTextMuted, 0.88f),
-                           fBuf);
-            outRect.x1 = std::max(outRect.x1, clampedFx + fs.x + 4.0f);
+            const float fPlateW = fs.x + platePadX * 2.0f;
+            const float fPlateH = fs.y + platePadY * 2.0f;
+            const float clampedFx = std::min(io.DisplaySize.x - fPlateW - 6.0f, fxPos);
+            const ImVec2 fMin(clampedFx, fyPos - fPlateH * 0.5f);
+            const ImVec2 fMax(clampedFx + fPlateW, fMin.y + fPlateH);
+            dl->AddRectFilled(fMin, fMax, IM_COL32(10, 13, 17, 198), 3.0f);
+            dl->AddRect(fMin, fMax,
+                        (lowFuel || frac < 0.16f) ? ScaleAlpha(fuelCol, 0.76f)
+                                                  : ScaleAlpha(kColFuelYellow, 0.36f),
+                        3.0f, 0, 1.0f);
+            dl->AddText(fSmall, rSz, ImVec2(fMin.x + platePadX, fMin.y + platePadY),
+                        (lowFuel || frac < 0.16f) ? fuelCol : kColTextPrimary, fBuf);
+            outRect.x1 = std::max(outRect.x1, fMax.x + 2.0f);
         }
     }
 
@@ -1751,9 +2201,12 @@ const char* StopKindVerb(const RouteStop& st) {
 float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState& save,
                             const Config& cfg, const LevelInfo* level, const MapLogistics& logi,
                             const UiFonts& fonts, ImTextureID blurTex, ImTextureID atlasTex,
-                            bool showStatus, bool showQuest) {
+                            bool showStatus, bool showQuest, HudRuntimeState& state,
+                            const DroppedCargoAlert* droppedCargo = nullptr,
+                            const RouteSurfaceProfile* activeSurfProf = nullptr) {
     if (!showStatus && !showQuest) return 0.0f;
 
+    auto& csState = state.compass;
     const ImGuiIO& io = ImGui::GetIO();
     const float uiScale = std::clamp(io.DisplaySize.y / 1080.0f, 0.85f, 1.50f);
     const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
@@ -1775,21 +2228,18 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
         const float halfW = tapeW * 0.5f;
         constexpr float kFovHalfRad = 68.0f * (kPi / 180.0f);
 
-        static std::string s_compassLevel;
-        static float s_smoothNorthRad = 0.0f;
-        static bool s_compassInit = false;
         const std::string curCompassLvl = (level && level->loaded) ? level->id : std::string{};
         const float targetNorth = RelativeBearingRad(gs, cfg, 0.0f, 1.0f);
-        if (!s_compassInit || curCompassLvl != s_compassLevel || dt <= 0.001f) {
-            s_compassLevel = curCompassLvl;
-            s_smoothNorthRad = targetNorth;
-            s_compassInit = true;
+        if (!csState.compassInit || curCompassLvl != csState.compassLevel || dt <= 0.001f) {
+            csState.compassLevel = curCompassLvl;
+            csState.smoothNorthRad = targetNorth;
+            csState.compassInit = true;
         } else {
-            const float diff = std::remainder(targetNorth - s_smoothNorthRad, kTwoPi);
-            s_smoothNorthRad =
-                std::remainder(s_smoothNorthRad + diff * ExpSmoothAlpha(dt, 14.0f), kTwoPi);
+            const float diff = std::remainder(targetNorth - csState.smoothNorthRad, kTwoPi);
+            csState.smoothNorthRad =
+                std::remainder(csState.smoothNorthRad + diff * ExpSmoothAlpha(dt, 14.0f), kTwoPi);
         }
-        const float northBearing = s_smoothNorthRad;
+        const float northBearing = csState.smoothNorthRad;
 
         auto bearingToX = [&](float relRad) -> float {
             return cx + (relRad / kFovHalfRad) * halfW;
@@ -1824,6 +2274,30 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
         dl->AddLine(ImVec2(cx + halfW - 2.0f, y + 9.0f), ImVec2(cx + halfW - 2.0f, baseY - 2.0f),
                     wingCol, 1.3f);
 
+        // Precompute primary tape pin X positions so cardinal letters cleanly duck behind active badges
+        auto clampTapeX = [&](float rawX) -> float {
+            return std::clamp(rawX, cx - halfW + 18.0f * uiScale, cx + halfW - 18.0f * uiScale);
+        };
+        const bool hasRoute = logi.route.active && logi.route.activeStopIndex >= 0 &&
+                              logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size());
+        float primaryPinX[2] = {0.0f, 0.0f};
+        int primaryPinCount = 0;
+        float stop1PinX = cx;
+        if (hasRoute) {
+            const RouteStop& st1 = logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
+            stop1PinX = clampTapeX(bearingToX(st1.relAngleFromPlayer));
+            primaryPinX[primaryPinCount++] = stop1PinX;
+        }
+        float droppedPinX = cx;
+        const bool hasDroppedPin = (droppedCargo && droppedCargo->active);
+        if (hasDroppedPin) {
+            const float dropAng = RelativeBearingRad(
+                gs, cfg, droppedCargo->worldX - gs.position.x,
+                droppedCargo->worldZ - gs.position.z);
+            droppedPinX = clampTapeX(bearingToX(dropAng));
+            primaryPinX[primaryPinCount++] = droppedPinX;
+        }
+
         // 5-deg micro-ticks, 15-deg ticks, and 8 cardinal/intercardinal labels
         static constexpr const char* kCardinals[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
         for (int k = 0; k < 72; ++k) {
@@ -1835,13 +2309,23 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
             if (k % 9 == 0) {
                 const int idx = k / 9;
                 const bool major = (idx % 2 == 0);
-                ImFont* lblFont = major ? fBold : fSmall;
-                const float lsz = major ? szSmall : microSz;
-                const ImVec2 ls = lblFont->CalcTextSizeA(lsz, 44.0f, 0.0f, kCardinals[idx]);
-                DrawShadowText(dl, lblFont, lsz,
-                               ImVec2(tx - ls.x * 0.5f, y + (major ? 2.0f : 4.0f)),
-                               ScaleAlpha(major ? kColTextPrimary : kColTextMuted, fade),
-                               kCardinals[idx]);
+                float pinClear = 1.0f;
+                for (int pi = 0; pi < primaryPinCount; ++pi) {
+                    pinClear = std::min(
+                        pinClear,
+                        CompassLabelClearanceAlpha(tx, primaryPinX[pi], 14.0f * uiScale,
+                                                   28.0f * uiScale));
+                }
+                const float lblAlpha = fade * pinClear;
+                if (lblAlpha >= 0.05f) {
+                    ImFont* lblFont = major ? fBold : fSmall;
+                    const float lsz = major ? szSmall : microSz;
+                    const ImVec2 ls = lblFont->CalcTextSizeA(lsz, 44.0f, 0.0f, kCardinals[idx]);
+                    DrawShadowText(dl, lblFont, lsz,
+                                   ImVec2(tx - ls.x * 0.5f, y + (major ? 2.0f : 4.0f)),
+                                   ScaleAlpha(major ? kColTextPrimary : kColTextMuted, lblAlpha),
+                                   kCardinals[idx]);
+                }
                 dl->AddLine(ImVec2(tx, baseY - (major ? 6.5f : 4.5f)), ImVec2(tx, baseY),
                             ScaleAlpha(kColTextSecondary, fade * 0.72f), major ? 1.4f : 1.0f);
             } else if (k % 3 == 0) {
@@ -1858,11 +2342,6 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                               ImVec2(cx - 4.5f * uiScale, baseY - 5.5f * uiScale),
                               ImVec2(cx + 4.5f * uiScale, baseY - 5.5f * uiScale), kColAmber);
 
-        // Pinned bearing markers on tape (strictly inside [cx - halfW + 18, cx + halfW - 18])
-        auto clampTapeX = [&](float rawX) -> float {
-            return std::clamp(rawX, cx - halfW + 18.0f * uiScale, cx + halfW - 18.0f * uiScale);
-        };
-
         if (logi.hasNearestFuel) {
             const float fRel = logi.nearestFuelAngle;
             const float fx = clampTapeX(bearingToX(fRel));
@@ -1877,7 +2356,7 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
 
         if (logi.hasNearbyUpgrade && std::fabs(logi.nearbyUpgradeAngle) <= kFovHalfRad * 0.90f) {
             DrawShape(dl, ImVec2(clampTapeX(bearingToX(logi.nearbyUpgradeAngle)), baseY - 5.5f),
-                      4.2f, kColFuelYellow, MarkerShape::Star);
+                      4.2f, kColViolet, MarkerShape::Star);
         }
         if (logi.hasNearbyWatchpoint &&
             std::fabs(logi.nearbyWatchpointAngle) <= kFovHalfRad * 0.90f) {
@@ -1885,8 +2364,6 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                       4.4f, kColCyan, MarkerShape::TriangleUp);
         }
 
-        const bool hasRoute = logi.route.active && logi.route.activeStopIndex >= 0 &&
-                              logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size());
         if (hasRoute) {
             const size_t firstIdx = static_cast<size_t>(logi.route.activeStopIndex);
             if (firstIdx + 1 < logi.route.stops.size()) {
@@ -1898,7 +2375,7 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                 }
             }
             const RouteStop& st1 = logi.route.stops[firstIdx];
-            const float x1 = clampTapeX(bearingToX(st1.relAngleFromPlayer));
+            const float x1 = stop1PinX;
             const ImU32 c1 = logi.route.autoSuggested ? kColCyan : StopKindColor(st1);
             const float tagW = 16.0f * uiScale;
             const float tagH = 15.0f * uiScale;
@@ -1916,6 +2393,10 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
         } else if (logi.tracked.hasTracked && logi.tracked.hasTargetZone) {
             const float xt = clampTapeX(bearingToX(logi.tracked.targetRelAngle));
             DrawShape(dl, ImVec2(xt, baseY - 5.5f), 5.2f, kColAmber, MarkerShape::Diamond);
+        }
+        if (hasDroppedPin) {
+            DrawShape(dl, ImVec2(droppedPinX, baseY - 6.0f), 5.4f, kColDanger,
+                      MarkerShape::Diamond);
         }
 
         y = baseY + 6.0f * uiScale;
@@ -1940,7 +2421,7 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
         float activeStopDist = -1.0f;
         bool isOffMap = false;
 
-        thread_local RouteEtaEstimator s_eta;
+        auto& s_eta = csState.eta;
         const std::string curLvlForEta = (level && level->loaded) ? level->id : std::string{};
         if (gs.valid) {
             s_eta.Update(curLvlForEta, gs.speedKmh, dt);
@@ -1962,7 +2443,24 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
             if (isArriving) {
                 etaStr = "ARRIVE";
             } else {
-                const float etaSec = s_eta.EstimateSeconds(st.distFromPlayer);
+                float etaSec = 0.0f;
+                if (activeSurfProf && activeSurfProf->totalMeters >= 15.0f) {
+                    etaSec = s_eta.EstimateSurfaceSeconds(activeSurfProf->tarmacMeters,
+                                                          activeSurfProf->dirtMeters,
+                                                          activeSurfProf->mudMeters);
+                } else if (level && level->loaded && level->roadGrid && level->roadGrid->loaded() &&
+                           st.legPoints.size() >= 2) {
+                    const RouteSurfaceProfile prof = ComputeRouteSurfaceProfile(
+                        st.legPoints, gs.position.x, gs.position.z, true, *level->roadGrid,
+                        logi.activeBlockerMask, logi.builtBlockerMask);
+                    if (prof.totalMeters >= 15.0f) {
+                        etaSec = s_eta.EstimateSurfaceSeconds(prof.tarmacMeters, prof.dirtMeters,
+                                                              prof.mudMeters);
+                    }
+                }
+                if (etaSec <= 0.0f) {
+                    etaSec = s_eta.EstimateSeconds(st.distFromPlayer);
+                }
                 if (etaSec > 0.0f) etaStr = "~" + RouteEtaEstimator::FormatCompact(etaSec);
             }
             if (!st.items.empty()) {
@@ -2040,21 +2538,17 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
             zoneStr = gs.error.empty() ? "Waiting for vehicle..." : gs.error;
         }
 
-        static std::string s_lastStopKey;
-        static std::string s_pillLevel;
-        static float s_stopPulse = 0.0f;
-        static float s_pillW = 0.0f;
         const std::string curLvl = (level && level->loaded) ? level->id : std::string{};
-        if (curLvl != s_pillLevel) {
-            s_pillW = 0.0f;
-            s_lastStopKey.clear();
-            s_pillLevel = curLvl;
+        if (curLvl != csState.pillLevel) {
+            csState.pillW = 0.0f;
+            csState.lastStopKey.clear();
+            csState.pillLevel = curLvl;
         }
-        if (!activeStopKey.empty() && activeStopKey != s_lastStopKey) {
-            if (!s_lastStopKey.empty()) s_stopPulse = 0.65f;
-            s_lastStopKey = activeStopKey;
+        if (!activeStopKey.empty() && activeStopKey != csState.lastStopKey) {
+            if (!csState.lastStopKey.empty()) csState.stopPulse = 0.65f;
+            csState.lastStopKey = activeStopKey;
         }
-        if (s_stopPulse > 0.0f) s_stopPulse = std::max(0.0f, s_stopPulse - dt);
+        if (csState.stopPulse > 0.0f) csState.stopPulse = std::max(0.0f, csState.stopPulse - dt);
 
         if (drawPill) {
             const bool showMultiPips = hasRoute && logi.route.stops.size() >= 2;
@@ -2083,15 +2577,15 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
             const float desiredW = padX * 2.0f + leftW + verbBoxW + 10.0f + zoneW + spriteW + cntW +
                                    distW + lockW + 16.0f;
             const float targetW = std::clamp(desiredW, 270.0f * uiScale, maxPillW);
-            if (s_pillW <= 1.0f || dt <= 0.001f || targetW > s_pillW + 20.0f) {
-                s_pillW = targetW;
+            if (csState.pillW <= 1.0f || dt <= 0.001f || targetW > csState.pillW + 20.0f) {
+                csState.pillW = targetW;
             } else {
-                s_pillW += (targetW - s_pillW) * ExpSmoothAlpha(dt, 12.0f);
+                csState.pillW += (targetW - csState.pillW) * ExpSmoothAlpha(dt, 12.0f);
             }
-            const float pillW = s_pillW;
+            const float pillW = csState.pillW;
             const ImVec2 pmin(cx - pillW * 0.5f, y);
             const ImVec2 pmax(cx + pillW * 0.5f, y + pillH);
-            const float accentBoost = 0.88f + 0.12f * (s_stopPulse / 0.65f);
+            const float accentBoost = 0.88f + 0.12f * (csState.stopPulse / 0.65f);
             const ImU32 effAccent = ScaleAlpha(accentCol, accentBoost);
 
             DrawChamferedPanel(
@@ -2113,18 +2607,16 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                 DrawSkewedRibbon(dl, b0, b1, 4.5f * uiScale, IM_COL32(22, 25, 30, 225),
                                  IM_COL32(11, 13, 16, 238), ScaleAlpha(accentCol, 0.48f), atlasTex,
                                  ScaleAlpha(accentCol, 0.15f));
-                static float s_smoothArrowRad = 0.0f;
-                static std::string s_arrowStopKey;
-                if (activeStopKey != s_arrowStopKey || dt <= 0.001f) {
-                    s_smoothArrowRad = fallbackAngle;
-                    s_arrowStopKey = activeStopKey;
+                if (activeStopKey != csState.arrowStopKey || dt <= 0.001f) {
+                    csState.smoothArrowRad = fallbackAngle;
+                    csState.arrowStopKey = activeStopKey;
                 } else {
-                    const float aDiff = std::remainder(fallbackAngle - s_smoothArrowRad, kTwoPi);
-                    s_smoothArrowRad = std::remainder(
-                        s_smoothArrowRad + aDiff * ExpSmoothAlpha(dt, 14.0f), kTwoPi);
+                    const float aDiff = std::remainder(fallbackAngle - csState.smoothArrowRad, kTwoPi);
+                    csState.smoothArrowRad = std::remainder(
+                        csState.smoothArrowRad + aDiff * ExpSmoothAlpha(dt, 14.0f), kTwoPi);
                 }
-                DrawBearingArrow(dl, ImVec2((b0.x + b1.x) * 0.5f, midY), 6.5f, s_smoothArrowRad,
-                                 isArriving ? kColEmerald : accentCol);
+                DrawBearingArrow(dl, ImVec2((b0.x + b1.x) * 0.5f, midY), 6.5f,
+                                 csState.smoothArrowRad, isArriving ? kColEmerald : accentCol);
                 cursorX = b1.x + 10.0f * uiScale;
             }
 
@@ -2213,7 +2705,7 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
             ++drawnAlertCount;
             const float asz = microSz;
             const ImVec2 ts = fBold->CalcTextSizeA(asz, 460.0f, 0.0f, msg.c_str());
-            const float aw = ts.x + (withArrow ? 38.0f : 26.0f);
+            const float aw = ts.x + (withArrow ? 42.0f : 26.0f);
             const float ah = asz + 9.0f;
             const ImVec2 amin(cx - aw * 0.5f, y);
             const ImVec2 amax(cx + aw * 0.5f, y + ah);
@@ -2224,13 +2716,26 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                                io.DisplaySize, false, true);
             float tx = amin.x + 14.0f;
             if (withArrow) {
-                DrawBearingArrow(dl, ImVec2(amin.x + 16.0f, amin.y + ah * 0.5f), 4.6f, ang, col);
-                tx += 14.0f;
+                DrawBearingArrow(dl, ImVec2(amin.x + 18.0f, amin.y + ah * 0.5f), 5.4f, ang, col);
+                tx += 17.0f;
             }
-            dl->AddText(fBold, asz, ImVec2(tx, amin.y + (ah - ts.y) * 0.5f), col, msg.c_str());
+            // Lift luminance on danger-red text for crisp readability on dark carbon panels
+            const ImU32 textCol = (col == kColDanger) ? IM_COL32(252, 148, 140, 255) : col;
+            dl->AddText(fBold, asz, ImVec2(tx, amin.y + (ah - ts.y) * 0.5f), textCol, msg.c_str());
             y = amax.y + 4.0f;
         };
 
+        if (droppedCargo && droppedCargo->active && gs.valid) {
+            const float dropAng = RelativeBearingRad(
+                gs, cfg, droppedCargo->worldX - gs.position.x,
+                droppedCargo->worldZ - gs.position.z);
+            std::string dmsg = "CARGO DROPPED · " + Shorten(droppedCargo->cargoName, 20);
+            if (droppedCargo->lostCount > 1) {
+                dmsg += " x" + std::to_string(droppedCargo->lostCount);
+            }
+            dmsg += " · " + FormatDistCompact(droppedCargo->distMeters, metric);
+            drawAlertPill(dmsg, kColDanger, true, dropAng);
+        }
         if (logi.route.isOffRoute && gs.valid) {
             const float backAng = RelativeBearingRad(
                 gs, cfg, logi.route.backToRouteX - gs.position.x,
@@ -2297,18 +2802,20 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
 
 void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                      const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
-                     ImTextureID blurTex, ImTextureID atlasTex, const MinimapRect& mapRect) {
+                     ImTextureID blurTex, ImTextureID atlasTex, const MinimapRect& mapRect,
+                     HudRuntimeState& state) {
     const TrackedJobSummary& tj = logi.tracked;
     const bool hasContent =
         tj.hasTracked || save.totalCarriedUnits > 0 || tj.capacityKnown || logi.onboardHold;
 
+    auto& bayState = state.cargoBay;
     const ImGuiIO& io = ImGui::GetIO();
     const float uiScale = std::clamp(io.DisplaySize.y / 1080.0f, 0.85f, 1.50f);
     const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
-    static float s_bayAlpha = 0.0f;
     const float targetAlpha = hasContent ? 1.0f : 0.0f;
-    if (dt <= 0.001f) s_bayAlpha = targetAlpha;
-    else s_bayAlpha += (targetAlpha - s_bayAlpha) * ExpSmoothAlpha(dt, 11.0f);
+    if (dt <= 0.001f) bayState.bayAlpha = targetAlpha;
+    else bayState.bayAlpha += (targetAlpha - bayState.bayAlpha) * ExpSmoothAlpha(dt, 11.0f);
+    const float s_bayAlpha = bayState.bayAlpha;
     if (s_bayAlpha <= 0.02f || !hasContent) return;
 
     ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
@@ -2332,10 +2839,12 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     const float availW = rightBound - leftBound;
     if (availW < 180.0f * uiScale) return;
 
-    // Build visual carried cargo spans
+    // Build visual carried cargo spans (packed crates first, then loose/unpacked crates
+    // rendered with an amber unstrapped accent so drivers immediately see unpacked cargo)
     struct CarriedSpan {
         CargoVisualKind sprite;
         int slots;
+        bool loose = false;
     };
     std::vector<CarriedSpan> packedSpans;
     for (const auto& [cid, cc] : save.carriedCargos) {
@@ -2343,7 +2852,15 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
         const int perUnit = std::max(1, strings.CargoSlots(cid));
         const CargoVisualKind sp = ClassifyCargoVisual(cid, strings.CargoName(cid));
         for (int u = 0; u < cc.packedCount; ++u) {
-            packedSpans.push_back(CarriedSpan{sp, perUnit});
+            packedSpans.push_back(CarriedSpan{sp, perUnit, false});
+        }
+    }
+    for (const auto& [cid, cc] : save.carriedCargos) {
+        if (cc.looseCount <= 0) continue;
+        const int perUnit = std::max(1, strings.CargoSlots(cid));
+        const CargoVisualKind sp = ClassifyCargoVisual(cid, strings.CargoName(cid));
+        for (int u = 0; u < cc.looseCount; ++u) {
+            packedSpans.push_back(CarriedSpan{sp, perUnit, true});
         }
     }
 
@@ -2380,12 +2897,14 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     }
     rigW += 6.0f + capSz.x + 12.0f * uiScale;
 
-    // Gather active mission chips & measure exact content widths
+    // Gather active mission chips & measure exact content widths (zero-alloc scratch reuse)
     int doneCount = 0;
-    std::vector<const TrackedCargoRow*> activeRows;
-    for (const TrackedCargoRow& row : tj.cargoRows) {
+    auto& activeRowIdx = state.scratch.activeCargoRowIdx;
+    activeRowIdx.clear();
+    for (size_t ri = 0; ri < tj.cargoRows.size(); ++ri) {
+        const TrackedCargoRow& row = tj.cargoRows[ri];
         if (row.completed || (row.cur >= row.aim && row.aim > 0)) ++doneCount;
-        else activeRows.push_back(&row);
+        else activeRowIdx.push_back(ri);
     }
 
     const float iconBoxW = 34.0f * uiScale;
@@ -2397,6 +2916,7 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
         float width;
     };
     std::vector<ChipSpec> chips;
+    chips.reserve(3);
     auto buildSub = [&](const TrackedCargoRow& row) -> std::string {
         if (row.kind != TrackedRowKind::Cargo) return row.cargoName;
         if (row.hasLocalSource) {
@@ -2414,8 +2934,8 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     };
 
     float chipsTotalW = 0.0f;
-    for (size_t i = 0; i < activeRows.size() && i < 3; ++i) {
-        const TrackedCargoRow& row = *activeRows[i];
+    for (size_t i = 0; i < activeRowIdx.size() && i < 3; ++i) {
+        const TrackedCargoRow& row = tj.cargoRows[activeRowIdx[i]];
         ChipSpec cs;
         cs.row = &row;
         if (row.kind == TrackedRowKind::Cargo) {
@@ -2457,38 +2977,44 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
 
     const float targetW = std::clamp(rigW + rightSectionW, 130.0f * uiScale,
                                      std::min(760.0f * uiScale, availW));
-    static std::string s_bayLevel;
-    static float s_bayW = 0.0f;
-    thread_local std::unordered_map<std::string, float> s_ringAnim;
-    if (save.lastLevel != s_bayLevel) {
-        s_bayW = 0.0f;
+    auto& s_ringAnim = bayState.ringAnim;
+    if (save.lastLevel != bayState.bayLevel) {
+        bayState.bayW = 0.0f;
         s_ringAnim.clear();
-        s_bayLevel = save.lastLevel;
+        bayState.bayLevel = save.lastLevel;
     }
-    if (s_bayW <= 1.0f || dt <= 0.001f || targetW > s_bayW + 20.0f) {
-        s_bayW = targetW;
+    if (bayState.bayW <= 1.0f || dt <= 0.001f || targetW > bayState.bayW + 20.0f) {
+        bayState.bayW = targetW;
     } else {
-        s_bayW += (targetW - s_bayW) * ExpSmoothAlpha(dt, 11.0f);
+        bayState.bayW += (targetW - bayState.bayW) * ExpSmoothAlpha(dt, 11.0f);
     }
-    const float bayW = s_bayW;
+    const float bayW = bayState.bayW;
     const float bayH = 54.0f * uiScale;
     const float bayX = leftBound + (availW - bayW) * 0.5f;
     const float bayY = io.DisplaySize.y - bayH - 14.0f * uiScale;
 
-    // Docked Chamfered Header Eyebrow & Skewed Hazard Overload Tag
-    const int looseUnits = std::max(save.totalLooseUnits, tj.overpackSlots);
+    // Docked Chamfered Header Eyebrow & Skewed Hazard Overload / Unpacked Tag
+    const bool isTrueOverload = tj.overpackSlots > 0;
+    const int looseUnits = isTrueOverload ? tj.overpackSlots : save.totalLooseUnits;
     float rightTabW = 0.0f;
     if (looseUnits > 0) {
-        char obuf[28];
-        std::snprintf(obuf, sizeof(obuf), "+%d OVERLOAD", looseUnits);
-        const ImVec2 ots = fBold->CalcTextSizeA(subSz, 140.0f, 0.0f, obuf);
+        char obuf[32];
+        if (isTrueOverload) {
+            std::snprintf(obuf, sizeof(obuf), "+%d OVERLOAD", looseUnits);
+        } else {
+            std::snprintf(obuf, sizeof(obuf), "+%d UNPACKED", looseUnits);
+        }
+        const ImVec2 ots = fBold->CalcTextSizeA(subSz, 150.0f, 0.0f, obuf);
         const float ow = ots.x + 16.0f;
         const float oh = subSz + 6.0f;
         rightTabW = ow + 10.0f;
         const ImVec2 omin(bayX + bayW - ow - 4.0f, bayY - oh - 2.0f);
         const ImVec2 omax(bayX + bayW - 4.0f, bayY - 2.0f);
-        DrawSkewedRibbon(dl, omin, omax, 4.0f * uiScale, ScaleAlpha(kColWarn, 0.96f * s_bayAlpha),
-                         ScaleAlpha(IM_COL32(198, 92, 28, 245), s_bayAlpha),
+        const ImU32 tagTop = isTrueOverload ? ScaleAlpha(kColWarn, 0.96f * s_bayAlpha)
+                                            : ScaleAlpha(kColAmber, 0.94f * s_bayAlpha);
+        const ImU32 tagBot = isTrueOverload ? ScaleAlpha(IM_COL32(198, 92, 28, 245), s_bayAlpha)
+                                            : ScaleAlpha(IM_COL32(176, 122, 24, 242), s_bayAlpha);
+        DrawSkewedRibbon(dl, omin, omax, 4.0f * uiScale, tagTop, tagBot,
                          ScaleAlpha(IM_COL32(255, 224, 178, 120), s_bayAlpha), atlasTex,
                          ScaleAlpha(IM_COL32(20, 12, 6, 70), s_bayAlpha));
         dl->AddText(fBold, subSz, ImVec2(omin.x + 8.0f, omin.y + (oh - ots.y) * 0.5f),
@@ -2513,9 +3039,9 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
             eyeAccent = kColCyan;
         }
         const float maxEyeW = std::max(60.0f, bayW - rightTabW - 6.0f);
-        const std::string fitEye = FitText(fSmall, subSz, eye, maxEyeW - 24.0f);
+        const std::string fitEye = FitText(fSmall, subSz, eye, maxEyeW - 30.0f);
         const ImVec2 ets = fSmall->CalcTextSizeA(subSz, maxEyeW, 0.0f, fitEye.c_str());
-        const float ew = std::min(maxEyeW, ets.x + 26.0f);
+        const float ew = std::min(maxEyeW, ets.x + 32.0f);
         const float eh = subSz + 6.0f;
         const ImVec2 emin(bayX + 6.0f, bayY - eh - 2.0f);
         const ImVec2 emax(bayX + 6.0f + ew, bayY - 2.0f);
@@ -2523,9 +3049,9 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                            ChamferSpec{5.0f * uiScale, 10.0f * uiScale, 0.0f, 0.0f},
                            PanelMaterial::Carbon, s_bayAlpha, eyeAccent, true, blurTex, atlasTex,
                            io.DisplaySize, false, true);
-        dl->AddCircleFilled(ImVec2(emin.x + 9.0f, emin.y + eh * 0.5f), 2.5f * uiScale,
+        dl->AddCircleFilled(ImVec2(emin.x + 10.0f, emin.y + eh * 0.5f), 2.5f * uiScale,
                             ScaleAlpha(eyeAccent, s_bayAlpha), 10);
-        dl->AddText(fSmall, subSz, ImVec2(emin.x + 15.0f, emin.y + (eh - ets.y) * 0.5f),
+        dl->AddText(fSmall, subSz, ImVec2(emin.x + 19.0f, emin.y + (eh - ets.y) * 0.5f),
                     ScaleAlpha(kColTextPrimary, s_bayAlpha), fitEye.c_str());
     }
 
@@ -2563,12 +3089,23 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
             const float bw = sp.slots * slotW + (sp.slots - 1) * slotGap;
             const ImVec2 s0(x, midY - slotH * 0.5f);
             const ImVec2 s1(x + bw, midY + slotH * 0.5f);
+            const ImU32 slotAccent = sp.loose ? kColWarn : kColSlateBlue;
             DrawChamferedPanel(dl, s0, s1, ChamferSpec{3.0f, 3.0f, 3.0f, 3.0f},
-                               PanelMaterial::Carbon, s_bayAlpha, kColSlateBlue, false, 0,
-                               atlasTex, io.DisplaySize, false, true);
-            dl->AddRect(s0, s1, ScaleAlpha(kColSlateBlue, 0.72f * s_bayAlpha), 2.0f, 0, 1.1f);
+                               PanelMaterial::Carbon, s_bayAlpha, slotAccent, false, 0, atlasTex,
+                               io.DisplaySize, false, true);
+            if (sp.loose) {
+                // Distinct warm amber tint + crisp unstrapped corner pip for loose cargo
+                dl->AddRectFilled(s0, s1, ScaleAlpha(IM_COL32(240, 154, 42, 34), s_bayAlpha), 2.0f);
+                dl->AddRect(s0, s1, ScaleAlpha(kColWarn, 0.92f * s_bayAlpha), 2.0f, 0, 1.4f);
+            } else {
+                dl->AddRect(s0, s1, ScaleAlpha(kColSlateBlue, 0.72f * s_bayAlpha), 2.0f, 0, 1.1f);
+            }
             DrawCargoSprite(dl, sp.sprite, ImVec2(s0.x + 2.0f, s0.y + 1.5f),
                             ImVec2(s1.x - 2.0f, s1.y - 1.5f), s_bayAlpha, atlasTex);
+            if (sp.loose) {
+                dl->AddCircleFilled(ImVec2(s1.x - 4.0f, s0.y + 4.0f), 2.3f * uiScale,
+                                    ScaleAlpha(kColWarn, s_bayAlpha), 8);
+            }
             x += bw + slotGap;
             rem -= sp.slots;
         }
@@ -2644,7 +3181,7 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                 DrawSegmentedProgressBar(
                     dl, ImVec2(rx, midY + 11.5f * uiScale),
                     ImVec2(rx + iconBoxW - 3.0f * uiScale, midY + 15.5f * uiScale),
-                    std::min(dFrac, curAnim), animOnboard, std::clamp(row.aim, 3, 6),
+                    std::min(dFrac, curAnim), animOnboard, std::clamp(row.aim, 1, 6),
                     ScaleAlpha(IM_COL32(255, 255, 255, 34), s_bayAlpha),
                     ScaleAlpha(kColEmerald, s_bayAlpha),
                     ScaleAlpha(readyFull ? kColEmerald : kColSlateBlue, s_bayAlpha),
@@ -2707,7 +3244,7 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
 void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const SaveState& save,
                        const Config& cfg, const MapLogistics& logi, const UiFonts& fonts,
                        ImTextureID blurTex, ImTextureID atlasTex, const MinimapRect& mapRect,
-                       const RoutePlannerState* planner = nullptr) {
+                       HudRuntimeState& state, const RoutePlannerState* planner = nullptr) {
     if (anim <= 0.02f) return;
     const bool haveWh = logi.warehouseAlert.active;
     const bool haveGw = logi.gatewayAlert.active;
@@ -2934,22 +3471,23 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
         dl->AddText(fBold, subSz, ImVec2(lx, cy), ScaleAlpha(kColEmerald, ease), hdr.c_str());
         cy += subSz + 4.0f;
 
-        std::vector<const RouteStop*> pending;
+        auto& pendingIdx = state.scratch.pendingStopIdx;
+        pendingIdx.clear();
         for (size_t i = static_cast<size_t>(logi.route.activeStopIndex + 1);
              i < logi.route.stops.size(); ++i) {
-            if (!logi.route.stops[i].completed) pending.push_back(&logi.route.stops[i]);
+            if (!logi.route.stops[i].completed) pendingIdx.push_back(i);
         }
 
         int shown = 0;
         const float spineX = lx + 7.0f;
         const float firstNodeY = cy + subSz * 0.5f;
         float lastNodeY = firstNodeY;
-        for (size_t i = 0; i < pending.size() && shown < 3;) {
+        for (size_t i = 0; i < pendingIdx.size() && shown < 3;) {
             if (cy + subSz + 6.0f > maxY - 30.0f) break;
-            const RouteStop& st = *pending[i];
+            const RouteStop& st = logi.route.stops[pendingIdx[i]];
             size_t j = i + 1;
-            while (j < pending.size() && pending[j]->kind == st.kind &&
-                   pending[j]->zoneName == st.zoneName) {
+            while (j < pendingIdx.size() && logi.route.stops[pendingIdx[j]].kind == st.kind &&
+                   logi.route.stops[pendingIdx[j]].zoneName == st.zoneName) {
                 ++j;
             }
             const size_t groupCount = j - i;
@@ -2967,10 +3505,11 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
             dl->AddCircleFilled(ImVec2(spineX, ny), 3.6f, sc, 10);
             lastNodeY = ny;
 
-            std::string numTxt = (groupCount > 1)
-                                     ? (std::to_string(st.stepNumber) + "-" +
-                                        std::to_string(pending[j - 1]->stepNumber))
-                                     : std::to_string(st.stepNumber);
+            std::string numTxt =
+                (groupCount > 1)
+                    ? (std::to_string(st.stepNumber) + "-" +
+                       std::to_string(logi.route.stops[pendingIdx[j - 1]].stepNumber))
+                    : std::to_string(st.stepNumber);
             dl->AddText(fBold, subSz, ImVec2(lx + 15.0f, cy), sc, numTxt.c_str());
             const float numW = fBold->CalcTextSizeA(subSz, 50.0f, 0.0f, numTxt.c_str()).x;
             std::string line = std::string(StopKindVerb(st)) + "  " + st.zoneName;
@@ -3304,11 +3843,11 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
     }
 }
 
-void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& save,
-                        const StringTable& strings, const MapLogistics& logi,
-                        const Config& cfg, const UiFonts& fonts, int boardPage,
-                        ImTextureID blurTex, ImTextureID atlasTex,
-                        const SessionHaulStats* session = nullptr) {
+int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& save,
+                       const StringTable& strings, const MapLogistics& logi, const Config& cfg,
+                       const UiFonts& fonts, int boardPage, ImTextureID blurTex,
+                       ImTextureID atlasTex, const SessionHaulStats* session = nullptr,
+                       const RoutePlannerState* planner = nullptr) {
     ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
     ImFont* fBold = fonts.bold ? fonts.bold : fReg;
     ImFont* fSmall = fonts.small ? fonts.small : fReg;
@@ -3331,42 +3870,44 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
     const float pad = 18.0f;
     float y = pmin.y + 14.0f;
 
-    // Header: Map name + underline tabs + completion stats
-    const int tab = std::clamp(cfg.boardTab, 0, 2);
+    // Header: Map name + 4 underline tabs + completion stats
+    const int tab = std::clamp(cfg.boardTab, 0, 3);
     char statsBuf[96];
-    std::snprintf(statsBuf, sizeof(statsBuf), "WT %d/%d  ·  UPG %d/%d  ·  TASKS %d/%d  ·  F12 Close",
+    std::snprintf(statsBuf, sizeof(statsBuf), "WT %d/%d · UPG %d/%d · TASKS %d/%d",
                   logi.watchpointsDone, logi.watchpointsTotal, logi.upgradesDone,
                   logi.upgradesTotal, logi.tasksDone, logi.tasksTotal);
-    const ImVec2 chs = fSmall->CalcTextSizeA(szSmall, 460.0f, 0.0f, statsBuf);
-    dl->AddText(fSmall, szSmall, ImVec2(pmax.x - pad - chs.x, y + (szBold - szSmall) * 0.5f),
+    const ImVec2 chs = fSmall->CalcTextSizeA(bsz, 380.0f, 0.0f, statsBuf);
+    dl->AddText(fSmall, bsz, ImVec2(pmax.x - pad - chs.x, y + (szBold - bsz) * 0.5f),
                 kColTextSecondary, statsBuf);
 
-    const std::string mapTitle = strings.LevelName(level.id);
+    const std::string mapTitle = FitText(fBold, szBold, strings.LevelName(level.id), 230.0f);
     dl->AddText(fBold, szBold, ImVec2(pmin.x + pad, y), kColTextPrimary, mapTitle.c_str());
-    const float titleW = fBold->CalcTextSizeA(szBold, 320.0f, 0.0f, mapTitle.c_str()).x;
+    const float titleW = fBold->CalcTextSizeA(szBold, 235.0f, 0.0f, mapTitle.c_str()).x;
 
-    char tabLabels[3][48];
+    char tabLabels[4][40];
     std::snprintf(tabLabels[0], sizeof(tabLabels[0]), "CARGO GRID");
     std::snprintf(tabLabels[1], sizeof(tabLabels[1]), "MISSIONS %zu",
                   logi.progression.missions.size());
-    std::snprintf(tabLabels[2], sizeof(tabLabels[2]), "WORLD FLEET %zu",
+    std::snprintf(tabLabels[2], sizeof(tabLabels[2]), "FLEET %zu",
                   logi.progression.vehicles.size());
-    float tx = pmin.x + pad + titleW + 24.0f;
-    for (int i = 0; i < 3; ++i) {
+    std::snprintf(tabLabels[3], sizeof(tabLabels[3]), "LEGEND & KEYS");
+    const float tabSz = std::max(15.5f, szSmall - 1.5f);
+    float tx = pmin.x + pad + titleW + 18.0f;
+    for (int i = 0; i < 4; ++i) {
         const bool sel = (i == tab);
-        const ImVec2 ts = fSmall->CalcTextSizeA(szSmall, 200.0f, 0.0f, tabLabels[i]);
-        const float cellW = ts.x + 18.0f;
-        if (tx + cellW < pmax.x - pad - chs.x - 16.0f) {
-            const ImVec2 tb0(tx, y + (szBold - szSmall) * 0.5f - 3.0f);
-            const ImVec2 tb1(tx + cellW, y + (szBold + szSmall) * 0.5f + 3.0f);
+        const ImVec2 ts = fBold->CalcTextSizeA(tabSz, 180.0f, 0.0f, tabLabels[i]);
+        const float cellW = ts.x + 14.0f;
+        if (tx + cellW < pmax.x - pad - chs.x - 10.0f) {
+            const ImVec2 tb0(tx, y + (szBold - tabSz) * 0.5f - 3.0f);
+            const ImVec2 tb1(tx + cellW, y + (szBold + tabSz) * 0.5f + 3.0f);
             if (sel) {
                 DrawSkewedRibbon(dl, tb0, tb1, 5.0f, ScaleAlpha(kColAmber, 0.24f),
                                  ScaleAlpha(kColAmber, 0.14f), ScaleAlpha(kColAmber, 0.65f),
                                  atlasTex, ScaleAlpha(kColAmber, 0.14f));
             }
-            dl->AddText(fBold, szSmall, ImVec2(tx + 9.0f, y + (szBold - szSmall) * 0.5f),
+            dl->AddText(fBold, tabSz, ImVec2(tx + 7.0f, y + (szBold - tabSz) * 0.5f),
                         sel ? kColAmber : kColTextMuted, tabLabels[i]);
-            tx += cellW + 10.0f;
+            tx += cellW + 8.0f;
         }
     }
     y += szBold + 6.0f;
@@ -3624,7 +4165,7 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             DrawMissionColumn(dl, items, mid, items.size(), rx0, rx1, y + 2.0f, bodyMaxY, save,
                               fReg, fSmall, szReg, szSmall, bsz);
         }
-    } else {
+    } else if (tab == 2) {
         const float lx = pmin.x + pad;
         const float splitX = pmin.x + bw * 0.5f;
         const float lrx = splitX - 14.0f;
@@ -3642,7 +4183,7 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             const size_t perPage = perCol * 2;
             totalPages =
                 static_cast<int>(std::max<size_t>(1, (vehicles.size() + perPage - 1) / perPage));
-            curPage = std::clamp(boardPage, 0, totalPages - 1);
+            curPage = ClampBoardPage(boardPage, totalPages);
             const size_t vStart = std::min(vehicles.size(), static_cast<size_t>(curPage) * perPage);
             const size_t vEnd = std::min(vehicles.size(), vStart + perPage);
             const size_t mid = vStart + (vEnd - vStart + 1) / 2;
@@ -3651,11 +4192,267 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
             DrawVehicleColumn(dl, vehicles, mid, vEnd, rx0, rx1, y + 2.0f, bodyMaxY, save,
                               strings, fReg, fSmall, szReg, szSmall, bsz);
         }
+    } else {
+        // Tab 3: Live Minimap Icon Legend (left 48%) + Active Controls & Status (right 52%)
+        const float lx = pmin.x + pad;
+        const float splitX = pmin.x + bw * 0.48f;
+        const float lrx = splitX - 16.0f;
+        const float rx0 = splitX + 16.0f;
+        const float rx1 = pmax.x - pad;
+        dl->AddLine(ImVec2(splitX, y), ImVec2(splitX, bodyMaxY), kColDivider, 1.0f);
+
+        // --- Left Half: Live Minimap Icon Taxonomy (renders the actual DrawMinimapZoneIcon badges!) ---
+        float ly = y;
+        dl->AddText(fBold, szSmall, ImVec2(lx, ly), kColCyan, "MINIMAP ICON LEGEND (ZOOM-STABLE)");
+        ly += szSmall + 8.0f;
+
+        auto drawSectionHdr = [&](const char* title, ImU32 col) {
+            DrawSkewedRibbon(dl, ImVec2(lx, ly + 2.0f), ImVec2(lx + 7.0f, ly + bsz), 2.0f, col,
+                             ScaleAlpha(col, 0.65f), 0);
+            dl->AddText(fBold, bsz, ImVec2(lx + 12.0f, ly), col, title);
+            ly += bsz + 7.0f;
+        };
+
+        struct LegendGlyphRow {
+            MinimapZoneGlyph glyph;
+            const char* name;
+            const char* desc;
+        };
+        const float colHalfW = (lrx - lx - 10.0f) * 0.5f;
+        const float rowH = 38.0f;
+
+        auto drawGlyphGrid = [&](const LegendGlyphRow* rows, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                const int col = static_cast<int>(i % 2);
+                const int row = static_cast<int>(i / 2);
+                const float cx0 = lx + static_cast<float>(col) * (colHalfW + 10.0f);
+                const float ry0 = ly + static_cast<float>(row) * rowH;
+                if (ry0 + rowH > bodyMaxY) break;
+                const ImVec2 iconC(cx0 + 13.0f, ry0 + 16.0f);
+                DrawMinimapZoneIcon(dl, iconC, 9.2f, rows[i].glyph, 1.0f);
+                const float textX = cx0 + 29.0f;
+                const float textW = colHalfW - 31.0f;
+                dl->AddText(fBold, szSmall - 1.5f, ImVec2(textX, ry0 + 2.0f), kColTextPrimary,
+                            FitText(fBold, szSmall - 1.5f, rows[i].name, textW).c_str());
+                dl->AddText(fSmall, bsz - 1.0f, ImVec2(textX, ry0 + 19.0f), kColTextMuted,
+                            FitText(fSmall, bsz - 1.0f, rows[i].desc, textW).c_str());
+            }
+            ly += static_cast<float>((count + 1) / 2) * rowH + 6.0f;
+        };
+
+        drawSectionHdr("TIER 2B · ESSENTIAL RIG SERVICES", kColAmber);
+        static constexpr LegendGlyphRow kServiceRows[4] = {
+            {MinimapZoneGlyph::Fuel, "Fuel Station", "Refuel stop & fuel trailers"},
+            {MinimapZoneGlyph::Garage, "Garage", "Repair, tune & recover rig"},
+            {MinimapZoneGlyph::TrailerStore, "Trailer Store", "Buy, hitch & sell trailers"},
+            {MinimapZoneGlyph::Gateway, "Map Gateway", "Tunnel to linked region map"},
+        };
+        drawGlyphGrid(kServiceRows, 4);
+
+        DrawHairline(dl, lx, lrx, ly - 2.0f);
+        ly += 6.0f;
+        drawSectionHdr("TIER 2A · CARGO & EXPLORATION", kColEmerald);
+        static constexpr LegendGlyphRow kLogisticsRows[4] = {
+            {MinimapZoneGlyph::Warehouse, "Warehouse", "Bulk cargo loading bay"},
+            {MinimapZoneGlyph::CraftYard, "Craft Yard", "Convert materials to cargo"},
+            {MinimapZoneGlyph::Watchtower, "Watchtower", "Unexplored map tower"},
+            {MinimapZoneGlyph::Upgrade, "Upgrade", "Uncollected vehicle part"},
+        };
+        drawGlyphGrid(kLogisticsRows, 4);
+
+        DrawHairline(dl, lx, lrx, ly - 2.0f);
+        ly += 6.0f;
+        drawSectionHdr("TIER 4 · ACTIVE NAVIGATION & ALERTS", kColCyan);
+        if (ly + 42.0f <= bodyMaxY) {
+            // Active Stop #1 badge swatch
+            const ImVec2 s1(lx + 13.0f, ly + 16.0f);
+            dl->AddCircleFilled(s1, 10.0f, IM_COL32(12, 16, 24, 245), 20);
+            dl->AddCircle(s1, 10.0f, kColAmber, 20, 2.1f);
+            const ImVec2 oneSz = fBold->CalcTextSizeA(bsz, 20.0f, 0.0f, "1");
+            dl->AddText(fBold, bsz, ImVec2(s1.x - oneSz.x * 0.5f, s1.y - oneSz.y * 0.5f),
+                        kColAmber, "1");
+            dl->AddText(fBold, szSmall - 1.5f, ImVec2(lx + 29.0f, ly + 2.0f), kColTextPrimary,
+                        "Active Route Stop");
+            dl->AddText(fSmall, bsz - 1.0f, ImVec2(lx + 29.0f, ly + 19.0f), kColTextMuted,
+                        "Numbered next pickup/drop");
+
+            // Spilled cargo / hazard diamond swatch
+            const float x2 = lx + colHalfW + 10.0f;
+            const ImVec2 s2(x2 + 13.0f, ly + 16.0f);
+            dl->AddCircleFilled(s2, 10.0f, ScaleAlpha(kColDanger, 0.25f), 16);
+            DrawShape(dl, s2, 6.2f, kColDanger, MarkerShape::Diamond);
+            dl->AddText(fBold, szSmall - 1.5f, ImVec2(x2 + 29.0f, ly + 2.0f), kColTextPrimary,
+                        "Spilled Cargo / Blocker");
+            dl->AddText(fSmall, bsz - 1.0f, ImVec2(x2 + 29.0f, ly + 19.0f), kColTextMuted,
+                        "Lost crate or roadblock");
+            ly += 42.0f;
+        }
+        if (ly + 108.0f <= bodyMaxY) {
+            DrawHairline(dl, lx, lrx, ly - 2.0f);
+            ly += 6.0f;
+            drawSectionHdr("ROUTE SURFACE & BREADCRUMB LINES", kColTextSecondary);
+            const ImVec2 swMin(lx, ly);
+            const ImVec2 swMax(lrx, std::min(bodyMaxY - 2.0f, ly + 86.0f));
+            DrawChamferedPanel(dl, swMin, swMax, ChamferSpec{3.0f, 10.0f, 3.0f, 6.0f},
+                               PanelMaterial::Carbon, 1.0f, kColBorderStrong, false, 0, atlasTex,
+                               io.DisplaySize, false, true);
+            struct LineSwatch {
+                ImU32 col;
+                bool dashed;
+                const char* title;
+                const char* sub;
+            };
+            static constexpr LineSwatch kSwatches[4] = {
+                {IM_COL32(72, 214, 255, 255), false, "Tarmac / Paved", "Fastest road surface"},
+                {IM_COL32(246, 186, 62, 255), false, "Dirt / Gravel", "Standard off-road pace"},
+                {IM_COL32(236, 92, 68, 255), false, "Mud / Deep Bog", "Slow terrain · 2.8x ETA"},
+                {IM_COL32(238, 128, 72, 225), true, "Heat Breadcrumbs", "Past mud & >=15° tilt"},
+            };
+            const float swHalfW = (swMax.x - swMin.x - 24.0f) * 0.5f;
+            for (int si = 0; si < 4; ++si) {
+                const int sc = si % 2;
+                const int sr = si / 2;
+                const float sx0 = swMin.x + 12.0f + static_cast<float>(sc) * (swHalfW + 10.0f);
+                const float sy0 = swMin.y + 8.0f + static_cast<float>(sr) * 37.0f;
+                const float lineY = sy0 + 14.0f;
+                if (kSwatches[si].dashed) {
+                    for (int di = 0; di < 3; ++di) {
+                        const float dx0 = sx0 + static_cast<float>(di) * 8.5f;
+                        dl->AddLine(ImVec2(dx0, lineY), ImVec2(dx0 + 5.0f, lineY),
+                                    kSwatches[si].col, 2.8f);
+                    }
+                } else {
+                    dl->AddLine(ImVec2(sx0, lineY), ImVec2(sx0 + 23.0f, lineY),
+                                IM_COL32(8, 10, 14, 230), 5.2f);
+                    dl->AddLine(ImVec2(sx0, lineY), ImVec2(sx0 + 23.0f, lineY),
+                                kSwatches[si].col, 2.8f);
+                }
+                const float tx0 = sx0 + 30.0f;
+                const float tw = swHalfW - 32.0f;
+                dl->AddText(fBold, bsz, ImVec2(tx0, sy0 + 1.0f), kColTextPrimary,
+                            FitText(fBold, bsz, kSwatches[si].title, tw).c_str());
+                dl->AddText(fSmall, bsz - 1.5f, ImVec2(tx0, sy0 + 16.0f), kColTextMuted,
+                            FitText(fSmall, bsz - 1.5f, kSwatches[si].sub, tw).c_str());
+            }
+        }
+
+        // --- Right Half: Live Bound Hotkeys + Active Config Status ---
+        float ry = y;
+        dl->AddText(fBold, szSmall, ImVec2(rx0, ry), kColAmber, "CONTROLS & LIVE CONFIGURATION");
+        ry += szSmall + 8.0f;
+
+        struct BoundKeyRow {
+            std::string key;
+            const char* label;
+            ImU32 accent;
+        };
+        const std::string zoomInK = FormatVirtualKeyName(cfg.hotkeyZoomIn);
+        const std::string zoomOutK = FormatVirtualKeyName(cfg.hotkeyZoomOut);
+        const std::string prevTabK = FormatVirtualKeyName(cfg.hotkeyBoardPrevTab);
+        const std::string nextTabK = FormatVirtualKeyName(cfg.hotkeyBoardNextTab);
+
+        const BoundKeyRow kHudKeys[] = {
+            {FormatVirtualKeyName(cfg.hotkeyCyclePreset), "Cycle HUD Preset (Full / Focused / Min / Hide)", kColAmber},
+            {FormatVirtualKeyName(cfg.hotkeyCycleZoom), "Cycle Zoom (Cruising Auto / 520m / Full Map)", kColCyan},
+            {zoomInK + " / " + zoomOutK, "Manual Minimap Zoom In / Out", kColCyan},
+            {FormatVirtualKeyName(cfg.hotkeyToggleRotate), "Toggle Heading-Up / North-Up", kColTextPrimary},
+            {FormatVirtualKeyName(cfg.hotkeyCycleCorner), "Move Minimap Corner", kColTextPrimary},
+            {FormatVirtualKeyName(cfg.hotkeyToggleMinimap) + " / " +
+                 FormatVirtualKeyName(cfg.hotkeyToggleQuest),
+             "Toggle Minimap / Co-Driver & Cargo HUD", kColTextPrimary},
+            {FormatVirtualKeyName(cfg.hotkeyToggleBoard) + " · " + prevTabK + "/" + nextTabK,
+             "Dispatch Board · Switch Tabs (Esc closes)", kColAmber},
+            {FormatVirtualKeyName(cfg.hotkeyReload), "Reload VXNQRQoL.ini Live", kColEmerald},
+        };
+        const BoundKeyRow kRouteKeys[] = {
+            {"ALT+1..4", "Toggle Quick-Win Job into Multi-Stop Route", kColEmerald},
+            {"ALT+A", "Auto-Bundle Nearby Compatible Jobs", kColEmerald},
+            {"ALT+L", "Lock / Unlock Current Route Plan", kColAmber},
+            {"ALT+S", "Cycle Cargo Slot Budget (Auto / 2..8 / Unlim)", kColCyan},
+            {"ALT+O", "Allow Loose Overpack Beyond Bed Slots", kColWarn},
+            {"ALT+N / R", "Mark Pickup Loaded / Reset Loaded Flags", kColTextPrimary},
+            {"ALT+C", "Clear All Bundled Route Stops", kColWarn},
+        };
+
+        auto drawKeyList = [&](const char* heading, ImU32 headCol, const BoundKeyRow* list,
+                               size_t count) {
+            dl->AddText(fBold, bsz, ImVec2(rx0, ry), headCol, heading);
+            ry += bsz + 5.0f;
+            const float capFont = std::max(13.0f, bsz - 1.5f);
+            const float rowStep = capFont + 9.0f;
+            constexpr float kKeyColW = 94.0f;
+            for (size_t i = 0; i < count; ++i) {
+                if (ry + rowStep > bodyMaxY - 62.0f) break;
+                const BoundKeyRow& kr = list[i];
+                const ImVec2 ks = fBold->CalcTextSizeA(capFont, kKeyColW + 12.0f, 0.0f, kr.key.c_str());
+                const float capW = std::min(kKeyColW, std::max(64.0f, ks.x + 12.0f));
+                const float capH = capFont + 4.5f;
+                const ImVec2 c0(rx0, ry);
+                const ImVec2 c1(rx0 + capW, ry + capH);
+                dl->AddRectFilled(c0, c1, IM_COL32(10, 13, 18, 225), 2.5f);
+                dl->AddRect(c0, c1, ScaleAlpha(kr.accent, 0.58f), 2.5f, 0, 1.0f);
+                dl->AddText(fBold, capFont,
+                            ImVec2(c0.x + (capW - ks.x) * 0.5f, c0.y + (capH - ks.y) * 0.5f),
+                            kr.accent, kr.key.c_str());
+                const float descX = rx0 + kKeyColW + 12.0f;
+                dl->AddText(fSmall, capFont + 0.5f, ImVec2(descX, c0.y + 1.5f), kColTextSecondary,
+                            FitText(fSmall, capFont + 0.5f, kr.label, rx1 - descX).c_str());
+                ry += rowStep;
+            }
+            ry += 5.0f;
+        };
+
+        drawKeyList("HUD & MINIMAP", kColCyan, kHudKeys, std::size(kHudKeys));
+        DrawHairline(dl, rx0, rx1, ry - 2.0f);
+        ry += 4.0f;
+        drawKeyList("ROUTE DISPATCH (WHILE DRIVING OR STOPPED)", kColEmerald, kRouteKeys,
+                    std::size(kRouteKeys));
+
+        // Bottom live status card on right half
+        if (ry + 52.0f <= bodyMaxY) {
+            const ImVec2 smin(rx0, bodyMaxY - 52.0f);
+            const ImVec2 smax(rx1, bodyMaxY - 2.0f);
+            DrawChamferedPanel(dl, smin, smax, ChamferSpec{3.0f, 10.0f, 3.0f, 6.0f},
+                               PanelMaterial::Carbon, 1.0f, kColCyan, true, 0, atlasTex,
+                               io.DisplaySize, false, true);
+            static constexpr const char* kPresets[4] = {"Full", "Focused", "Minimal", "Hidden"};
+            static constexpr const char* kZooms[3] = {"Cruising", "Regional 520m", "Full Map"};
+            static constexpr const char* kCorners[4] = {"Top-R", "Top-L", "Bot-R", "Bot-L"};
+            const int pIdx = std::clamp(cfg.hudPreset, 0, 3);
+            const int zIdx = std::clamp(cfg.minimapZoomStep, 0, 2);
+            const int cIdx = std::clamp(cfg.minimapCorner, 0, 3);
+            char st1[128];
+            std::snprintf(st1, sizeof(st1), "HUD: %s  ·  Zoom: %s (%dm)  ·  %s  ·  %s",
+                          kPresets[pIdx], kZooms[zIdx], static_cast<int>(std::lround(cfg.zoomMeters)),
+                          cfg.rotateWithPlayer ? "Heading-Up" : "North-Up", kCorners[cIdx]);
+            const bool autoOn = planner && planner->autoBundle;
+            const bool lockOn = (planner && planner->locked) || logi.route.locked;
+            const bool overOn = planner && planner->allowOverpack;
+            const int budget = planner ? planner->slotBudget : cfg.routeSlotBudget;
+            const std::string budStr =
+                (planner && !planner->slotBudgetManual)
+                    ? "Auto"
+                    : (budget > 0 ? (std::to_string(budget) + "s") : "Unlim");
+            char st2[128];
+            std::snprintf(st2, sizeof(st2), "Budget: %s  ·  Auto-Bundle: %s  ·  Lock: %s  ·  Overpack: %s",
+                          budStr.c_str(), autoOn ? "ON" : "OFF", lockOn ? "LOCKED" : "OFF",
+                          overOn ? "ON" : "OFF");
+            dl->AddText(fBold, bsz - 0.5f, ImVec2(smin.x + 12.0f, smin.y + 7.0f), kColTextPrimary,
+                        FitText(fBold, bsz - 0.5f, st1, smax.x - smin.x - 24.0f).c_str());
+            dl->AddText(fSmall, bsz - 0.5f, ImVec2(smin.x + 12.0f, smin.y + 27.0f),
+                        kColTextSecondary,
+                        FitText(fSmall, bsz - 0.5f, st2, smax.x - smin.x - 24.0f).c_str());
+        }
     }
 
-    char hintBuf[96];
-    std::snprintf(hintBuf, sizeof(hintBuf), "Page %d/%d  ·  [ ] or / Tab  ·  PgUp/PgDn  ·  F12 Close",
-                  curPage + 1, totalPages);
+    char hintBuf[112];
+    if (tab == 3) {
+        std::snprintf(hintBuf, sizeof(hintBuf), "[ ] or / Switch Tab  ·  %s / Esc Close",
+                      FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
+    } else {
+        std::snprintf(hintBuf, sizeof(hintBuf), "Page %d/%d  ·  [ ] or / Tab  ·  PgUp/PgDn  ·  %s / Esc Close",
+                      curPage + 1, totalPages, FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
+    }
     dl->AddText(fSmall, bsz, ImVec2(pmin.x + pad, pmax.y - bsz - 10.0f), kColTextMuted, hintBuf);
 
     if (session &&
@@ -3689,6 +4486,7 @@ void DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState&
         dl->AddText(fBold, bsz, ImVec2(pmax.x - pad - ss.x, pmax.y - bsz - 10.0f), kColEmerald,
                     sess.c_str());
     }
+    return totalPages;
 }
 
 void DrawMilestoneRibbon(ImDrawList* dl, const MilestoneBanner& banner, const Config& cfg,
@@ -3780,26 +4578,30 @@ void DrawMilestoneRibbon(ImDrawList* dl, const MilestoneBanner& banner, const Co
 float DrawToastPill(ImDrawList* dl, const UiToast& toast, const Config& cfg, const UiFonts& fonts,
                     ImTextureID blurTex, ImTextureID atlasTex, float minTopY = 0.0f) {
     if (toast.remainingSec <= 0.0f || toast.text.empty()) return minTopY;
+    const ToastVisual tv = EvaluateToastVisual(toast.remainingSec, toast.totalDurationSec);
+    if (tv.alpha <= 0.02f) return minTopY;
+
     ImFont* fSmall = fonts.small ? fonts.small : (fonts.regular ? fonts.regular : ImGui::GetFont());
     ImFont* fBold = fonts.bold ? fonts.bold : fSmall;
     const float sz = fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f;
-    const float fade = std::clamp(toast.remainingSec / 0.55f, 0.0f, 1.0f);
 
     const ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 ts = fBold->CalcTextSizeA(sz, 520.0f, 0.0f, toast.text.c_str());
+    const float maxTextW = std::min(560.0f, io.DisplaySize.x * 0.56f);
+    const std::string fitTxt = FitText(fBold, sz, toast.text, maxTextW);
+    const ImVec2 ts = fBold->CalcTextSizeA(sz, maxTextW + 8.0f, 0.0f, fitTxt.c_str());
     const float bw = ts.x + 34.0f;
     const float bh = sz + 13.0f;
     const float bx = (io.DisplaySize.x - bw) * 0.5f;
-    const float by = std::max({72.0f, cfg.topClearance + 54.0f, minTopY + 6.0f});
+    const float by = std::max({72.0f, cfg.topClearance + 54.0f, minTopY + 6.0f}) + tv.offsetY;
     const ImVec2 pmin(bx, by);
     const ImVec2 pmax(bx + bw, by + bh);
     const ImU32 accent = toast.accent ? toast.accent : kColAmber;
 
     DrawChamferedPanel(dl, pmin, pmax, ChamferSpec{4.0f, 12.0f, 4.0f, 12.0f},
-                       PanelMaterial::Carbon, fade, accent, true, blurTex, atlasTex,
+                       PanelMaterial::Carbon, tv.alpha, accent, true, blurTex, atlasTex,
                        io.DisplaySize, true, true);
     dl->AddText(fBold, sz, ImVec2(pmin.x + 17.0f, pmin.y + (bh - ts.y) * 0.5f),
-                ScaleAlpha(kColTextPrimary, fade), toast.text.c_str());
+                ScaleAlpha(kColTextPrimary, tv.alpha), fitTxt.c_str());
     return pmax.y;
 }
 
@@ -3815,15 +4617,31 @@ void ApplyUiTheme() {
     style.AntiAliasedFill = true;
 }
 
-void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
-                 const LevelInfo* level, ImTextureID mapTex, const StringTable& strings,
-                 const UiFonts& fonts, const std::vector<LevelInfo>& siblings,
-                 RoutePlannerState* planner, OverlayFeedback* feedback, const UiToast* toast,
-                 const std::vector<WorldVehicleEntry>* worldVehicles,
-                 const MapLogistics* precomputedLogi, int boardPage, ImTextureID blurTex,
-                 ImTextureID hudAtlasTex) {
+void DrawOverlay(const OverlayFrame& frame) {
+    if (!frame.gs || !frame.save || !frame.cfg || !frame.strings || !frame.fonts) return;
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (!dl) return;
+
+    thread_local HudRuntimeState s_defaultHudState;
+    HudRuntimeState& state = frame.state ? *frame.state : s_defaultHudState;
+
+    const GameState& gs = *frame.gs;
+    const SaveState& save = *frame.save;
+    const Config& cfg = *frame.cfg;
+    const LevelInfo* level = frame.level;
+    const ImTextureID mapTex = frame.mapTex;
+    const StringTable& strings = *frame.strings;
+    const UiFonts& fonts = *frame.fonts;
+    static const std::vector<LevelInfo> kEmptySiblings;
+    const std::vector<LevelInfo>& siblings = frame.siblings ? *frame.siblings : kEmptySiblings;
+    RoutePlannerState* planner = frame.planner;
+    OverlayFeedback* feedback = frame.feedback;
+    const UiToast* toast = frame.toast;
+    const std::vector<WorldVehicleEntry>* worldVehicles = frame.worldVehicles;
+    const MapLogistics* precomputedLogi = frame.precomputedLogi;
+    const int boardPage = frame.boardPage;
+    const ImTextureID blurTex = frame.blurTex;
+    const ImTextureID hudAtlasTex = frame.hudAtlasTex;
 
     const bool haveLevel = level && level->loaded;
     const bool presetHidden = (cfg.hudPreset == 3);
@@ -3876,6 +4694,7 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
         feedback->quickWinTitles.clear();
         feedback->activePickupKey.clear();
         feedback->activePickupZone.clear();
+        feedback->maxBoardPage = 0;
         for (const TripSuggestion& qw : logi.quickWins) {
             feedback->quickWinKeys.push_back(qw.key);
             feedback->quickWinTitles.push_back(qw.questTitle);
@@ -3896,19 +4715,17 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
     const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
 
     // Track live session accomplishments & milestone celebrations (missions, cargo, WT, upgrades)
-    thread_local MilestoneCelebrationTracker s_milestones;
-    s_milestones.Update(save, level, gs, strings, dt, logi.watchpointsDone, logi.watchpointsTotal,
-                        logi.upgradesDone, logi.upgradesTotal);
+    state.milestones.Update(save, level, gs, strings, dt, logi.watchpointsDone,
+                            logi.watchpointsTotal, logi.upgradesDone, logi.upgradesTotal);
 
     const bool boardOpen = cfg.showLogisticsBoard && haveLevel && gs.valid;
 
     // 0. Directional Peripheral Tip-Over Edge Halo (smoothed attack/release, drawn beneath HUD)
-    thread_local TipEdgeHaloSmoother s_haloSmoother;
     if (!presetHidden && !boardOpen && gs.valid && cfg.showInstruments) {
         const TipEdgeHalo rawHalo =
             ComputeTipEdgeHalo(gs.rollDeg, gs.rollRateDegPerSec, gs.pitchDeg);
         const TipEdgeHalo halo =
-            s_haloSmoother.Update(haveLevel ? level->id : std::string{}, rawHalo, dt);
+            state.haloSmoother.Update(haveLevel ? level->id : std::string{}, rawHalo, dt);
         if (halo.leftAlpha > 0.01f || halo.rightAlpha > 0.01f || halo.pitchAlpha > 0.01f) {
             const float pulse =
                 0.72f + 0.28f * static_cast<float>(std::sin(ImGui::GetTime() * kTwoPi * 2.8));
@@ -3916,67 +4733,116 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
         }
     }
 
+    // Track live spilled/dropped cargo outside dropoff zones
+    bool nearDropoffZone = false;
+    if (gs.valid && haveLevel) {
+        for (const RouteStop& st : logi.route.stops) {
+            if (st.kind == RouteStopKind::Dropoff &&
+                std::hypot(st.x - gs.position.x, st.z - gs.position.z) <= 68.0f) {
+                nearDropoffZone = true;
+                break;
+            }
+        }
+        if (!nearDropoffZone) {
+            for (const Zone& z : level->zones) {
+                if ((HasType(z, "dropoff") || HasType(z, "objective_cargo") ||
+                     HasType(z, "objective")) &&
+                    std::hypot(z.x - gs.position.x, z.z - gs.position.z) <= 68.0f) {
+                    nearDropoffZone = true;
+                    break;
+                }
+            }
+        }
+    }
+    state.cargoLoss.Update(haveLevel ? level->id : std::string{}, gs, save, strings,
+                           nearDropoffZone, dt);
+    const DroppedCargoAlert* droppedCargoPtr =
+        state.cargoLoss.alert.active ? &state.cargoLoss.alert : nullptr;
+
+    // Cached O(1) surface profile for the active road leg (recomputed only on >=8m move or leg change)
+    const RouteSurfaceProfile* activeSurfProfPtr = nullptr;
+    if (haveLevel && gs.valid && level->roadGrid && level->roadGrid->loaded() &&
+        logi.route.active && logi.route.activeStopIndex >= 0 &&
+        logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {
+        const RouteStop& activeSt =
+            logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
+        if (activeSt.legPoints.size() >= 2) {
+            const std::string skey = std::to_string(activeSt.stepNumber) + ":" + activeSt.zoneId;
+            const RouteSurfaceProfile& prof = state.surfCache.GetOrCompute(
+                level->id, skey, activeSt.legPoints.size(), logi.activeBlockerMask,
+                logi.builtBlockerMask, gs.position.x, gs.position.z, [&]() {
+                    return ComputeRouteSurfaceProfile(
+                        activeSt.legPoints, gs.position.x, gs.position.z, true, *level->roadGrid,
+                        logi.activeBlockerMask, logi.builtBlockerMask);
+                });
+            if (prof.totalMeters >= 15.0f) {
+                activeSurfProfPtr = &prof;
+            }
+        }
+    }
+
     MinimapRect mapRect{};
-    const bool minimapDrawn = showMinimap && gs.valid && haveLevel && mapTex;
+    const bool minimapDrawn = !boardOpen && showMinimap && gs.valid && haveLevel && mapTex;
     if (minimapDrawn) {
         mapRect = DrawMinimap(dl, gs, save, cfg, *level, mapTex, strings, logi, fonts, effBlur,
-                              hudAtlasTex);
+                              hudAtlasTex, state, droppedCargoPtr, activeSurfProfPtr);
     }
 
     // 1. Top-Center Horizon Compass + Co-Driver Cue (returns bottom Y so toasts/ribbons never collide)
     float topStackBottomY = 0.0f;
     if (!boardOpen && (showStatus || showQuest)) {
         topStackBottomY = DrawHorizonCompassBar(dl, gs, save, cfg, level, logi, fonts, effBlur,
-                                                hudAtlasTex, showStatus, showQuest);
+                                                hudAtlasTex, showStatus, showQuest, state,
+                                                droppedCargoPtr, activeSurfProfPtr);
     }
 
     // 2. Bottom-Center Visual Rig & Cargo Bay
     if (!boardOpen && showQuest) {
-        DrawRigCargoBay(dl, save, cfg, strings, logi, fonts, effBlur, hudAtlasTex, mapRect);
+        DrawRigCargoBay(dl, save, cfg, strings, logi, fonts, effBlur, hudAtlasTex, mapRect, state);
     }
 
     // 3. Tier 2 Stopped Dispatch Drawer (glides in smoothly after >=1.5s stationary)
-    static std::string s_tier2Level;
-    static bool s_stoppedOpen = false;
-    static float s_belowThreshSec = 0.0f;
-    static float s_drawerAnim = 0.0f;
-    static float s_drawerOpenSec = 0.0f;
-    if (!haveLevel || level->id != s_tier2Level) {
-        s_tier2Level = haveLevel ? level->id : std::string{};
-        s_stoppedOpen = false;
-        s_belowThreshSec = 0.0f;
-        s_drawerAnim = 0.0f;
-        s_drawerOpenSec = 0.0f;
+    auto& dw = state.drawer;
+    if (!haveLevel || level->id != dw.tier2Level) {
+        dw.tier2Level = haveLevel ? level->id : std::string{};
+        dw.stoppedOpen = false;
+        dw.belowThreshSec = 0.0f;
+        dw.drawerAnim = 0.0f;
+        dw.drawerOpenSec = 0.0f;
     }
     if (!gs.valid || logi.route.locked || gs.speedKmh > 5.0f) {
-        s_stoppedOpen = false;
-        s_belowThreshSec = 0.0f;
+        dw.stoppedOpen = false;
+        dw.belowThreshSec = 0.0f;
     } else if (gs.speedKmh < 3.0f) {
-        s_belowThreshSec += dt;
-        if (s_belowThreshSec >= 1.5f) s_stoppedOpen = true;
+        dw.belowThreshSec += dt;
+        if (dw.belowThreshSec >= 1.5f) dw.stoppedOpen = true;
     }
     const bool tier2Open =
-        showNearby && haveLevel && gs.valid && !logi.route.locked && s_stoppedOpen &&
+        showNearby && haveLevel && gs.valid && !logi.route.locked && dw.stoppedOpen &&
         !cfg.showLogisticsBoard;
     const float targetAnim = tier2Open ? 1.0f : 0.0f;
     if (dt <= 0.001f) {
-        s_drawerAnim = targetAnim;
-        s_drawerOpenSec = tier2Open ? 1.0f : 0.0f;
+        dw.drawerAnim = targetAnim;
+        dw.drawerOpenSec = tier2Open ? 1.0f : 0.0f;
     } else {
-        s_drawerAnim += (targetAnim - s_drawerAnim) * ExpSmoothAlpha(dt, 9.0f);
-        if (std::fabs(targetAnim - s_drawerAnim) < 0.01f) s_drawerAnim = targetAnim;
-        if (tier2Open) s_drawerOpenSec += dt;
-        else s_drawerOpenSec = 0.0f;
+        dw.drawerAnim += (targetAnim - dw.drawerAnim) * ExpSmoothAlpha(dt, 9.0f);
+        if (std::fabs(targetAnim - dw.drawerAnim) < 0.01f) dw.drawerAnim = targetAnim;
+        if (tier2Open) dw.drawerOpenSec += dt;
+        else dw.drawerOpenSec = 0.0f;
     }
-    if (s_drawerAnim > 0.02f) {
-        DrawStoppedDrawer(dl, s_drawerAnim, s_drawerOpenSec, save, cfg, logi, fonts, effBlur,
-                          hudAtlasTex, mapRect, planner);
+    if (dw.drawerAnim > 0.02f) {
+        DrawStoppedDrawer(dl, dw.drawerAnim, dw.drawerOpenSec, save, cfg, logi, fonts, effBlur,
+                          hudAtlasTex, mapRect, state, planner);
     }
 
-    // 4. Visual F12 Dispatch Board (with live Session Haul Ledger footer)
+    // 4. Visual F12 Dispatch Board (with live Session Haul Ledger footer & Legend/Keys tab)
     if (cfg.showLogisticsBoard && haveLevel && gs.valid) {
-        DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts, boardPage, effBlur,
-                           hudAtlasTex, &s_milestones.session);
+        const int totalPages =
+            DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts, boardPage, effBlur,
+                               hudAtlasTex, &state.milestones.session, planner);
+        if (feedback) {
+            feedback->maxBoardPage = std::max(0, totalPages - 1);
+        }
     }
 
     // 5. Action Toast + Cinematic Milestone Celebration Ribbon (strictly stacked below Co-Driver bar)
@@ -3986,8 +4852,36 @@ void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
             DrawToastPill(dl, *toast, cfg, fonts, effBlur, hudAtlasTex, floatingTopY);
     }
     if (!presetHidden && !boardOpen) {
-        if (const MilestoneBanner* mb = s_milestones.ActiveBanner()) {
+        if (const MilestoneBanner* mb = state.milestones.ActiveBanner()) {
             DrawMilestoneRibbon(dl, *mb, cfg, fonts, effBlur, hudAtlasTex, floatingTopY);
         }
     }
+}
+
+void DrawOverlay(const GameState& gs, const SaveState& save, const Config& cfg,
+                 const LevelInfo* level, ImTextureID mapTex, const StringTable& strings,
+                 const UiFonts& fonts, const std::vector<LevelInfo>& siblings,
+                 RoutePlannerState* planner, OverlayFeedback* feedback, const UiToast* toast,
+                 const std::vector<WorldVehicleEntry>* worldVehicles,
+                 const MapLogistics* precomputedLogi, int boardPage, ImTextureID blurTex,
+                 ImTextureID hudAtlasTex, HudRuntimeState* state) {
+    OverlayFrame frame;
+    frame.gs = &gs;
+    frame.save = &save;
+    frame.cfg = &cfg;
+    frame.level = level;
+    frame.mapTex = mapTex;
+    frame.strings = &strings;
+    frame.fonts = &fonts;
+    frame.siblings = &siblings;
+    frame.planner = planner;
+    frame.feedback = feedback;
+    frame.toast = toast;
+    frame.worldVehicles = worldVehicles;
+    frame.precomputedLogi = precomputedLogi;
+    frame.boardPage = boardPage;
+    frame.blurTex = blurTex;
+    frame.hudAtlasTex = hudAtlasTex;
+    frame.state = state;
+    DrawOverlay(frame);
 }

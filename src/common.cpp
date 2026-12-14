@@ -196,7 +196,7 @@ Config LoadConfig(const std::wstring& dir) {
         else if (key == "showquestpanel") cfg.showQuestPanel = ParseBool(value, cfg.showQuestPanel);
         else if (key == "shownearbyneeds") cfg.showNearbyNeeds = ParseBool(value, cfg.showNearbyNeeds);
         else if (key == "showlogisticsboard") cfg.showLogisticsBoard = ParseBool(value, cfg.showLogisticsBoard);
-        else if (key == "boardtab") cfg.boardTab = std::clamp(ParseInt(value, cfg.boardTab), 0, 2);
+        else if (key == "boardtab") cfg.boardTab = std::clamp(ParseInt(value, cfg.boardTab), 0, 3);
         else if (key == "showunacceptedquests") cfg.showUnacceptedQuests = ParseBool(value, cfg.showUnacceptedQuests);
         else if (key == "showminimaplabels") cfg.showMinimapLabels = ParseBool(value, cfg.showMinimapLabels);
         else if (key == "hidecompletedmarkers") cfg.hideCompletedMarkers = ParseBool(value, cfg.hideCompletedMarkers);

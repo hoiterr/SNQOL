@@ -320,3 +320,24 @@ private:
 // (replacing straight-line Euclidean corridor checks across lakes/mountains).
 PolylineProximity EvalPolylineProximity(const std::vector<Vec2>& polyline, float px, float pz,
                                         float corridorMeters);
+
+// Sample the remaining portion of a road-following polyline against the binary .rnav grid
+// to break down upcoming tarmac, dirt/gravel, and mud/off-road meters for surface-aware ETA
+// and terrain-coded route visualization.
+RouteSurfaceProfile ComputeRouteSurfaceProfile(const std::vector<Vec2>& polyline, float playerX,
+                                               float playerZ, bool hasPlayerPos,
+                                               const RoadNavGrid& grid,
+                                               uint64_t activeBlockerMask = 0ULL,
+                                               uint64_t builtBlockerMask = 0ULL);
+
+// Trim already-driven segments behind the player's closest projection along the active road
+// polyline (within maxSnapMeters), writing a clean forward-only polyline into `out` (reusing
+// its heap capacity across frames for zero per-frame allocations).
+void TrimPolylineFromPlayerInto(const std::vector<Vec2>& polyline, float playerX, float playerZ,
+                                std::vector<Vec2>& out, float maxSnapMeters = 85.0f);
+
+std::vector<Vec2> TrimPolylineFromPlayer(const std::vector<Vec2>& polyline, float playerX,
+                                         float playerZ, float maxSnapMeters = 85.0f);
+
+
+

@@ -1950,3 +1950,147 @@ PolylineProximity EvalPolylineProximity(const std::vector<Vec2>& polyline, float
     out.withinCorridor = (bestDistSq <= corridorMeters * corridorMeters);
     return out;
 }
+
+RouteSurfaceProfile ComputeRouteSurfaceProfile(const std::vector<Vec2>& polyline, float playerX,
+                                               float playerZ, bool hasPlayerPos,
+                                               const RoadNavGrid& grid,
+                                               uint64_t activeBlockerMask,
+                                               uint64_t builtBlockerMask) {
+    RouteSurfaceProfile prof;
+    const size_t n = polyline.size();
+    if (n < 2 || !grid.loaded()) return prof;
+
+    // Locate where along the polyline the player currently is so we only profile the
+    // REMAINING route ahead of the truck.
+    size_t startSeg = 1;
+    float startT = 0.0f;
+    if (hasPlayerPos) {
+        float bestDistSq = 1e30f;
+        for (size_t i = 1; i < n; ++i) {
+            const Vec2& a = polyline[i - 1];
+            const Vec2& b = polyline[i];
+            const float dx = b.x - a.x;
+            const float dz = b.z - a.z;
+            const float lenSq = dx * dx + dz * dz;
+            if (lenSq < 1e-6f) continue;
+            const float t =
+                std::clamp(((playerX - a.x) * dx + (playerZ - a.z) * dz) / lenSq, 0.0f, 1.0f);
+            const float qx = a.x + t * dx;
+            const float qz = a.z + t * dz;
+            const float dSq = (playerX - qx) * (playerX - qx) + (playerZ - qz) * (playerZ - qz);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                startSeg = i;
+                startT = t;
+            }
+        }
+    }
+
+    constexpr float kStepMeters = 14.0f;
+    for (size_t i = startSeg; i < n; ++i) {
+        const Vec2& a = polyline[i - 1];
+        const Vec2& b = polyline[i];
+        const float segT0 = (i == startSeg) ? startT : 0.0f;
+        const float ax = a.x + (b.x - a.x) * segT0;
+        const float az = a.z + (b.z - a.z) * segT0;
+        const float dx = b.x - ax;
+        const float dz = b.z - az;
+        const float segLen = std::hypot(dx, dz);
+        if (segLen < 0.25f) continue;
+
+        const int steps = std::max(1, static_cast<int>(std::ceil(segLen / kStepMeters)));
+        const float subLen = segLen / static_cast<float>(steps);
+        for (int s = 0; s < steps; ++s) {
+            const float midFrac = (static_cast<float>(s) + 0.5f) / static_cast<float>(steps);
+            const float mx = ax + dx * midFrac;
+            const float mz = az + dz * midFrac;
+            const float cost =
+                grid.SampleEffectiveCostAt(mx, mz, activeBlockerMask, builtBlockerMask);
+            const RoadSurfaceKind kind = ClassifyRoadSurfaceCost(cost);
+            if (kind == RoadSurfaceKind::Tarmac) {
+                prof.tarmacMeters += subLen;
+            } else if (kind == RoadSurfaceKind::Dirt) {
+                prof.dirtMeters += subLen;
+            } else {
+                if (!prof.hasNearestMud) {
+                    prof.nearestMudAheadMeters = prof.totalMeters;
+                    prof.nearestMudX = mx;
+                    prof.nearestMudZ = mz;
+                    prof.hasNearestMud = true;
+                }
+                prof.mudMeters += subLen;
+            }
+            prof.totalMeters += subLen;
+        }
+    }
+    return prof;
+}
+
+void TrimPolylineFromPlayerInto(const std::vector<Vec2>& polyline, float playerX, float playerZ,
+                                std::vector<Vec2>& out, float maxSnapMeters) {
+    out.clear();
+    const size_t n = polyline.size();
+    if (n < 2) {
+        out.assign(polyline.begin(), polyline.end());
+        return;
+    }
+
+    size_t bestSeg = 1;
+    float bestDistSq = 1e30f;
+    float bestQx = polyline[0].x;
+    float bestQz = polyline[0].z;
+
+    for (size_t i = 1; i < n; ++i) {
+        const Vec2& a = polyline[i - 1];
+        const Vec2& b = polyline[i];
+        const float dx = b.x - a.x;
+        const float dz = b.z - a.z;
+        const float lenSq = dx * dx + dz * dz;
+        if (lenSq < 1e-6f) continue;
+        const float t =
+            std::clamp(((playerX - a.x) * dx + (playerZ - a.z) * dz) / lenSq, 0.0f, 1.0f);
+        const float qx = a.x + t * dx;
+        const float qz = a.z + t * dz;
+        const float dSq = (playerX - qx) * (playerX - qx) + (playerZ - qz) * (playerZ - qz);
+        if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestSeg = i;
+            bestQx = qx;
+            bestQz = qz;
+        }
+    }
+
+    // If off-route beyond maxSnapMeters, preserve the full polyline intact so the road corridor
+    // remains visible while the off-route dashed line guides the driver back.
+    if (bestDistSq > maxSnapMeters * maxSnapMeters) {
+        out.assign(polyline.begin(), polyline.end());
+        return;
+    }
+
+    if (out.capacity() < n - bestSeg + 2) {
+        out.reserve(n - bestSeg + 2);
+    }
+    out.push_back(Vec2{bestQx, bestQz});
+    for (size_t i = bestSeg; i < n; ++i) {
+        const Vec2& p = polyline[i];
+        if (std::hypot(p.x - out.back().x, p.z - out.back().z) >= 0.5f) {
+            out.push_back(p);
+        }
+    }
+    // Guarantee at least 2 points if we're right on the very last vertex
+    if (out.size() < 2) {
+        out.clear();
+        out.push_back(Vec2{bestQx, bestQz});
+        out.push_back(polyline.back());
+    }
+}
+
+std::vector<Vec2> TrimPolylineFromPlayer(const std::vector<Vec2>& polyline, float playerX,
+                                         float playerZ, float maxSnapMeters) {
+    std::vector<Vec2> out;
+    TrimPolylineFromPlayerInto(polyline, playerX, playerZ, out, maxSnapMeters);
+    return out;
+}
+
+
+

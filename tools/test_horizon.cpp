@@ -2858,6 +2858,1539 @@ int main(int argc, char** argv) {
                       << ", autoEyeVtx=" << mWithEye.totalVtx << ">" << mNoEye.totalVtx
                       << ", left-corner TIP!/PITCH + bottom-left drawer ok)\n";
         }
+
+        // 26. Native SnowRunner ASI Improvements:
+        //   #1 Surface-Coded Road Polylines + Surface-Aware Road ETA
+        //   #2 Terrain-Memory Speed & Camber-Tilt Breadcrumb Trail
+        //   #3 Spilled-Cargo Minimap Radar + Live Dropped-Cargo Alert
+        {
+            // 26a. Surface classification + real .rnav route surface profiling + surface-aware ETA
+            assert(ClassifyRoadSurfaceCost(1.0f) == RoadSurfaceKind::Tarmac);
+            assert(ClassifyRoadSurfaceCost(1.2f) == RoadSurfaceKind::Tarmac);  // built bridge deck
+            assert(ClassifyRoadSurfaceCost(1.45f) == RoadSurfaceKind::Dirt);
+            assert(ClassifyRoadSurfaceCost(2.5f) == RoadSurfaceKind::Dirt);
+            assert(ClassifyRoadSurfaceCost(10.0f) == RoadSurfaceKind::MudOffroad);
+            assert(ClassifyRoadSurfaceCost(0.0f) == RoadSurfaceKind::MudOffroad);
+
+            RouteEtaEstimator etaEst;
+            etaEst.Update("level_us_02_04_new", 24.0f, 1.0f);
+            for (int i = 0; i < 40; ++i) etaEst.Update("level_us_02_04_new", 24.0f, 0.2f);
+            // Pure tarmac: surface-aware ETA equals flat-distance ETA
+            const float flat900 = etaEst.EstimateSeconds(900.0f);
+            const float tarmac900 = etaEst.EstimateSurfaceSeconds(900.0f, 0.0f, 0.0f);
+            assert(std::fabs(flat900 - tarmac900) < 0.5f);
+            // Mixed route (300m tarmac + 200m dirt + 400m mud): realistically longer than flat!
+            const float mixed900 = etaEst.EstimateSurfaceSeconds(300.0f, 200.0f, 400.0f);
+            assert(mixed900 > flat900 * 1.65f && mixed900 < flat900 * 2.40f);
+            // Already bogged down at 7 km/h: no double-penalization
+            RouteEtaEstimator slowEta;
+            for (int i = 0; i < 60; ++i) slowEta.Update("level_us_02_04_new", 7.0f, 0.2f);
+            const float slowFlat = slowEta.EstimateSeconds(600.0f);
+            const float slowMud = slowEta.EstimateSurfaceSeconds(0.0f, 0.0f, 600.0f);
+            assert(std::fabs(slowMud - slowFlat) < 1.0f);
+
+            // Real Pedro Bay .rnav route surface profile + mid-route remaining-distance trimming
+            assert(pedro.roadGrid && pedro.roadGrid->loaded());
+            const RouteSurfaceProfile pedroFull = ComputeRouteSurfaceProfile(
+                leg2.points, leg2.points.front().x, leg2.points.front().z, true, *pedro.roadGrid);
+            assert(pedroFull.totalMeters > 500.0f);
+            assert(std::fabs((pedroFull.tarmacMeters + pedroFull.dirtMeters + pedroFull.mudMeters) -
+                             pedroFull.totalMeters) < 1.0f);
+            const Vec2 midPt = leg2.points[leg2.points.size() / 2];
+            const RouteSurfaceProfile pedroHalf = ComputeRouteSurfaceProfile(
+                leg2.points, midPt.x, midPt.z, true, *pedro.roadGrid);
+            assert(pedroHalf.totalMeters > 100.0f &&
+                   pedroHalf.totalMeters < pedroFull.totalMeters * 0.75f);
+
+            // 26b. Terrain-Memory Breadcrumb Trail (speed + mid-segment peak tilt + reset hygiene)
+            TerrainBreadcrumbTrail trail;
+            GameState tgs;
+            tgs.valid = true;
+            tgs.position = Vec3{0.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 24.0f;
+            tgs.rollDeg = 2.0f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 1);
+
+            // Clean 12m highway move
+            tgs.position = Vec3{12.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 26.0f;
+            tgs.rollDeg = 3.0f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 2);
+            assert(trail.samples.back().hazard == BreadcrumbHazard::Clean);
+
+            // Mid-segment 19.5 deg camber spike at 17m, then level (1.5 deg) at 24m drop!
+            tgs.position = Vec3{17.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 18.0f;
+            tgs.rollDeg = -19.5f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 2);  // still <10m since last drop
+            tgs.position = Vec3{24.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 20.0f;
+            tgs.rollDeg = 1.5f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 3);
+            assert(trail.samples.back().hazard == BreadcrumbHazard::SteepTilt);
+            assert(trail.samples.back().maxAbsRollDeg >= 19.4f);
+
+            // Mud bog crawl (5.2 km/h) across next 12m -> SlowMud
+            tgs.position = Vec3{36.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 5.2f;
+            tgs.rollDeg = 4.0f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 4);
+            assert(trail.samples.back().hazard == BreadcrumbHazard::SlowMud);
+
+            // Stationary parking pause (0.0 km/h) followed by clean 22 km/h pull-out -> Clean!
+            for (int p = 0; p < 5; ++p) {
+                tgs.speedKmh = 0.0f;
+                trail.Update("level_us_02_04_new", tgs);
+            }
+            tgs.position = Vec3{48.0f, 0.0f, 0.0f};
+            tgs.speedKmh = 22.0f;
+            tgs.rollDeg = 2.0f;
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 5);
+            assert(trail.samples.back().hazard == BreadcrumbHazard::Clean);
+
+            // Recovery teleport (>=120m jump) resets trail cleanly
+            tgs.position = Vec3{300.0f, 0.0f, 0.0f};
+            trail.Update("level_us_02_04_new", tgs);
+            assert(trail.samples.size() == 1);
+
+            // 26c. Spilled / Dropped Cargo Detector (false-positive hygiene + live tracking + repack clear)
+            CargoLossDetector lossDet;
+            SaveState lSave;
+            lSave.valid = true;
+            lSave.slotIndex = 1;
+            lSave.carriedCargos["CargoMetalBeams"] = CarriedCargo{"CargoMetalBeams", 2, 0, 0.0f};
+            lSave.worldCargoPositionsValid = true;
+
+            GameState lGs;
+            lGs.valid = true;
+            lGs.position = Vec3{0.0f, 0.0f, 0.0f};
+            lGs.forward = Vec3{0.0f, 0.0f, 1.0f};
+            lGs.speedKmh = 18.0f;
+
+            // Frame 0: silent prime
+            lossDet.Update("level_us_02_04_new", lGs, lSave, strings, false, 0.016f);
+            assert(!lossDet.alert.active);
+
+            // Legitimate delivery inside a dropoff zone -> 0 false alerts
+            SaveState deliverSave = lSave;
+            deliverSave.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            lossDet.Update("level_us_02_04_new", lGs, deliverSave, strings, true, 0.016f);
+            assert(!lossDet.alert.active);
+
+            // Reload back to 2 beams, move out onto road
+            lGs.position = Vec3{0.0f, 0.0f, 100.0f};
+            lossDet.Update("level_us_02_04_new", lGs, lSave, strings, false, 0.016f);
+            // Wait: 100m jump >= 80m teleport ignore, cleanly re-syncs without alerting
+            assert(!lossDet.alert.active);
+
+            // Drive 34m ahead while 1 Metal Beam tips off at (0, 0, 100)!
+            lGs.position = Vec3{0.0f, 0.0f, 134.0f};
+            lGs.speedKmh = 15.0f;
+            lGs.rollDeg = 16.0f;
+            SaveState spillSave = lSave;
+            spillSave.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            spillSave.worldCargoPositions["CargoMetalBeams"].push_back(Vec3{2.0f, 0.0f, 100.0f});
+            lossDet.Update("level_us_02_04_new", lGs, spillSave, strings, false, 0.016f);
+            assert(lossDet.alert.active);
+            assert(lossDet.alert.cargoId == "CargoMetalBeams");
+            assert(lossDet.alert.lostCount == 1);
+            assert(lossDet.alert.hasExactWorldPos);
+            assert(lossDet.alert.distMeters > 32.0f && lossDet.alert.distMeters < 36.0f);
+
+            // Driving another 20m updates live distance (~54m)
+            lGs.position = Vec3{0.0f, 0.0f, 154.0f};
+            lossDet.Update("level_us_02_04_new", lGs, spillSave, strings, false, 0.5f);
+            assert(lossDet.alert.active);
+            assert(lossDet.alert.distMeters > 52.0f && lossDet.alert.distMeters < 56.0f);
+
+            // Turning back and craning/repacking the crate (1 -> 2) clears alert immediately!
+            lGs.position = Vec3{2.0f, 0.0f, 104.0f};
+            lossDet.Update("level_us_02_04_new", lGs, lSave, strings, false, 0.016f);
+            assert(!lossDet.alert.active);
+
+            // 26d. Full Native 1920x1080 HUD Visual Render + Bounds & Vertex Proof
+            Config v2Cfg = hudCfg;
+            v2Cfg.minimapEnabled = true;
+            v2Cfg.circularMinimap = true;
+            v2Cfg.showBreadcrumbs = true;
+            v2Cfg.showInstruments = true;
+            v2Cfg.showMinimapLabels = true;
+            v2Cfg.minimapCorner = 0;  // top-right circular minimap
+            v2Cfg.zoomMeters = 240.0f;
+            v2Cfg.rotateWithPlayer = true;
+
+            // Build a rich Pedro Bay route along real .rnav road points with tarmac+dirt+mud
+            const RoadPathResult v2Leg = pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            assert(v2Leg.valid && v2Leg.points.size() >= 10);
+
+            MapLogistics v2Logi = hudLogi;
+            v2Logi.tracked.hasTracked = true;
+            v2Logi.tracked.onCurrentMap = true;
+            v2Logi.tracked.title = "Pipe Repair Supply";
+            v2Logi.tracked.capacityKnown = true;
+            v2Logi.tracked.capacitySlots = 4;
+            v2Logi.tracked.truckCapacitySlots = 2;
+            v2Logi.tracked.trailerCapacitySlots = 2;
+            v2Logi.tracked.trailerAttached = true;
+            v2Logi.tracked.occupiedSlots = 2;
+            v2Logi.tracked.cargoRows.clear();
+            {
+                TrackedCargoRow r1;
+                r1.kind = TrackedRowKind::Cargo;
+                r1.cargoId = "CargoMetalBeams";
+                r1.cargoName = "Metal Beams";
+                r1.aim = 2;
+                r1.cur = 0;
+                r1.onTruckPacked = 1;
+                v2Logi.tracked.cargoRows.push_back(r1);
+            }
+            v2Logi.route.active = true;
+            v2Logi.route.autoSuggested = false;
+            v2Logi.route.activeStopIndex = 0;
+            v2Logi.route.stops.clear();
+            {
+                RouteStop s0;
+                s0.stepNumber = 1;
+                s0.kind = RouteStopKind::Dropoff;
+                s0.zoneId = "US_02_04_FACTORY";
+                s0.zoneName = "Service Hub";
+                s0.x = 324.8f;
+                s0.z = -175.1f;
+                s0.roadRouted = true;
+                s0.distFromPlayer = v2Leg.roadMeters;
+                s0.legPoints = v2Leg.points;
+                RouteStopItem it0;
+                it0.cargoId = "CargoMetalBeams";
+                it0.cargoName = "Metal Beams";
+                it0.count = 2;
+                s0.items.push_back(it0);
+                v2Logi.route.stops.push_back(s0);
+            }
+
+            // Prime breadcrumb trail & cargo loss detector cleanly on Pedro Bay
+            SaveState v2PrimeSave = msSave;
+            v2PrimeSave.slotIndex = 77;
+            v2PrimeSave.carriedCargos.clear();
+            v2PrimeSave.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 2, 0, 0.0f};
+            v2PrimeSave.totalCarriedUnits = 2;
+            v2PrimeSave.worldCargoPositionsValid = true;
+            v2PrimeSave.worldCargoPositions.clear();
+
+            // Drive a realistic 14-sample heat breadcrumb trail approaching leg point 3:
+            // clean tarmac -> slow mud pit -> steep camber rut -> rolling onto road
+            const Vec2 anchorPt = v2Leg.points[std::min<size_t>(4, v2Leg.points.size() - 1)];
+            const Vec2 nextPt = v2Leg.points[std::min<size_t>(5, v2Leg.points.size() - 1)];
+            const float fdx = nextPt.x - anchorPt.x;
+            const float fdz = nextPt.z - anchorPt.z;
+            const float flen = std::max(1.0f, std::hypot(fdx, fdz));
+            const float fx = fdx / flen;
+            const float fz = fdz / flen;
+
+            GameState v2Gs = hudGs;
+            v2Gs.valid = true;
+            v2Gs.fuelValid = true;
+            v2Gs.fuelCur = 210.0f;
+            v2Gs.fuelMax = 300.0f;
+            v2Gs.fuelRangeKm = 4.2f;
+            v2Gs.forward = Vec3{fx, 0.0f, fz};
+
+            // Reset thread_local trackers via a dummy map switch first
+            LevelInfo resetLvl = pedro;
+            resetLvl.id = "__reset_v2_preview__";
+            ImGui::NewFrame();
+            OverlayFeedback fbDummy;
+            DrawOverlay(v2Gs, v2PrimeSave, v2Cfg, &resetLvl, kMapId, strings, uiFonts, {},
+                        &hudPlan, &fbDummy, nullptr, &worldVehicles["level_us_02_04_new"], &v2Logi,
+                        0, 0, 0);
+            ImGui::Render();
+
+            for (int step = 12; step >= 1; --step) {
+                const float backM = static_cast<float>(step) * 12.0f;
+                const float latM = std::sin(static_cast<float>(step) * 0.55f) * 8.0f;
+                v2Gs.position = Vec3{anchorPt.x - fx * backM - fz * latM, 0.0f,
+                                     anchorPt.z - fz * backM + fx * latM};
+                if (step >= 9) {
+                    v2Gs.speedKmh = 24.0f;
+                    v2Gs.rollDeg = 2.5f;
+                } else if (step >= 6) {
+                    v2Gs.speedKmh = 5.4f;  // mud bog stretch -> SlowMud amber
+                    v2Gs.rollDeg = 5.0f;
+                } else if (step >= 3) {
+                    v2Gs.speedKmh = 11.0f;
+                    v2Gs.rollDeg = 18.5f;  // steep camber rut -> SteepTilt red
+                } else {
+                    v2Gs.speedKmh = 19.0f;
+                    v2Gs.rollDeg = 4.0f;
+                }
+                ImGui::NewFrame();
+                OverlayFeedback fbStep;
+                DrawOverlay(v2Gs, v2PrimeSave, v2Cfg, &pedro, kMapId, strings, uiFonts, {},
+                            &hudPlan, &fbStep, nullptr, &worldVehicles["level_us_02_04_new"],
+                            &v2Logi, 0, 0, 0);
+                ImGui::Render();
+            }
+
+            // Capture baseline vertex count right before spill
+            v2Gs.position = Vec3{anchorPt.x, 0.0f, anchorPt.z};
+            v2Gs.speedKmh = 18.0f;
+            v2Gs.rollDeg = 6.0f;
+            const DrawMetrics mBeforeSpill = renderFrame(v2Gs, v2PrimeSave, v2Cfg, v2Logi);
+
+            // Now 1 Metal Beam spills 36m behind the truck + a loose world crate sits 95m ahead!
+            SaveState v2SpillSave = v2PrimeSave;
+            v2SpillSave.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            v2SpillSave.totalCarriedUnits = 1;
+            const Vec3 spilledPos{anchorPt.x - fx * 36.0f + fz * 10.0f, 0.0f,
+                                  anchorPt.z - fz * 36.0f - fx * 10.0f};
+            const Vec3 aheadCratePos{anchorPt.x + fx * 95.0f - fz * 18.0f, 0.0f,
+                                     anchorPt.z + fz * 95.0f + fx * 18.0f};
+            v2SpillSave.worldCargoPositions["CargoMetalBeams"].push_back(spilledPos);
+            v2SpillSave.worldCargoPositions["CargoMetalBeams"].push_back(aheadCratePos);
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            // Dark atmospheric backdrop approximating an in-game SnowRunner evening frame
+            ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
+            bgDl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                          IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                          IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            OverlayFeedback fbSpill;
+            DrawOverlay(v2Gs, v2SpillSave, v2Cfg, &pedro, kMapId, strings, uiFonts, {}, &hudPlan,
+                        &fbSpill, nullptr, &worldVehicles["level_us_02_04_new"], &v2Logi, 0, 0, 0);
+            ImGui::Render();
+
+            const ImDrawData* spillDd = ImGui::GetDrawData();
+            int spillVtx = 0;
+            for (int li = 0; li < spillDd->CmdListsCount; ++li) {
+                const ImDrawList* cl = spillDd->CmdLists[li];
+                spillVtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+            assert(spillVtx > mBeforeSpill.totalVtx + 40);
+
+            ImageRGBA hudFb{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(spillDd, hudFb, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/native_hud_v2_preview.png", hudFb.w, hudFb.h, 4,
+                                  hudFb.px.data(), hudFb.w * 4) != 0);
+
+            // Also test all 4 corners with dropped cargo + breadcrumbs active
+            for (int corner = 0; corner < 4; ++corner) {
+                Config cTest = v2Cfg;
+                cTest.minimapCorner = corner;
+                cTest.circularMinimap = (corner % 2 == 0);
+                const DrawMetrics mc = renderFrame(v2Gs, v2SpillSave, cTest, v2Logi);
+                assert(mc.allFinite && mc.totalVtx > 500);
+            }
+
+            std::cout << "[PASS] C++20 Top-3 Native Improvements verified ("
+                      << "surfaceETA: flat=" << static_cast<int>(flat900) << "s -> mudMix="
+                      << static_cast<int>(mixed900) << "s, pedroSurf="
+                      << static_cast<int>(pedroFull.tarmacMeters) << "m tarmac/"
+                      << static_cast<int>(pedroFull.dirtMeters) << "m dirt/"
+                      << static_cast<int>(pedroFull.mudMeters) << "m mud, "
+                      << "heatTrail+cargoLoss+radar vtx=" << mBeforeSpill.totalVtx << "->"
+                      << spillVtx << ", PNG=/tmp/native_hud_v2_preview.png)\n";
+        }
+
+        // --- 27. Iteration-1 Polish Verification:
+        //         (a) TrimPolylineFromPlayer forward-only leg trimming + off-route guard
+        //         (b) FPS-independent RouteEtaEstimator EMA + SurfaceProfileCache O(1) hit/miss
+        //         (c) RouteSurfaceProfile nearest-mud coordinates + polish_iter1.png HUD render
+        {
+            // 27a. TrimPolylineFromPlayer
+            const std::vector<Vec2> straightLeg = {
+                {0.0f, 0.0f}, {100.0f, 0.0f}, {200.0f, 0.0f}, {300.0f, 0.0f}, {400.0f, 0.0f}};
+            const std::vector<Vec2> trimmedMid =
+                TrimPolylineFromPlayer(straightLeg, 160.0f, 5.0f, 85.0f);
+            assert(trimmedMid.size() == 4);
+            assert(std::fabs(trimmedMid.front().x - 160.0f) < 0.25f);
+            assert(std::fabs(trimmedMid.front().z) < 0.25f);
+            assert(std::fabs(trimmedMid.back().x - 400.0f) < 0.01f);
+
+            // Off-route (>85m lateral) preserves the full original polyline
+            const std::vector<Vec2> keptOffRoute =
+                TrimPolylineFromPlayer(straightLeg, 160.0f, 120.0f, 85.0f);
+            assert(keptOffRoute.size() == straightLeg.size());
+            assert(std::fabs(keptOffRoute.front().x) < 0.01f);
+
+            // End-of-leg near goal keeps >= 2 valid points
+            const std::vector<Vec2> trimmedEnd =
+                TrimPolylineFromPlayer(straightLeg, 398.5f, 1.0f, 85.0f);
+            assert(trimmedEnd.size() >= 2);
+            assert(std::fabs(trimmedEnd.back().x - 400.0f) < 0.01f);
+
+            // 27b. FPS-independent RouteEtaEstimator (30 FPS vs 60 FPS vs 144 FPS over 5.0s)
+            RouteEtaEstimator eta30, eta60, eta144;
+            for (int i = 0; i < 150; ++i) eta30.Update("lvl_fps", 28.0f, 1.0f / 30.0f);
+            for (int i = 0; i < 300; ++i) eta60.Update("lvl_fps", 28.0f, 1.0f / 60.0f);
+            for (int i = 0; i < 720; ++i) eta144.Update("lvl_fps", 28.0f, 1.0f / 144.0f);
+            assert(eta30.seeded && eta60.seeded && eta144.seeded);
+            assert(std::fabs(eta144.emaKmh - eta30.emaKmh) < 0.15f);
+            assert(std::fabs(eta144.emaKmh - eta60.emaKmh) < 0.08f);
+
+            // SurfaceProfileCache hit (<8m move) & invalidation (>=8m move or blocker mask change)
+            SurfaceProfileCache spCache;
+            auto dummyProfile = []() {
+                RouteSurfaceProfile p;
+                p.totalMeters = 500.0f;
+                p.tarmacMeters = 300.0f;
+                p.mudMeters = 200.0f;
+                return p;
+            };
+            (void)spCache.GetOrCompute("lvl_A", "STOP_1", 20, 0ULL, 0ULL, 100.0f, 100.0f,
+                                       dummyProfile);
+            assert(spCache.recomputes == 1 && spCache.hits == 0);
+            (void)spCache.GetOrCompute("lvl_A", "STOP_1", 20, 0ULL, 0ULL, 103.0f, 102.0f,
+                                       dummyProfile);
+            assert(spCache.recomputes == 1 && spCache.hits == 1);
+            (void)spCache.GetOrCompute("lvl_A", "STOP_1", 20, 0ULL, 0ULL, 110.0f, 100.0f,
+                                       dummyProfile);
+            assert(spCache.recomputes == 2 && spCache.hits == 1);
+            (void)spCache.GetOrCompute("lvl_A", "STOP_1", 20, 1ULL, 0ULL, 110.0f, 100.0f,
+                                       dummyProfile);
+            assert(spCache.recomputes == 3 && spCache.hits == 1);
+
+            // 27c. RouteSurfaceProfile nearestMud world coordinates + polish_iter1.png HUD render
+            const RoadPathResult pLeg = pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            assert(pLeg.valid && pLeg.points.size() >= 12);
+            const RouteSurfaceProfile pProf = ComputeRouteSurfaceProfile(
+                pLeg.points, pLeg.points[0].x, pLeg.points[0].z, true, *pedro.roadGrid);
+            assert(pProf.totalMeters > 100.0f && pProf.mudMeters > 10.0f);
+            assert(pProf.hasNearestMud && pProf.nearestMudAheadMeters >= 0.0f);
+            assert(std::isfinite(pProf.nearestMudX) && std::isfinite(pProf.nearestMudZ));
+
+            // Render live 1920x1080 HUD midway along the real Pedro Bay road so the trimmed
+            // forward route sits cleanly ahead while the terrain-memory trail glows unobstructed
+            // behind the truck.
+            Config it1Cfg = hudCfg;
+            it1Cfg.minimapEnabled = true;
+            it1Cfg.circularMinimap = true;
+            it1Cfg.showBreadcrumbs = true;
+            it1Cfg.showInstruments = true;
+            it1Cfg.showMinimapLabels = true;
+            it1Cfg.minimapCorner = 0;
+            it1Cfg.zoomMeters = 240.0f;
+            it1Cfg.rotateWithPlayer = true;
+
+            MapLogistics it1Logi = hudLogi;
+            it1Logi.tracked.hasTracked = true;
+            it1Logi.tracked.onCurrentMap = true;
+            it1Logi.tracked.title = "Pipe Repair Supply";
+            it1Logi.tracked.capacityKnown = true;
+            it1Logi.tracked.capacitySlots = 4;
+            it1Logi.tracked.truckCapacitySlots = 2;
+            it1Logi.tracked.trailerCapacitySlots = 2;
+            it1Logi.tracked.trailerAttached = true;
+            it1Logi.tracked.occupiedSlots = 2;
+            it1Logi.route.active = true;
+            it1Logi.route.autoSuggested = false;
+            it1Logi.route.activeStopIndex = 0;
+            it1Logi.route.isOffRoute = false;
+            it1Logi.route.stops.clear();
+            {
+                RouteStop s0;
+                s0.stepNumber = 1;
+                s0.kind = RouteStopKind::Dropoff;
+                s0.zoneId = "US_02_04_FACTORY";
+                s0.zoneName = "Service Hub";
+                s0.x = 324.8f;
+                s0.z = -175.1f;
+                s0.roadRouted = true;
+                s0.distFromPlayer = pLeg.roadMeters * 0.65f;
+                s0.legPoints = pLeg.points;
+                RouteStopItem it0;
+                it0.cargoId = "CargoMetalBeams";
+                it0.cargoName = "Metal Beams";
+                it0.count = 2;
+                s0.items.push_back(it0);
+                it1Logi.route.stops.push_back(s0);
+            }
+
+            // Pick a road vertex ~35% into pLeg and drive along the actual prior road segments
+            const size_t truckIdx = pLeg.points.size() / 3;
+            const Vec2 truckPt = pLeg.points[truckIdx];
+            const Vec2 aheadPt = pLeg.points[std::min(truckIdx + 1, pLeg.points.size() - 1)];
+            const float fdx = aheadPt.x - truckPt.x;
+            const float fdz = aheadPt.z - truckPt.z;
+            const float flen = std::max(1.0f, std::hypot(fdx, fdz));
+
+            SaveState it1Save = msSave;
+            it1Save.slotIndex = 88;
+            it1Save.carriedCargos.clear();
+            it1Save.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 2, 0, 0.0f};
+            it1Save.totalCarriedUnits = 2;
+
+            GameState it1Gs = hudGs;
+            it1Gs.valid = true;
+            it1Gs.fuelValid = true;
+            it1Gs.fuelCur = 215.0f;
+            it1Gs.fuelMax = 300.0f;
+            it1Gs.fuelRangeKm = 4.6f;
+            it1Gs.forward = Vec3{fdx / flen, 0.0f, fdz / flen};
+
+            // Reset thread-local trail via dummy level
+            LevelInfo rst1 = pedro;
+            rst1.id = "__reset_polish_iter1__";
+            ImGui::NewFrame();
+            OverlayFeedback fbRst;
+            DrawOverlay(it1Gs, it1Save, it1Cfg, &rst1, kMapId, strings, uiFonts, {}, &hudPlan,
+                        &fbRst, nullptr, &worldVehicles["level_us_02_04_new"], &it1Logi, 0, 0, 0);
+            ImGui::Render();
+
+            // Drive along actual leg points 0..truckIdx so breadcrumb trail sits right on the
+            // already-driven road segments (which are now cleanly trimmed from the active route!)
+            for (size_t i = 0; i <= truckIdx; ++i) {
+                it1Gs.position = Vec3{pLeg.points[i].x, 0.0f, pLeg.points[i].z};
+                if (i + 3 >= truckIdx && i + 1 <= truckIdx) {
+                    it1Gs.speedKmh = 5.5f;  // SlowMud amber section behind truck
+                    it1Gs.rollDeg = 4.0f;
+                } else if (i + 5 >= truckIdx && i + 3 < truckIdx) {
+                    it1Gs.speedKmh = 12.0f;
+                    it1Gs.rollDeg = 18.0f;  // SteepTilt red section behind truck
+                } else {
+                    it1Gs.speedKmh = 23.0f;
+                    it1Gs.rollDeg = 2.0f;
+                }
+                ImGui::NewFrame();
+                OverlayFeedback fbWalk;
+                DrawOverlay(it1Gs, it1Save, it1Cfg, &pedro, kMapId, strings, uiFonts, {}, &hudPlan,
+                            &fbWalk, nullptr, &worldVehicles["level_us_02_04_new"], &it1Logi, 0, 0,
+                            0);
+                ImGui::Render();
+            }
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            ImDrawList* bg1 = ImGui::GetBackgroundDrawList();
+            bg1->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                         IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                         IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            OverlayFeedback fbIt1;
+            DrawOverlay(it1Gs, it1Save, it1Cfg, &pedro, kMapId, strings, uiFonts, {}, &hudPlan,
+                        &fbIt1, nullptr, &worldVehicles["level_us_02_04_new"], &it1Logi, 0, 0, 0);
+            ImGui::Render();
+
+            const ImDrawData* it1Dd = ImGui::GetDrawData();
+            int it1Vtx = 0;
+            for (int li = 0; li < it1Dd->CmdListsCount; ++li) {
+                const ImDrawList* cl = it1Dd->CmdLists[li];
+                it1Vtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+            assert(it1Vtx > 500);
+
+            ImageRGBA it1Fb{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(it1Dd, it1Fb, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/polish_iter1.png", it1Fb.w, it1Fb.h, 4, it1Fb.px.data(),
+                                  it1Fb.w * 4) != 0);
+
+            std::cout << "[PASS] C++20 Iteration-1 Polishes verified ("
+                      << "trimPts=" << straightLeg.size() << "->" << trimmedMid.size()
+                      << ", etaFpsDelta=" << std::fabs(eta144.emaKmh - eta30.emaKmh)
+                      << " km/h, surfCacheHits=" << spCache.hits
+                      << "/recomputes=" << spCache.recomputes
+                      << ", nearestMud=" << static_cast<int>(pProf.nearestMudAheadMeters)
+                      << "m, vtx=" << it1Vtx << ", PNG=/tmp/polish_iter1.png)\n";
+        }
+
+        // --- 28. Iteration-2 Polish Verification:
+        //         (a) MinimapSizeAnimator FPS-independent smooth zoom-mode transitions + level snap
+        //         (b) Live DrawOverlay zoomStep 0->1->2 bounds across all 4 corners
+        //         (c) Rig Cargo Bay loose-vs-packed crate visual distinction & +N UNPACKED tag
+        //             + polish_iter2.png full 1920x1080 HUD render
+        {
+            // 28a. MinimapSizeAnimator unit tests
+            MinimapSizeAnimator sa30, sa144;
+            assert(std::fabs(sa30.Update("lvl_1", 280.0f, 1.0f / 30.0f) - 280.0f) < 0.01f);
+            assert(std::fabs(sa144.Update("lvl_1", 280.0f, 1.0f / 144.0f) - 280.0f) < 0.01f);
+
+            // Glide 280 -> 432 for ~0.10s at 30 FPS vs 144 FPS
+            float sz30 = 280.0f;
+            float sz144 = 280.0f;
+            for (int i = 0; i < 3; ++i) sz30 = sa30.Update("lvl_1", 432.0f, 1.0f / 30.0f);
+            for (int i = 0; i < 14; ++i) sz144 = sa144.Update("lvl_1", 432.0f, 1.0f / 144.0f);
+            assert(sz30 > 350.0f && sz30 < 425.0f);
+            assert(std::fabs(sz144 - sz30) < 4.5f);  // 14/144=0.0972s vs 3/30=0.10s
+
+            // Settles cleanly within 0.6s
+            for (int i = 0; i < 36; ++i) sz30 = sa30.Update("lvl_1", 432.0f, 1.0f / 60.0f);
+            assert(std::fabs(sz30 - 432.0f) < 0.01f);
+
+            // Level switch snaps immediately; NaN input falls back safely
+            assert(std::fabs(sa30.Update("lvl_2", 280.0f, 1.0f / 60.0f) - 280.0f) < 0.01f);
+            const float nanSz = sa30.Update("lvl_2", std::numeric_limits<float>::quiet_NaN(), 0.016f);
+            assert(std::isfinite(nanSz) && nanSz >= 140.0f && nanSz <= 560.0f);
+
+            // 28b. Live zoomStep 0 -> 1 -> 2 animated transition across all 4 corners
+            Config zCfg = hudCfg;
+            zCfg.minimapEnabled = true;
+            zCfg.circularMinimap = true;
+            zCfg.showInstruments = true;
+            for (int corner = 0; corner < 4; ++corner) {
+                zCfg.minimapCorner = corner;
+                for (int zs = 0; zs <= 2; ++zs) {
+                    zCfg.minimapZoomStep = zs;
+                    for (int step = 0; step < 3; ++step) {
+                        const DrawMetrics mz = renderFrame(hudGs, msSave, zCfg, hudLogi);
+                        assert(mz.allFinite && mz.totalVtx > 250);
+                    }
+                }
+            }
+
+            // 28c. Rig Cargo Bay loose-vs-packed distinction + polish_iter2.png visual proof
+            const RoadPathResult pLeg2 = pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            assert(pLeg2.valid && pLeg2.points.size() >= 12);
+
+            // Find a road index along pLeg2 where tarmac/dirt leads into mud >= 25m ahead
+            size_t pickIdx = pLeg2.points.size() / 4;
+            for (size_t idx = 3; idx + 6 < pLeg2.points.size(); ++idx) {
+                const RouteSurfaceProfile probe = ComputeRouteSurfaceProfile(
+                    pLeg2.points, pLeg2.points[idx].x, pLeg2.points[idx].z, true, *pedro.roadGrid);
+                if (probe.hasNearestMud && probe.nearestMudAheadMeters >= 24.0f &&
+                    probe.nearestMudAheadMeters <= 160.0f && probe.mudMeters >= 40.0f) {
+                    pickIdx = idx;
+                    break;
+                }
+            }
+
+            Config it2Cfg = hudCfg;
+            it2Cfg.minimapEnabled = true;
+            it2Cfg.circularMinimap = true;
+            it2Cfg.showBreadcrumbs = true;
+            it2Cfg.showInstruments = true;
+            it2Cfg.showMinimapLabels = true;
+            it2Cfg.minimapCorner = 0;
+            it2Cfg.minimapZoomStep = 0;
+            it2Cfg.zoomMeters = 240.0f;
+            it2Cfg.rotateWithPlayer = true;
+
+            MapLogistics it2Logi = hudLogi;
+            it2Logi.tracked.hasTracked = true;
+            it2Logi.tracked.onCurrentMap = true;
+            it2Logi.tracked.title = "Pipe Repair Supply";
+            it2Logi.tracked.stageIndex = 0;
+            it2Logi.tracked.stageCount = 2;
+            it2Logi.tracked.capacityKnown = true;
+            it2Logi.tracked.capacitySlots = 4;
+            it2Logi.tracked.truckCapacitySlots = 2;
+            it2Logi.tracked.trailerCapacitySlots = 2;
+            it2Logi.tracked.trailerAttached = true;
+            it2Logi.tracked.occupiedSlots = 1;
+            it2Logi.tracked.overpackSlots = 0;
+            it2Logi.tracked.cargoRows.clear();
+            {
+                TrackedCargoRow r1;
+                r1.kind = TrackedRowKind::Cargo;
+                r1.cargoId = "CargoMetalBeams";
+                r1.cargoName = "Metal Beams";
+                r1.aim = 2;
+                r1.cur = 0;
+                r1.onTruckPacked = 1;
+                r1.onTruckLoose = 1;
+                r1.hasLocalSource = true;
+                r1.sourceZoneName = "Warehouse";
+                r1.sourceDist = 340.0f;
+                it2Logi.tracked.cargoRows.push_back(r1);
+            }
+            it2Logi.route.active = true;
+            it2Logi.route.autoSuggested = false;
+            it2Logi.route.activeStopIndex = 0;
+            it2Logi.route.isOffRoute = false;
+            it2Logi.route.stops.clear();
+            {
+                RouteStop s0;
+                s0.stepNumber = 1;
+                s0.kind = RouteStopKind::Dropoff;
+                s0.zoneId = "US_02_04_FACTORY";
+                s0.zoneName = "Service Hub";
+                s0.x = 324.8f;
+                s0.z = -175.1f;
+                s0.roadRouted = true;
+                s0.distFromPlayer = pLeg2.roadMeters * 0.72f;
+                s0.legPoints = pLeg2.points;
+                RouteStopItem it0;
+                it0.cargoId = "CargoMetalBeams";
+                it0.cargoName = "Metal Beams";
+                it0.count = 2;
+                s0.items.push_back(it0);
+                it2Logi.route.stops.push_back(s0);
+            }
+
+            const Vec2 trkPt = pLeg2.points[pickIdx];
+            const Vec2 fwdPt = pLeg2.points[std::min(pickIdx + 1, pLeg2.points.size() - 1)];
+            const float fdx2 = fwdPt.x - trkPt.x;
+            const float fdz2 = fwdPt.z - trkPt.z;
+            const float flen2 = std::max(1.0f, std::hypot(fdx2, fdz2));
+
+            GameState it2Gs = hudGs;
+            it2Gs.valid = true;
+            it2Gs.fuelValid = true;
+            it2Gs.fuelCur = 220.0f;
+            it2Gs.fuelMax = 300.0f;
+            it2Gs.fuelRangeKm = 4.8f;
+            it2Gs.position = Vec3{trkPt.x, 0.0f, trkPt.z};
+            it2Gs.forward = Vec3{fdx2 / flen2, 0.0f, fdz2 / flen2};
+            it2Gs.speedKmh = 22.0f;
+            it2Gs.rollDeg = 2.0f;
+
+            SaveState packedOnlySave = msSave;
+            packedOnlySave.slotIndex = 99;
+            packedOnlySave.carriedCargos.clear();
+            packedOnlySave.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            packedOnlySave.totalCarriedUnits = 1;
+            packedOnlySave.totalLooseUnits = 0;
+
+            SaveState withLooseSave = packedOnlySave;
+            withLooseSave.carriedCargos["CargoWoodenPlanks"] =
+                CarriedCargo{"CargoWoodenPlanks", 0, 1, 1.2f};
+            withLooseSave.totalCarriedUnits = 2;
+            withLooseSave.totalLooseUnits = 1;
+
+            // Reset thread-local trackers and build breadcrumb trail along 0..pickIdx
+            LevelInfo rst2 = pedro;
+            rst2.id = "__reset_polish_iter2__";
+            ImGui::NewFrame();
+            OverlayFeedback fbRst2;
+            DrawOverlay(it2Gs, packedOnlySave, it2Cfg, &rst2, kMapId, strings, uiFonts, {},
+                        &hudPlan, &fbRst2, nullptr, &worldVehicles["level_us_02_04_new"], &it2Logi,
+                        0, 0, 0);
+            ImGui::Render();
+
+            for (size_t i = 0; i <= pickIdx; ++i) {
+                it2Gs.position = Vec3{pLeg2.points[i].x, 0.0f, pLeg2.points[i].z};
+                it2Gs.speedKmh = (i + 2 >= pickIdx) ? 5.8f : 23.0f;
+                it2Gs.rollDeg = (i + 4 >= pickIdx && i + 2 < pickIdx) ? 17.5f : 2.0f;
+                ImGui::NewFrame();
+                OverlayFeedback fbW;
+                DrawOverlay(it2Gs, packedOnlySave, it2Cfg, &pedro, kMapId, strings, uiFonts, {},
+                            &hudPlan, &fbW, nullptr, &worldVehicles["level_us_02_04_new"], &it2Logi,
+                            0, 0, 0);
+                ImGui::Render();
+            }
+
+            // Settle heading/bay width on packedOnlySave, then compare against withLooseSave
+            it2Gs.position = Vec3{trkPt.x, 0.0f, trkPt.z};
+            it2Gs.speedKmh = 22.0f;
+            it2Gs.rollDeg = 2.0f;
+            for (int f = 0; f < 25; ++f) (void)renderFrame(it2Gs, packedOnlySave, it2Cfg, it2Logi);
+            const DrawMetrics mPackedOnly = renderFrame(it2Gs, packedOnlySave, it2Cfg, it2Logi);
+            const DrawMetrics mWithLoose = renderFrame(it2Gs, withLooseSave, it2Cfg, it2Logi);
+            assert(mPackedOnly.allFinite && mWithLoose.allFinite);
+            assert(mWithLoose.totalVtx > mPackedOnly.totalVtx + 35);
+
+            // Render final visual proof PNG for Iteration 2
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            ImDrawList* bg2 = ImGui::GetBackgroundDrawList();
+            bg2->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                         IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                         IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            OverlayFeedback fbIt2;
+            DrawOverlay(it2Gs, withLooseSave, it2Cfg, &pedro, kMapId, strings, uiFonts, {},
+                        &hudPlan, &fbIt2, nullptr, &worldVehicles["level_us_02_04_new"], &it2Logi,
+                        0, 0, 0);
+            ImGui::Render();
+
+            const ImDrawData* it2Dd = ImGui::GetDrawData();
+            int it2Vtx = 0;
+            for (int li = 0; li < it2Dd->CmdListsCount; ++li) {
+                const ImDrawList* cl = it2Dd->CmdLists[li];
+                it2Vtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+
+            ImageRGBA it2Fb{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(it2Dd, it2Fb, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/polish_iter2.png", it2Fb.w, it2Fb.h, 4, it2Fb.px.data(),
+                                  it2Fb.w * 4) != 0);
+
+            std::cout << "[PASS] C++20 Iteration-2 Polishes verified ("
+                      << "sizeAnim30vs144=" << static_cast<int>(sz30) << "/"
+                      << static_cast<int>(sz144) << "px, looseBayVtx=" << mPackedOnly.totalVtx
+                      << "->" << mWithLoose.totalVtx << ", vtx=" << it2Vtx
+                      << ", PNG=/tmp/polish_iter2.png)\n";
+        }
+
+        // 29. Structural Architecture & Allocation Hygiene Verification:
+        //   (a) Explicit HudRuntimeState isolation across two independent instances + 1-line Reset()
+        //   (b) Zero-allocation TrimPolylineFromPlayerInto & steady-state HudRuntimeState::FrameScratch reuse
+        //   (c) Structured OverlayFrame API end-to-end visual regression render (/tmp/arch_verify.png)
+        {
+            // 29a. TrimPolylineFromPlayerInto capacity reuse + bit-exact parity with TrimPolylineFromPlayer
+            const RoadPathResult archLeg =
+                pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            assert(archLeg.valid && archLeg.points.size() >= 10);
+
+            std::vector<Vec2> reusableTrim;
+            const Vec2 pA = archLeg.points[2];
+            const Vec2 pB = archLeg.points[archLeg.points.size() / 2];
+            TrimPolylineFromPlayerInto(archLeg.points, pA.x, pA.z, reusableTrim);
+            const std::vector<Vec2> refA = TrimPolylineFromPlayer(archLeg.points, pA.x, pA.z);
+            assert(reusableTrim.size() == refA.size());
+            for (size_t i = 0; i < refA.size(); ++i) {
+                assert(std::fabs(reusableTrim[i].x - refA[i].x) < 1e-4f &&
+                       std::fabs(reusableTrim[i].z - refA[i].z) < 1e-4f);
+            }
+            const size_t capBefore = reusableTrim.capacity();
+            const Vec2* ptrBefore = reusableTrim.data();
+
+            // Second trim on a shorter tail must reuse the exact allocation without heap churn
+            TrimPolylineFromPlayerInto(archLeg.points, pB.x, pB.z, reusableTrim);
+            const std::vector<Vec2> refB = TrimPolylineFromPlayer(archLeg.points, pB.x, pB.z);
+            assert(reusableTrim.size() == refB.size());
+            assert(reusableTrim.capacity() == capBefore);
+            assert(reusableTrim.data() == ptrBefore);
+
+            // 29b. Two isolated HudRuntimeState instances via OverlayFrame + clean 1-line Reset()
+            Config archCfg = hudCfg;
+            archCfg.minimapEnabled = true;
+            archCfg.circularMinimap = true;
+            archCfg.showBreadcrumbs = true;
+            archCfg.showInstruments = true;
+            archCfg.showMinimapLabels = true;
+            archCfg.minimapCorner = 0;
+            archCfg.zoomMeters = 230.0f;
+            archCfg.rotateWithPlayer = true;
+
+            MapLogistics archLogi = hudLogi;
+            archLogi.tracked.hasTracked = true;
+            archLogi.tracked.onCurrentMap = true;
+            archLogi.tracked.title = "Pipe Repair Supply";
+            archLogi.tracked.capacityKnown = true;
+            archLogi.tracked.capacitySlots = 4;
+            archLogi.tracked.truckCapacitySlots = 2;
+            archLogi.tracked.trailerCapacitySlots = 2;
+            archLogi.tracked.trailerAttached = true;
+            archLogi.tracked.occupiedSlots = 2;
+            archLogi.tracked.cargoRows.clear();
+            {
+                TrackedCargoRow r1;
+                r1.kind = TrackedRowKind::Cargo;
+                r1.cargoId = "CargoMetalBeams";
+                r1.cargoName = "Metal Beams";
+                r1.aim = 2;
+                r1.cur = 0;
+                r1.onTruckPacked = 1;
+                archLogi.tracked.cargoRows.push_back(r1);
+            }
+            archLogi.route.active = true;
+            archLogi.route.autoSuggested = false;
+            archLogi.route.activeStopIndex = 0;
+            archLogi.route.stops.clear();
+            {
+                RouteStop s0;
+                s0.stepNumber = 1;
+                s0.kind = RouteStopKind::Dropoff;
+                s0.zoneId = "US_02_04_FACTORY";
+                s0.zoneName = "Service Hub";
+                s0.x = 324.8f;
+                s0.z = -175.1f;
+                s0.roadRouted = true;
+                s0.distFromPlayer = archLeg.roadMeters;
+                s0.legPoints = archLeg.points;
+                RouteStopItem it0;
+                it0.cargoId = "CargoMetalBeams";
+                it0.cargoName = "Metal Beams";
+                it0.count = 2;
+                s0.items.push_back(it0);
+                archLogi.route.stops.push_back(s0);
+            }
+
+            HudRuntimeState stateA;
+            HudRuntimeState stateB;
+            OverlayFeedback fbA, fbB;
+
+            auto makeFrame = [&](const GameState& g, const SaveState& s, HudRuntimeState& st,
+                                 OverlayFeedback& fb) -> OverlayFrame {
+                OverlayFrame f;
+                f.gs = &g;
+                f.save = &s;
+                f.cfg = &archCfg;
+                f.level = &pedro;
+                f.mapTex = kMapId;
+                f.strings = &strings;
+                f.fonts = &uiFonts;
+                f.planner = &hudPlan;
+                f.feedback = &fb;
+                f.worldVehicles = &worldVehicles["level_us_02_04_new"];
+                f.precomputedLogi = &archLogi;
+                f.state = &st;
+                return f;
+            };
+
+            SaveState savePrimeA = msSave;
+            savePrimeA.slotIndex = 123;
+            savePrimeA.carriedCargos.clear();
+            savePrimeA.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 2, 0, 0.0f};
+            savePrimeA.totalCarriedUnits = 2;
+            savePrimeA.worldCargoPositionsValid = true;
+            savePrimeA.worldCargoPositions.clear();
+
+            GameState gsA = hudGs;
+            gsA.valid = true;
+            gsA.fuelValid = true;
+            gsA.fuelCur = 225.0f;
+            gsA.fuelMax = 300.0f;
+            gsA.fuelRangeKm = 5.4f;
+
+            // Drive stateA along 6 points of the route (populates breadcrumb trail & caches)
+            const size_t nSteps = std::min<size_t>(6, archLeg.points.size() - 1);
+            for (size_t i = 0; i < nSteps; ++i) {
+                const Vec2 cur = archLeg.points[i];
+                const Vec2 nxt = archLeg.points[i + 1];
+                const float dx = nxt.x - cur.x;
+                const float dz = nxt.z - cur.z;
+                const float len = std::max(1.0f, std::hypot(dx, dz));
+                gsA.position = Vec3{cur.x, 0.0f, cur.z};
+                gsA.forward = Vec3{dx / len, 0.0f, dz / len};
+                gsA.speedKmh = (i == 3) ? 5.6f : 23.0f;
+                gsA.rollDeg = (i == 4) ? 18.0f : 3.0f;
+                ImGui::NewFrame();
+                DrawOverlay(makeFrame(gsA, savePrimeA, stateA, fbA));
+                ImGui::Render();
+            }
+
+            // Trigger a dropped cargo spill ONLY in stateA
+            SaveState saveSpillA = savePrimeA;
+            saveSpillA.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            saveSpillA.totalCarriedUnits = 1;
+            const Vec2 spillPt = archLeg.points[nSteps - 2];
+            saveSpillA.worldCargoPositions["CargoMetalBeams"].push_back(
+                Vec3{spillPt.x, 0.0f, spillPt.z});
+            ImGui::NewFrame();
+            DrawOverlay(makeFrame(gsA, saveSpillA, stateA, fbA));
+            ImGui::Render();
+
+            // Render stateB once at a quiet stationary spot (zero spill, 1 breadcrumb)
+            GameState gsB = gsA;
+            gsB.position = Vec3{archLeg.points[0].x, 0.0f, archLeg.points[0].z};
+            gsB.speedKmh = 0.0f;
+            gsB.rollDeg = 0.5f;
+            ImGui::NewFrame();
+            DrawOverlay(makeFrame(gsB, savePrimeA, stateB, fbB));
+            ImGui::Render();
+
+            // Prove strict state isolation between stateA and stateB!
+            assert(stateA.minimap.trail.samples.size() >= 3);
+            assert(stateA.cargoLoss.alert.active);
+            assert(stateB.minimap.trail.samples.size() == 1);
+            assert(!stateB.cargoLoss.alert.active);
+
+            // Prove steady-state FrameScratch buffer reuse (zero reallocations across frames)
+            const size_t capMapA = stateA.scratch.mapPolyA.capacity();
+            const size_t capClip = stateA.scratch.clippedSegs.capacity();
+            const size_t capTrim = stateA.scratch.trimmedLeg.capacity();
+            assert(capMapA > 0 && capClip > 0 && capTrim > 0);
+            for (int f = 0; f < 4; ++f) {
+                ImGui::NewFrame();
+                DrawOverlay(makeFrame(gsA, saveSpillA, stateA, fbA));
+                ImGui::Render();
+            }
+            assert(stateA.scratch.mapPolyA.capacity() == capMapA);
+            assert(stateA.scratch.clippedSegs.capacity() == capClip);
+            assert(stateA.scratch.trimmedLeg.capacity() == capTrim);
+
+            // 29c. Render visual proof PNG via OverlayFrame + explicit HudRuntimeState
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            ImDrawList* bgArch = ImGui::GetBackgroundDrawList();
+            bgArch->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                            IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                            IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            DrawOverlay(makeFrame(gsA, saveSpillA, stateA, fbA));
+            ImGui::Render();
+            const ImDrawData* archDd = ImGui::GetDrawData();
+            int archVtx = 0;
+            for (int li = 0; li < archDd->CmdListsCount; ++li) {
+                const ImDrawList* cl = archDd->CmdLists[li];
+                archVtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+            ImageRGBA archFb{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(archDd, archFb, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/arch_verify.png", archFb.w, archFb.h, 4,
+                                  archFb.px.data(), archFb.w * 4) != 0);
+
+            // 1-line Reset() clears every HUD subsystem cleanly
+            stateA.Reset();
+            assert(stateA.minimap.trail.samples.empty());
+            assert(!stateA.cargoLoss.alert.active);
+            assert(!stateA.minimap.haveSmooth);
+            assert(!stateA.surfCache.valid);
+            assert(!stateA.compass.eta.seeded);
+            assert(stateA.scratch.trimmedLeg.empty() && stateA.scratch.clippedSegs.empty());
+
+            std::cout << "[PASS] C++20 Structural Refactor verified ("
+                      << "HudRuntimeState isolation + 1-line Reset, "
+                      << "TrimInto zero-realloc cap=" << capBefore
+                      << ", scratch reuse mapPoly=" << capMapA << "/clip=" << capClip
+                      << "/trim=" << capTrim << ", OverlayFrame vtx=" << archVtx
+                      << ", PNG=/tmp/arch_verify.png)\n";
+        }
+
+        // 30. Visual & Ergonomic Polish Pass #3 Verification:
+        //   (a) CompassLabelClearanceAlpha smoothstep ducking behind active stop badge
+        //   (b) Minimap micro-label exclusion zones (player + North + Scale Bar) + zero-alloc scratch
+        //   (c) Circular bezel telemetry micro-plates (+3deg / TIP! / 5.4km) strictly in-bounds across 4 corners
+        //   (d) Render visual proof PNG (/tmp/polish_iter3.png) with E ducked behind [1] & 2-seg crate bar
+        {
+            // 30a. Pure CompassLabelClearanceAlpha unit checks
+            assert(CompassLabelClearanceAlpha(960.0f, 960.0f, 14.0f, 28.0f) == 0.0f);
+            assert(CompassLabelClearanceAlpha(973.5f, 960.0f, 14.0f, 28.0f) == 0.0f);
+            const float midA = CompassLabelClearanceAlpha(981.0f, 960.0f, 14.0f, 28.0f);
+            assert(std::fabs(midA - 0.5f) < 1e-4f);
+            assert(CompassLabelClearanceAlpha(988.0f, 960.0f, 14.0f, 28.0f) == 1.0f);
+            assert(CompassLabelClearanceAlpha(960.0f, std::numeric_limits<float>::quiet_NaN()) ==
+                   1.0f);
+
+            // 30b + 30c. Live HUD render with East-aligned stop (cardinal E directly behind [1])
+            const RoadPathResult p3Leg =
+                pedro.roadGrid->FindPath(-365.0f, -111.0f, 324.8f, -175.1f);
+            assert(p3Leg.valid && p3Leg.points.size() >= 10);
+
+            Config p3Cfg = hudCfg;
+            p3Cfg.minimapEnabled = true;
+            p3Cfg.circularMinimap = true;
+            p3Cfg.showBreadcrumbs = true;
+            p3Cfg.showInstruments = true;
+            p3Cfg.showMinimapLabels = true;
+            p3Cfg.minimapCorner = 0;
+            p3Cfg.zoomMeters = 230.0f;
+            p3Cfg.rotateWithPlayer = true;
+
+            MapLogistics p3Logi = hudLogi;
+            p3Logi.tracked.hasTracked = true;
+            p3Logi.tracked.onCurrentMap = true;
+            p3Logi.tracked.title = "Pipe Repair Supply";
+            p3Logi.tracked.capacityKnown = true;
+            p3Logi.tracked.capacitySlots = 4;
+            p3Logi.tracked.truckCapacitySlots = 2;
+            p3Logi.tracked.trailerCapacitySlots = 2;
+            p3Logi.tracked.trailerAttached = true;
+            p3Logi.tracked.occupiedSlots = 2;
+            p3Logi.tracked.cargoRows.clear();
+            {
+                TrackedCargoRow r1;
+                r1.kind = TrackedRowKind::Cargo;
+                r1.cargoId = "CargoMetalBeams";
+                r1.cargoName = "Metal Beams";
+                r1.aim = 2;
+                r1.cur = 0;
+                r1.onTruckPacked = 1;
+                p3Logi.tracked.cargoRows.push_back(r1);
+            }
+            p3Logi.route.active = true;
+            p3Logi.route.autoSuggested = false;
+            p3Logi.route.activeStopIndex = 0;
+            p3Logi.route.stops.clear();
+            {
+                RouteStop s0;
+                s0.stepNumber = 1;
+                s0.kind = RouteStopKind::Dropoff;
+                s0.zoneId = "US_02_04_FACTORY";
+                s0.zoneName = "Service Hub";
+                s0.x = 324.8f;
+                s0.z = -175.1f;
+                s0.roadRouted = true;
+                s0.distFromPlayer = p3Leg.roadMeters;
+                s0.relAngleFromPlayer = 0.0f;  // dead ahead -> aligns straight onto cardinal E
+                s0.legPoints = p3Leg.points;
+                RouteStopItem it0;
+                it0.cargoId = "CargoMetalBeams";
+                it0.cargoName = "Metal Beams";
+                it0.count = 2;
+                s0.items.push_back(it0);
+                p3Logi.route.stops.push_back(s0);
+            }
+
+            SaveState p3Save = msSave;
+            p3Save.slotIndex = 130;
+            p3Save.carriedCargos.clear();
+            p3Save.carriedCargos["CargoMetalBeams"] =
+                CarriedCargo{"CargoMetalBeams", 1, 0, 0.0f};
+            p3Save.totalCarriedUnits = 1;
+            p3Save.worldCargoPositionsValid = true;
+            p3Save.worldCargoPositions.clear();
+
+            GameState p3Gs = hudGs;
+            p3Gs.valid = true;
+            p3Gs.fuelValid = true;
+            p3Gs.fuelCur = 225.0f;
+            p3Gs.fuelMax = 300.0f;
+            p3Gs.fuelRangeKm = 5.4f;
+            p3Gs.position = Vec3{p3Leg.points[5].x, 0.0f, p3Leg.points[5].z};
+            p3Gs.forward = Vec3{1.0f, 0.0f, 0.0f};  // Facing exact East so E aligns dead center
+            p3Gs.speedKmh = 23.0f;
+            p3Gs.rollDeg = 3.0f;
+
+            HudRuntimeState p3State;
+            OverlayFeedback p3Fb;
+            auto makeP3Frame = [&](const Config& c, const GameState& g) -> OverlayFrame {
+                OverlayFrame f;
+                f.gs = &g;
+                f.save = &p3Save;
+                f.cfg = &c;
+                f.level = &pedro;
+                f.mapTex = kMapId;
+                f.strings = &strings;
+                f.fonts = &uiFonts;
+                f.planner = &hudPlan;
+                f.feedback = &p3Fb;
+                f.worldVehicles = &worldVehicles["level_us_02_04_new"];
+                f.precomputedLogi = &p3Logi;
+                f.state = &p3State;
+                return f;
+            };
+
+            // Verify 4-corner circular bezel micro-plates (+3deg and +28deg TIP!) stay strictly in-bounds
+            GameState p3TipGs = p3Gs;
+            p3TipGs.rollDeg = 28.0f;
+            p3TipGs.rollRateDegPerSec = 18.0f;
+            for (int corner = 0; corner < 4; ++corner) {
+                Config cc = p3Cfg;
+                cc.minimapCorner = corner;
+                for (const GameState& gg : {p3Gs, p3TipGs}) {
+                    ImGui::NewFrame();
+                    DrawOverlay(makeP3Frame(cc, gg));
+                    ImGui::Render();
+                    const ImDrawData* dd = ImGui::GetDrawData();
+                    for (int li = 0; li < dd->CmdListsCount; ++li) {
+                        const ImDrawList* cl = dd->CmdLists[li];
+                        for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                            const ImVec2& p = cl->VtxBuffer[vi].pos;
+                            assert(std::isfinite(p.x) && std::isfinite(p.y));
+                            assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f &&
+                                   p.y <= 1081.0f);
+                        }
+                    }
+                }
+            }
+
+            // Fresh state for visual proof render + placedLabels scratch reuse check
+            p3State.Reset();
+            for (size_t i = 0; i <= 5; ++i) {
+                p3Gs.position = Vec3{p3Leg.points[i].x, 0.0f, p3Leg.points[i].z};
+                p3Gs.speedKmh = (i == 3) ? 5.6f : 23.0f;
+                p3Gs.rollDeg = (i == 4) ? 18.0f : 3.0f;
+                ImGui::NewFrame();
+                DrawOverlay(makeP3Frame(p3Cfg, p3Gs));
+                ImGui::Render();
+            }
+            p3Gs.rollDeg = 3.0f;
+            p3Gs.speedKmh = 23.0f;
+            ImGui::NewFrame();
+            DrawOverlay(makeP3Frame(p3Cfg, p3Gs));
+            ImGui::Render();
+            // Player + North + Scale Bar pre-seeded into placedLabels (>=3) and zero-realloc steady state
+            assert(p3State.scratch.placedLabels.size() >= 3);
+            const size_t capLabels = p3State.scratch.placedLabels.capacity();
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            ImDrawList* bgP3 = ImGui::GetBackgroundDrawList();
+            bgP3->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                          IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                          IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            DrawOverlay(makeP3Frame(p3Cfg, p3Gs));
+            ImGui::Render();
+            assert(p3State.scratch.placedLabels.capacity() == capLabels);
+
+            const ImDrawData* p3Dd = ImGui::GetDrawData();
+            int p3Vtx = 0;
+            for (int li = 0; li < p3Dd->CmdListsCount; ++li) {
+                p3Vtx += p3Dd->CmdLists[li]->VtxBuffer.Size;
+            }
+            ImageRGBA p3Img{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(p3Dd, p3Img, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/polish_iter3.png", p3Img.w, p3Img.h, 4, p3Img.px.data(),
+                                  p3Img.w * 4) != 0);
+
+            std::cout << "[PASS] C++20 Polish Pass #3 verified ("
+                      << "CompassClearance mid=" << midA
+                      << ", placedLabels=" << p3State.scratch.placedLabels.size()
+                      << "/cap=" << capLabels
+                      << ", 4-corner bezel plates ok, vtx=" << p3Vtx
+                      << ", PNG=/tmp/polish_iter3.png)\n";
+        }
+
+        // 31. Structured 4-Tier Minimap Icon Taxonomy, Zoom-Stable Scale & Pass-By Clarity:
+        //   (a) ClassifyZoneIcon priority & hybrid zone disambiguation (Service > Logistics > Ambient)
+        //   (b) Zoom-stable MinimapIconRadiusPx (invariant across zoom/distance) & outer-rim edge fade
+        //   (c) FormatPassByLandmarkLabel deduplication
+        //   (d) Full landmark showcase render (/tmp/minimap_icons_verify.png) with all 8 pictorial badges
+        {
+            // 31a. Category & hybrid-zone priority tests
+            auto mkZone = [](const std::string& id, const std::string& lbl, float x, float z,
+                             std::vector<std::string> types, bool hasLoads = false,
+                             bool hasCrafts = false) {
+                Zone zn;
+                zn.name = id;
+                zn.label = lbl;
+                zn.x = x;
+                zn.z = z;
+                zn.types = std::move(types);
+                zn.typeMask = ComputeZoneTypeMask(zn.types);
+                if (hasLoads) zn.loads.push_back(ZoneCargo{"CargoWoodenPlanks", -1});
+                if (hasCrafts) {
+                    CraftRecipe cr;
+                    cr.output = "CargoCabin";
+                    zn.crafts.push_back(cr);
+                }
+                return zn;
+            };
+
+            const Zone zFuelHybrid = mkZone("Z_FUEL", "North Station", 85.0f, -55.0f,
+                                            {"dropoff", "fuel"});
+            const Zone zGarage = mkZone("Z_GARAGE", "Pedro Garage", -95.0f, -60.0f, {"garage"});
+            const Zone zTrailer = mkZone("Z_TRAILER", "Trailer Store", -115.0f, 30.0f, {"trailer"});
+            const Zone zGateway = mkZone("Z_GW", "Tunnel to White Valley", 125.0f, 45.0f,
+                                         {"gateway"});
+            const Zone zWarehouse = mkZone("Z_WH", "Timber Depot", 70.0f, 75.0f, {"pickup"}, true);
+            const Zone zCraft = mkZone("Z_CRAFT", "Cabin Factory", -45.0f, 105.0f, {"pickup"}, false,
+                                       true);
+            const Zone zTower = mkZone("Z_WT", "Ridge Watchtower", -15.0f, -110.0f, {"watchpoint"});
+            const Zone zUpgrade = mkZone("Z_UPG", "AWD Upgrade", 35.0f, -115.0f, {"upgrade"});
+            const Zone zDropAmb = mkZone("Z_AMB1", "Mud Site", 50.0f, 15.0f, {"dropoff"});
+            const Zone zObjAmb = mkZone("Z_AMB2", "Check Point", -50.0f, -15.0f, {"objective"});
+
+            Config allOnCfg = hudCfg;
+            allOnCfg.showGateway = true;
+
+            const ClassifiedZoneIcon cFuel = ClassifyZoneIcon(zFuelHybrid, allOnCfg);
+            assert(cFuel.visible && cFuel.category == MinimapIconCategory::Service &&
+                   cFuel.glyph == MinimapZoneGlyph::Fuel);
+            const ClassifiedZoneIcon cGarage = ClassifyZoneIcon(zGarage, allOnCfg);
+            assert(cGarage.visible && cGarage.category == MinimapIconCategory::Service &&
+                   cGarage.glyph == MinimapZoneGlyph::Garage);
+            const ClassifiedZoneIcon cTrl = ClassifyZoneIcon(zTrailer, allOnCfg);
+            assert(cTrl.visible && cTrl.category == MinimapIconCategory::Service &&
+                   cTrl.glyph == MinimapZoneGlyph::TrailerStore);
+            const ClassifiedZoneIcon cGw = ClassifyZoneIcon(zGateway, allOnCfg);
+            assert(cGw.visible && cGw.category == MinimapIconCategory::Service &&
+                   cGw.glyph == MinimapZoneGlyph::Gateway);
+            // Respects Config::showGateway=false toggle cleanly
+            assert(!ClassifyZoneIcon(zGateway, hudCfg).visible);
+            const ClassifiedZoneIcon cWh = ClassifyZoneIcon(zWarehouse, allOnCfg);
+            assert(cWh.visible && cWh.category == MinimapIconCategory::Logistics &&
+                   cWh.glyph == MinimapZoneGlyph::Warehouse);
+            const ClassifiedZoneIcon cCraft = ClassifyZoneIcon(zCraft, allOnCfg);
+            assert(cCraft.visible && cCraft.category == MinimapIconCategory::Logistics &&
+                   cCraft.glyph == MinimapZoneGlyph::CraftYard);
+            const ClassifiedZoneIcon cWt = ClassifyZoneIcon(zTower, allOnCfg);
+            assert(cWt.visible && cWt.category == MinimapIconCategory::Logistics &&
+                   cWt.glyph == MinimapZoneGlyph::Watchtower);
+            const ClassifiedZoneIcon cUpg = ClassifyZoneIcon(zUpgrade, allOnCfg);
+            assert(cUpg.visible && cUpg.category == MinimapIconCategory::Logistics &&
+                   cUpg.glyph == MinimapZoneGlyph::Upgrade);
+            const ClassifiedZoneIcon cAmb = ClassifyZoneIcon(zDropAmb, allOnCfg);
+            assert(cAmb.visible && cAmb.category == MinimapIconCategory::Ambient &&
+                   cAmb.glyph == MinimapZoneGlyph::Dropoff);
+
+            // 31b. Zoom-stable radii & strict visual hierarchy
+            const float rAmb0 = MinimapIconRadiusPx(MinimapIconCategory::Ambient, 0, 1.0f);
+            const float rLog0 = MinimapIconRadiusPx(MinimapIconCategory::Logistics, 0, 1.0f);
+            const float rSrv0 = MinimapIconRadiusPx(MinimapIconCategory::Service, 0, 1.0f);
+            const float rMis0 = MinimapIconRadiusPx(MinimapIconCategory::Mission, 0, 1.0f);
+            const float rAct0 = MinimapIconRadiusPx(MinimapIconCategory::ActiveNav, 0, 1.0f);
+            assert(rAmb0 < rLog0 && rLog0 < rSrv0 && rSrv0 < rAct0 && rMis0 < rAct0);
+            // Cruising (0) and Regional (1) keep identical pixel radii -> zero zoom wobble!
+            assert(MinimapIconRadiusPx(MinimapIconCategory::Service, 1, 1.0f) == rSrv0);
+            assert(MinimapIconRadiusPx(MinimapIconCategory::Logistics, 1, 1.0f) == rLog0);
+            assert(MinimapIconRadiusPx(MinimapIconCategory::ActiveNav, 1, 1.0f) == rAct0);
+            // Outer-rim edge fade only triggers beyond 82% of minimap radius
+            assert(MinimapRimEdgeAlpha(100.0f, 200.0f, false) == 1.0f);
+            assert(MinimapRimEdgeAlpha(160.0f, 200.0f, false) == 1.0f);
+            assert(MinimapRimEdgeAlpha(196.0f, 200.0f, false) < 0.75f);
+
+            // 31c. Pass-by landmark label deduplication
+            assert(FormatPassByLandmarkLabel("Fuel", "North Station") == "Fuel · North Station");
+            assert(FormatPassByLandmarkLabel("Fuel", "Gas Station") == "Gas Station");
+            assert(FormatPassByLandmarkLabel("Warehouse", "Timber Warehouse") ==
+                   "Timber Warehouse");
+            assert(FormatPassByLandmarkLabel("Gateway", "Tunnel to White Valley") ==
+                   "Tunnel to White Valley");
+            assert(FormatPassByLandmarkLabel("Trailers", "Trailer Store") == "Trailer Store");
+
+            // 31d. Visual Landmark Showcase Render (all 8 pictorial badges + ambient + active stop)
+            LevelInfo iconShowcase = pedro;
+            iconShowcase.id = "level_icon_showcase";
+            iconShowcase.zones = {zDropAmb, zObjAmb, zWarehouse, zCraft, zTower,
+                                  zUpgrade, zFuelHybrid, zGarage, zTrailer, zGateway};
+            iconShowcase.zoneIndex.clear();
+            for (size_t i = 0; i < iconShowcase.zones.size(); ++i) {
+                iconShowcase.zoneIndex[iconShowcase.zones[i].name] = i;
+            }
+
+            GameState iconGs = hudGs;
+            iconGs.valid = true;
+            iconGs.levelId = iconShowcase.id;
+            iconGs.position = Vec3{0.0f, 0.0f, 0.0f};
+            iconGs.forward = Vec3{0.0f, 0.0f, -1.0f};  // Facing North so map is intuitive
+            iconGs.speedKmh = 18.0f;
+            iconGs.rollDeg = 2.0f;
+            iconGs.fuelValid = true;
+            iconGs.fuelCur = 220.0f;
+            iconGs.fuelMax = 300.0f;
+            iconGs.fuelRangeKm = 5.4f;
+
+            MapLogistics iconLogi;
+            iconLogi.tracked.hasTracked = true;
+            iconLogi.tracked.onCurrentMap = true;
+            iconLogi.tracked.title = "Landmark Clarity Check";
+            iconLogi.tracked.capacityKnown = true;
+            iconLogi.tracked.capacitySlots = 4;
+            iconLogi.tracked.truckCapacitySlots = 2;
+            iconLogi.tracked.trailerCapacitySlots = 2;
+            iconLogi.tracked.trailerAttached = true;
+            iconLogi.tracked.occupiedSlots = 2;
+            iconLogi.route.active = true;
+            iconLogi.route.activeStopIndex = 0;
+            {
+                RouteStop s1;
+                s1.stepNumber = 1;
+                s1.kind = RouteStopKind::Pickup;
+                s1.zoneId = "Z_STOP1";
+                s1.zoneName = "Sawmill";
+                s1.x = 0.0f;
+                s1.z = -145.0f;
+                s1.distFromPlayer = 145.0f;
+                s1.relAngleFromPlayer = 0.0f;
+                iconLogi.route.stops.push_back(s1);
+            }
+
+            Config iconCfg = allOnCfg;
+            iconCfg.minimapEnabled = true;
+            iconCfg.circularMinimap = true;
+            iconCfg.rotateWithPlayer = false;  // North-up for crystal-clear visual inspection
+            iconCfg.zoomMeters = 200.0f;
+            iconCfg.minimapZoomStep = 0;
+            iconCfg.minimapSize = 310.0f;
+            iconCfg.showMinimapLabels = true;
+            iconCfg.showInstruments = true;
+
+            HudRuntimeState iconState;
+            OverlayFeedback iconFb;
+            OverlayFrame iconFrame;
+            iconFrame.gs = &iconGs;
+            iconFrame.save = &msSave;
+            iconFrame.cfg = &iconCfg;
+            iconFrame.level = &iconShowcase;
+            iconFrame.mapTex = kMapId;
+            iconFrame.strings = &strings;
+            iconFrame.fonts = &uiFonts;
+            iconFrame.planner = &hudPlan;
+            iconFrame.feedback = &iconFb;
+            iconFrame.precomputedLogi = &iconLogi;
+            iconFrame.state = &iconState;
+
+            // Warm up and verify visibleZones scratch buffer stability (zero steady-state reallocs)
+            ImGui::NewFrame();
+            DrawOverlay(iconFrame);
+            ImGui::Render();
+            assert(iconState.scratch.visibleZones.size() == 10);
+            const size_t capZones = iconState.scratch.visibleZones.capacity();
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            ImDrawList* bgIcon = ImGui::GetBackgroundDrawList();
+            bgIcon->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                            IM_COL32(28, 36, 46, 255), IM_COL32(24, 32, 42, 255),
+                                            IM_COL32(42, 46, 44, 255), IM_COL32(36, 40, 38, 255));
+            DrawOverlay(iconFrame);
+            ImGui::Render();
+            assert(iconState.scratch.visibleZones.capacity() == capZones);
+
+            const ImDrawData* iconDd = ImGui::GetDrawData();
+            int iconVtx = 0;
+            for (int li = 0; li < iconDd->CmdListsCount; ++li) {
+                const ImDrawList* cl = iconDd->CmdLists[li];
+                iconVtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+            ImageRGBA iconImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(iconDd, iconImg, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/minimap_icons_verify.png", iconImg.w, iconImg.h, 4,
+                                  iconImg.px.data(), iconImg.w * 4) != 0);
+
+            std::cout << "[PASS] C++20 Structured Minimap Icons verified ("
+                      << "4-tier z-order, zoom-stable radii=" << rAmb0 << "/" << rLog0 << "/"
+                      << rSrv0 << "/" << rAct0 << "px, visZones="
+                      << iconState.scratch.visibleZones.size() << "/cap=" << capZones
+                      << ", vtx=" << iconVtx << ", PNG=/tmp/minimap_icons_verify.png)\n";
+        }
+
+        // --- 32. General UX Polish: F12 Pagination Fix, Legend & Keys Tab, Key Formatting & Toasts ---
+        {
+            // 32a. Pure FormatVirtualKeyName unit tests
+            assert(FormatVirtualKeyName(0x70) == "F1");
+            assert(FormatVirtualKeyName(0x71) == "F2");
+            assert(FormatVirtualKeyName(0x7B) == "F12");
+            assert(FormatVirtualKeyName('0') == "0");
+            assert(FormatVirtualKeyName('A') == "A");
+            assert(FormatVirtualKeyName(0x2D) == "INS");
+            assert(FormatVirtualKeyName(0x21) == "PGUP");
+            assert(FormatVirtualKeyName(0x22) == "PGDN");
+            assert(FormatVirtualKeyName(0x1B) == "ESC");
+            assert(FormatVirtualKeyName(0xBB) == "+");
+            assert(FormatVirtualKeyName(0xBD) == "-");
+            assert(FormatVirtualKeyName(0xDB) == "[");
+            assert(FormatVirtualKeyName(0xDD) == "]");
+            assert(FormatVirtualKeyName(0xBF) == "/");
+            assert(FormatVirtualKeyName(0) == "UNBOUND");
+            assert(FormatVirtualKeyName(0x99) == "0x99");
+
+            // 32b. Pure EvaluateToastVisual & ClampBoardPage unit tests
+            const ToastVisual tvZero = EvaluateToastVisual(0.0f, 2.4f);
+            assert(tvZero.alpha == 0.0f);
+            const ToastVisual tvEnter = EvaluateToastVisual(2.35f, 2.4f);
+            assert(tvEnter.alpha > 0.4f && tvEnter.alpha < 0.99f && tvEnter.offsetY < 0.0f);
+            const ToastVisual tvHold = EvaluateToastVisual(1.5f, 2.4f);
+            assert(tvHold.alpha == 1.0f && std::fabs(tvHold.offsetY) < 0.01f);
+            const ToastVisual tvExit = EvaluateToastVisual(0.25f, 2.4f);
+            assert(tvExit.alpha > 0.45f && tvExit.alpha < 0.55f && std::fabs(tvExit.offsetY) < 0.01f);
+            assert(ClampBoardPage(-2, 5) == 0);
+            assert(ClampBoardPage(2, 5) == 2);
+            assert(ClampBoardPage(99, 5) == 4);
+            assert(ClampBoardPage(3, 1) == 0);
+
+            // 32c. Verify F12 Dispatch Board pagination populates feedback.maxBoardPage > 0 on multi-page
+            //      missions AND resets to 0 when closed!
+            MapLogistics multiPageLogi;
+            for (int mi = 0; mi < 26; ++mi) {
+                MissionBoardEntry me;
+                me.questId = "TEST_M_" + std::to_string(mi);
+                me.title = "Contract Haul #" + std::to_string(mi + 1);
+                me.lifecycle = MissionLifecycle::ContractReady;
+                me.nearestDistMeters = 150.0f + static_cast<float>(mi) * 45.0f;
+                me.progressSummary = "Metal Beams x2";
+                me.rewardMoney = 3500;
+                multiPageLogi.progression.missions.push_back(me);
+            }
+            multiPageLogi.watchpointsDone = 3;
+            multiPageLogi.watchpointsTotal = 5;
+            multiPageLogi.upgradesDone = 2;
+            multiPageLogi.upgradesTotal = 4;
+            multiPageLogi.tasksDone = 7;
+            multiPageLogi.tasksTotal = 18;
+
+            Config boardCfg = hudCfg;
+            boardCfg.showLogisticsBoard = true;
+            boardCfg.boardTab = 1;  // Missions tab -> 26 items spans multiple pages
+
+            HudRuntimeState boardState;
+            boardState.milestones.session.missionsCompleted = 2;
+            boardState.milestones.session.cargoUnitsDelivered = 6;
+            boardState.milestones.session.distanceDrivenMeters = 3420.0f;
+
+            RoutePlannerState boardPlan = hudPlan;
+            boardPlan.autoBundle = true;
+            boardPlan.slotBudgetManual = true;
+            boardPlan.slotBudget = 6;
+
+            OverlayFeedback boardFb;
+            OverlayFrame boardFrame;
+            boardFrame.gs = &hudGs;
+            boardFrame.save = &msSave;
+            boardFrame.cfg = &boardCfg;
+            boardFrame.level = &pedro;
+            boardFrame.mapTex = kMapId;
+            boardFrame.strings = &strings;
+            boardFrame.fonts = &uiFonts;
+            boardFrame.planner = &boardPlan;
+            boardFrame.feedback = &boardFb;
+            boardFrame.precomputedLogi = &multiPageLogi;
+            boardFrame.boardPage = 1;
+            boardFrame.state = &boardState;
+
+            io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+            ImGui::NewFrame();
+            DrawOverlay(boardFrame);
+            ImGui::Render();
+            assert(boardFb.maxBoardPage >= 1);  // Pagination bug fixed!
+
+            // Closing the board resets feedback.maxBoardPage cleanly back to 0
+            boardCfg.showLogisticsBoard = false;
+            ImGui::NewFrame();
+            DrawOverlay(boardFrame);
+            ImGui::Render();
+            assert(boardFb.maxBoardPage == 0);
+
+            // 32d. Render Tab 3 (LEGEND & KEYS) + long bounded toast pill and rasterize for visual review
+            boardCfg.showLogisticsBoard = true;
+            boardCfg.boardTab = 3;
+            UiToast longToast;
+            longToast.text =
+                "Board: Legend & Keys · Live custom bindings & zoom-stable minimap badges";
+            longToast.remainingSec = 1.6f;
+            longToast.totalDurationSec = 2.4f;
+            longToast.accent = IM_COL32(64, 198, 255, 255);
+            boardFrame.toast = &longToast;
+
+            ImGui::NewFrame();
+            ImDrawList* bgLeg = ImGui::GetBackgroundDrawList();
+            bgLeg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(1920, 1080),
+                                           IM_COL32(34, 42, 54, 255), IM_COL32(26, 34, 44, 255),
+                                           IM_COL32(52, 56, 54, 255), IM_COL32(44, 48, 46, 255));
+            DrawOverlay(boardFrame);
+            ImGui::Render();
+            assert(boardFb.maxBoardPage == 0);
+
+            const ImDrawData* legDd = ImGui::GetDrawData();
+            int legVtx = 0;
+            for (int li = 0; li < legDd->CmdListsCount; ++li) {
+                const ImDrawList* cl = legDd->CmdLists[li];
+                legVtx += cl->VtxBuffer.Size;
+                for (int vi = 0; vi < cl->VtxBuffer.Size; ++vi) {
+                    const ImVec2& p = cl->VtxBuffer[vi].pos;
+                    assert(std::isfinite(p.x) && std::isfinite(p.y));
+                    assert(p.x >= -1.0f && p.x <= 1921.0f && p.y >= -1.0f && p.y <= 1081.0f);
+                }
+            }
+            assert(legVtx > 800);
+            ImageRGBA legImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+            Rasterize(legDd, legImg, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+            assert(stbi_write_png("/tmp/board_legend_verify.png", legImg.w, legImg.h, 4,
+                                  legImg.px.data(), legImg.w * 4) != 0);
+
+            std::cout << "[PASS] C++20 UX Polish (F12 Pagination Fix maxPage=" << 1
+                      << "+, Legend & Keys Tab vtx=" << legVtx
+                      << ", FormatVirtualKeyName, EvaluateToastVisual, "
+                         "PNG=/tmp/board_legend_verify.png) verified\n";
+        }
     }
 
     ImGui::DestroyContext();

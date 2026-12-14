@@ -72,9 +72,11 @@ void FlushConfigIfDue() {
     g_configAutoSaver.MarkFlushed();
 }
 
-void PushToast(const std::string& msg, ImU32 accent = IM_COL32(64, 198, 255, 255)) {
+void PushToast(const std::string& msg, ImU32 accent = IM_COL32(64, 198, 255, 255),
+               float durationSec = 2.4f) {
     g_toast.text = msg;
-    g_toast.remainingSec = 2.4f;
+    g_toast.remainingSec = durationSec;
+    g_toast.totalDurationSec = durationSec;
     g_toast.accent = accent;
 }
 std::string g_lastCapturedLevel;
@@ -83,6 +85,7 @@ std::chrono::steady_clock::time_point g_validSince{};
 bool g_haveValidSince = false;
 bool g_initialDataReady = false;
 int g_boardPage = 0;
+HudRuntimeState g_hudState;
 
 // Hotkeys and the winch assist must only act while the game owns the
 // foreground window: GetAsyncKeyState is global, so otherwise typing "x" in
@@ -297,36 +300,56 @@ void HandleHotkeys() {
     if (Pressed(g_config.hotkeyToggleMinimap)) {
         g_config.minimapEnabled = !g_config.minimapEnabled;
         MarkConfigDirty();
+        PushToast(g_config.minimapEnabled ? "Minimap ON" : "Minimap OFF",
+                  g_config.minimapEnabled ? IM_COL32(64, 198, 255, 255)
+                                          : IM_COL32(190, 200, 214, 255));
         Log("hotkey: minimap %s", g_config.minimapEnabled ? "on" : "off");
     }
     if (Pressed(g_config.hotkeyToggleStatus)) {
         g_config.showStatus = !g_config.showStatus;
         MarkConfigDirty();
+        PushToast(g_config.showStatus ? "Compass Tape ON" : "Compass Tape OFF",
+                  g_config.showStatus ? IM_COL32(64, 198, 255, 255)
+                                      : IM_COL32(190, 200, 214, 255));
     }
     if (Pressed(g_config.hotkeyToggleQuest)) {
         g_config.showQuestPanel = !g_config.showQuestPanel;
         MarkConfigDirty();
+        PushToast(g_config.showQuestPanel ? "Co-Driver & Cargo HUD ON"
+                                          : "Co-Driver & Cargo HUD OFF",
+                  g_config.showQuestPanel ? IM_COL32(64, 198, 255, 255)
+                                          : IM_COL32(190, 200, 214, 255));
     }
     if (Pressed(g_config.hotkeyToggleNearby)) {
         g_config.showNearbyNeeds = !g_config.showNearbyNeeds;
         MarkConfigDirty();
+        PushToast(g_config.showNearbyNeeds ? "Stopped Dispatch Drawer ON"
+                                           : "Stopped Dispatch Drawer OFF",
+                  g_config.showNearbyNeeds ? IM_COL32(64, 198, 255, 255)
+                                           : IM_COL32(190, 200, 214, 255));
     }
     if (Pressed(g_config.hotkeyToggleBoard)) {
         g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
         g_boardPage = 0;
     }
     if (g_config.showLogisticsBoard) {
-        static constexpr const char* kBoardTabNames[3] = {
-            "Cargo Manifest", "Mission Progression", "World Vehicles"};
+        if (Pressed(VK_ESCAPE)) {
+            g_config.showLogisticsBoard = false;
+            g_boardPage = 0;
+        }
+    }
+    if (g_config.showLogisticsBoard) {
+        static constexpr const char* kBoardTabNames[4] = {
+            "Cargo Grid", "Mission Progression", "World Fleet", "Legend & Keys"};
         if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
-            g_config.boardTab = (g_config.boardTab + 1) % 3;
+            g_config.boardTab = (g_config.boardTab + 1) % 4;
             g_boardPage = 0;
             MarkConfigDirty();
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
             Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
         }
         if (Pressed(g_config.hotkeyBoardPrevTab)) {
-            g_config.boardTab = (g_config.boardTab + 2) % 3;
+            g_config.boardTab = (g_config.boardTab + 3) % 4;
             g_boardPage = 0;
             MarkConfigDirty();
             PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
@@ -364,12 +387,15 @@ void HandleHotkeys() {
     if (Pressed(g_config.hotkeyToggleHud)) {
         g_config.showMinimapHud = !g_config.showMinimapHud;
         MarkConfigDirty();
+        PushToast(g_config.showMinimapHud ? "Minimap Telemetry ON" : "Minimap Telemetry OFF",
+                  g_config.showMinimapHud ? IM_COL32(64, 198, 255, 255)
+                                          : IM_COL32(190, 200, 214, 255));
     }
     if (Pressed(g_config.hotkeyCycleZoom)) {
         g_config.minimapZoomStep = (g_config.minimapZoomStep + 1) % 3;
         MarkConfigDirty();
         static constexpr const char* kZoomNames[3] = {
-            "Cruising", "Regional (520m)", "Full-Map Tactical"};
+            "Cruising (Auto)", "Regional (520m)", "Full-Map Tactical"};
         PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
         Log("hotkey: minimap zoom step=%d (%s)", g_config.minimapZoomStep,
             kZoomNames[g_config.minimapZoomStep]);
@@ -379,22 +405,30 @@ void HandleHotkeys() {
             --g_config.minimapZoomStep;
             MarkConfigDirty();
             static constexpr const char* kZoomNames[3] = {
-                "Cruising", "Regional (520m)", "Full-Map Tactical"};
+                "Cruising (Auto)", "Regional (520m)", "Full-Map Tactical"};
             PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
         } else {
             g_config.zoomMeters = std::clamp(g_config.zoomMeters * 0.8f, 40.0f, 1200.0f);
             MarkConfigDirty();
+            const int zm = static_cast<int>(std::lround(g_config.zoomMeters));
+            PushToast("Minimap Zoom: " + std::to_string(zm) + "m (manual · " +
+                          FormatVirtualKeyName(g_config.hotkeyCycleZoom) + " auto)",
+                      IM_COL32(64, 198, 255, 255), 1.8f);
         }
     }
     if (Pressed(g_config.hotkeyZoomOut) || Pressed(VK_SUBTRACT)) {
         if (g_config.minimapZoomStep == 0 && g_config.zoomMeters < 420.0f) {
             g_config.zoomMeters = std::clamp(g_config.zoomMeters * 1.25f, 40.0f, 1200.0f);
             MarkConfigDirty();
+            const int zm = static_cast<int>(std::lround(g_config.zoomMeters));
+            PushToast("Minimap Zoom: " + std::to_string(zm) + "m (manual · " +
+                          FormatVirtualKeyName(g_config.hotkeyCycleZoom) + " auto)",
+                      IM_COL32(64, 198, 255, 255), 1.8f);
         } else if (g_config.minimapZoomStep < 2) {
             ++g_config.minimapZoomStep;
             MarkConfigDirty();
             static constexpr const char* kZoomNames[3] = {
-                "Cruising", "Regional (520m)", "Full-Map Tactical"};
+                "Cruising (Auto)", "Regional (520m)", "Full-Map Tactical"};
             PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
         }
     }
@@ -408,6 +442,7 @@ void HandleHotkeys() {
         g_frameLogiGen = 0;
         g_lockedPlanApplied = false;
         g_minimalSaveRev = ~0ULL;
+        PushToast("Config reloaded · VXNQRQoL.ini", IM_COL32(46, 213, 125, 255));
         Log("hotkey: config reloaded");
     }
     static auto lastWinch = std::chrono::steady_clock::now() - std::chrono::seconds(10);
@@ -444,6 +479,7 @@ void HandleHotkeys() {
     if (Pressed(g_config.hotkeyCapture)) {
         g_capturePending = true;
         g_captureLevel.clear();
+        PushToast("Captured -> VXNQRQoL-capture.png", IM_COL32(64, 198, 255, 255));
     }
     if (Pressed(g_config.hotkeyDump)) {
         GameState gs;
@@ -654,10 +690,25 @@ void DrawFrame() {
         g_data.hudAtlasSrv()
             ? static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_data.hudAtlasSrv()))
             : 0;
-    DrawOverlay(gs, save, g_config, level, mapTex, g_data.strings(), g_fonts, g_data.siblings(),
-                &g_routePlanner, &g_overlayFeedback,
-                g_toast.remainingSec > 0.0f ? &g_toast : nullptr, worldVehicles, frameLogiPtr,
-                g_boardPage, g_blurTex, hudAtlasTex);
+    OverlayFrame frame;
+    frame.gs = &gs;
+    frame.save = &save;
+    frame.cfg = &g_config;
+    frame.level = level;
+    frame.mapTex = mapTex;
+    frame.strings = &g_data.strings();
+    frame.fonts = &g_fonts;
+    frame.siblings = &g_data.siblings();
+    frame.planner = &g_routePlanner;
+    frame.feedback = &g_overlayFeedback;
+    frame.toast = g_toast.remainingSec > 0.0f ? &g_toast : nullptr;
+    frame.worldVehicles = worldVehicles;
+    frame.precomputedLogi = frameLogiPtr;
+    frame.boardPage = g_boardPage;
+    frame.blurTex = g_blurTex;
+    frame.hudAtlasTex = hudAtlasTex;
+    frame.state = &g_hudState;
+    DrawOverlay(frame);
 }
 
 void CreateRenderTarget() {
@@ -681,6 +732,7 @@ void ShutdownImGui() {
     g_data.SetDevice(nullptr);
     g_frameLogiGen = 0;
     g_frameLogiLevel.clear();
+    g_hudState.Reset();
     if (g_imguiReady) {
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
