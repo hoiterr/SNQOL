@@ -858,10 +858,12 @@ int main(int argc, char** argv) {
         assert(pickupIdx >= 0);
         assert(dropIdx > pickupIdx);
         const RouteStop& pk = cross.route.stops[static_cast<size_t>(pickupIdx)];
-        const Zone* gw = winter.FindZone(pk.zoneId);
+        assert(pk.isGateway);
+        assert(pk.zoneId.rfind("__gw_", 0) == 0);
+        const Zone* gw = winter.FindZone(pk.zoneId.substr(5));
         assert(gw != nullptr);
         assert(gw->gatewayToMap == "level_us_01_01");
-        assert(pk.headline.find("PICK UP") != std::string::npos);
+        assert(pk.headline.find("GATEWAY") != std::string::npos);
 
         // Same trailer on the current map: the pickup is the trailer itself.
         region[0].levelId = winter.id;
