@@ -54,6 +54,7 @@ struct LegSpec {
     bool isCraftInput = false;
     bool isGatewayPickup = false;
     bool isWorldCargoPickup = false;
+    bool isPreloadedTrailerPickup = false;
     std::string craftRecipeHint;
     std::string craftTargetZoneId;
     RouteStopKind dropKind = RouteStopKind::Dropoff;
@@ -78,6 +79,7 @@ struct RawStop {
     bool isCraft = false;
     bool isGateway = false;
     bool isWorldCargo = false;
+    bool isPreloadedTrailer = false;
     std::string craftRecipeHint;
     std::string visitKey;
     std::string zoneId;
@@ -271,8 +273,9 @@ bool TryEmitWorldCargoLegs(const LogisticsBuildContext& ctx, const TrackedCargoR
                            const Zone* dz, int covered, int stillNeeded, int tripPick,
                            bool rowIsLogs, int rowPerUnit, std::vector<LegSpec>& legs,
                            std::vector<ReloadHint>& extraReloadHints) {
-    // Loose/unpacked world cargo sitting on this map (e.g. on a loose cargo bed,
-    // parked trailer, or ground): collect nearest-first before heading to dropoff.
+    // Loose/unpacked world cargo or free pre-loaded map trailers: start at the
+    // winning chosen spot (which accounts for road distance + multi-cargo synergy),
+    // then chain nearest remaining spots only if more units are still needed.
     if (!row.sourceIsWorldCargo || tripPick <= 0) return false;
     const std::vector<WorldCargoSpot> rawWorldSpots = CollectWorldCargoSpots(ctx, row.cargoId);
     if (rawWorldSpots.empty()) return false;
@@ -280,7 +283,16 @@ bool TryEmitWorldCargoLegs(const LogisticsBuildContext& ctx, const TrackedCargoR
     std::vector<bool> used(rawWorldSpots.size(), false);
     std::vector<WorldCargoSpot> ordered;
     float cx = ctx.gs.position.x, cz = ctx.gs.position.z;
-    for (size_t step = 0; step < rawWorldSpots.size(); ++step) {
+    for (size_t k = 0; k < rawWorldSpots.size(); ++k) {
+        if (rawWorldSpots[k].zoneId == row.sourceZoneId) {
+            used[k] = true;
+            ordered.push_back(rawWorldSpots[k]);
+            cx = rawWorldSpots[k].x;
+            cz = rawWorldSpots[k].z;
+            break;
+        }
+    }
+    for (size_t step = ordered.size(); step < rawWorldSpots.size(); ++step) {
         size_t bestI = rawWorldSpots.size();
         float bestD = 1e30f;
         for (size_t k = 0; k < rawWorldSpots.size(); ++k) {
@@ -320,6 +332,7 @@ bool TryEmitWorldCargoLegs(const LogisticsBuildContext& ctx, const TrackedCargoR
         LegSpec wLeg;
         wLeg.hasPickup = true;
         wLeg.isWorldCargoPickup = true;
+        wLeg.isPreloadedTrailerPickup = wp.spot.isPreloadedTrailer;
         wLeg.pickupCount = wp.take;
         wLeg.pickupZoneId = wp.spot.zoneId;
         wLeg.pickupZoneName = wp.spot.label;
@@ -1002,6 +1015,7 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         LegSpec leg;
         leg.hasPickup = true;
         leg.isWorldCargoPickup = row.sourceIsWorldCargo;
+        leg.isPreloadedTrailerPickup = row.sourceIsPreloadedTrailer;
         leg.pickupCount = stillNeeded;
         leg.pickupZoneId = row.sourceIsWorldCargo ? row.sourceZoneId : pz->name;
         leg.pickupZoneName =
@@ -1051,6 +1065,8 @@ void EmitBundledSuggestionLegs(const LogisticsBuildContext& ctx,
 
         LegSpec leg;
         leg.hasPickup = ts.hasPickup;
+        leg.isWorldCargoPickup = ts.isWorldCargoPickup;
+        leg.isPreloadedTrailerPickup = ts.isPreloadedTrailerPickup;
         leg.dropKind = (ts.badge == TripBadgeKind::Accept)
                            ? RouteStopKind::Accept
                            : ((!ts.cargoId.empty() || ts.isVehicleRecovery)
@@ -1217,6 +1233,8 @@ void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& le
     autoSuggestedTitle = bestAuto->questTitle;
     LegSpec leg;
     leg.hasPickup = bestAuto->hasPickup;
+    leg.isWorldCargoPickup = bestAuto->isWorldCargoPickup;
+    leg.isPreloadedTrailerPickup = bestAuto->isPreloadedTrailerPickup;
     leg.dropKind = (bestAuto->badge == TripBadgeKind::Accept)
                        ? RouteStopKind::Accept
                        : ((!bestAuto->cargoId.empty() || bestAuto->isVehicleRecovery)
@@ -1321,6 +1339,7 @@ void CoalesceLegsIntoRawStops(const LogisticsBuildContext& ctx, const std::vecto
             }
             if (leg.isGatewayPickup) pkStop.isGateway = true;
             if (leg.isWorldCargoPickup) pkStop.isWorldCargo = true;
+            if (leg.isPreloadedTrailerPickup) pkStop.isPreloadedTrailer = true;
             if (leg.isCraftInput && !leg.craftTargetZoneId.empty()) {
                 craftInputLinks.push_back(
                     CraftInputLink{pkIdx, leg.craftTargetZoneId, pickupItem.slots});
@@ -1723,6 +1742,7 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
     st.isCraft = rs.isCraft;
     st.isGateway = rs.isGateway;
     st.isWorldCargo = rs.isWorldCargo;
+    st.isPreloadedTrailer = rs.isPreloadedTrailer;
     st.craftRecipeHint = rs.craftRecipeHint;
     st.items = rs.items;
 
@@ -1733,8 +1753,10 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
                    ? (rs.completed ? "TOWED" : "TOW")
                    : (rs.isGateway
                           ? "GATEWAY"
-                          : (rs.isCraft ? (rs.completed ? "CRAFTED" : "CRAFT")
-                                        : (rs.completed ? "LOADED" : "PICK UP")));
+                          : (rs.isPreloadedTrailer
+                                 ? (rs.completed ? "LOADED" : "TRAILER")
+                                 : (rs.isCraft ? (rs.completed ? "CRAFTED" : "CRAFT")
+                                               : (rs.completed ? "LOADED" : "PICK UP"))));
     } else if (rs.kind == RouteStopKind::Dropoff) {
         verb = "DROP OFF";
     } else if (rs.kind == RouteStopKind::Accept) {
@@ -1768,6 +1790,15 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
                 } else {
                     st.reason = "travel to " + rs.zoneName + " · " + why;
                 }
+            } else if (rs.kind == RouteStopKind::Pickup && rs.isPreloadedTrailer && primaryItem &&
+                       !primaryItem->cargoId.empty() && primaryItem->count > 0) {
+                std::string cargoList;
+                for (const RouteStopItem& it : rs.items) {
+                    if (it.cargoId.empty() || it.count <= 0) continue;
+                    if (!cargoList.empty()) cargoList += " + ";
+                    cargoList += std::to_string(it.count) + " " + it.cargoName;
+                }
+                st.reason = "packed on trailer: " + cargoList + " · " + why;
             } else if (rs.kind == RouteStopKind::Pickup && rs.isWorldCargo && primaryItem &&
                        !primaryItem->cargoId.empty() && primaryItem->count > 0) {
                 st.reason = "loose on map: " + std::to_string(primaryItem->count) + " " +

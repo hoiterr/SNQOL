@@ -554,6 +554,10 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
             shouldTopUpFirst ? (carriedNow + canPickMore) : cdb.totalRemaining;
 
         const Zone* pk = nullptr;
+        bool hasPk = false;
+        std::string pkZoneId;
+        float pkX = 0.0f;
+        float pkZ = 0.0f;
         std::string pkDisplayName;
         std::string primarySpotName;
         int primarySpotCount = pickTarget;
@@ -564,16 +568,43 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         int extraPalletStops = 0;
         bool pickupSpawnsOnAccept = false;
         bool usedSpawnPickup = false;
+        bool usedWorldCargo = false;
+        bool usedPreloadedTrailer = false;
         std::vector<std::string> extraPalletZoneIds;
         std::vector<PickupSpot> extraPalletSpots;
 
         // Choose optimal warehouse for (player -> warehouse -> dropoff), preferring
-        // co-loading at a warehouse the tracked mission is ALREADY visiting!
+        // co-loading at a warehouse the tracked mission is ALREADY visiting, and also
+        // consider sufficient free pre-loaded trailers / live loose cargo on this map!
         const LocalSource* chosenSrc =
             ChooseBestSource(ctx, cid, true, dp->x, dp->z, pickTarget, ctx.trackedPickupZones);
-        if (chosenSrc && chosenSrc->zone &&
-            (spawnSpots.empty() || chosenSrc->dist <= nearestSpawnDist)) {
+        const std::vector<WorldCargoSpot> qwWorldSpots =
+            spawnSpots.empty() ? CollectWorldCargoSpots(ctx, cid) : std::vector<WorldCargoSpot>{};
+        const WorldCargoSpot* qwBestWorld =
+            spawnSpots.empty()
+                ? ChooseBestWorldSpot(ctx, qwWorldSpots, cid, pickTarget, true, dp->x, dp->z,
+                                      ctx.trackedPickupZones, ctx.trackedCargos, false, chosenSrc)
+                : nullptr;
+
+        if (qwBestWorld != nullptr && qwBestWorld->count >= pickTarget) {
+            hasPk = true;
+            usedWorldCargo = true;
+            usedPreloadedTrailer = qwBestWorld->isPreloadedTrailer;
+            pkZoneId = qwBestWorld->zoneId;
+            pkX = qwBestWorld->x;
+            pkZ = qwBestWorld->z;
+            pkDisplayName = qwBestWorld->label;
+            primarySpotName = pkDisplayName;
+            pkDist = qwBestWorld->dist;
+            pkRelAngle = qwBestWorld->relAngle;
+            pkStock = qwBestWorld->count;
+        } else if (chosenSrc && chosenSrc->zone &&
+                   (spawnSpots.empty() || chosenSrc->dist <= nearestSpawnDist)) {
             pk = chosenSrc->zone;
+            hasPk = true;
+            pkZoneId = pk->name;
+            pkX = pk->x;
+            pkZ = pk->z;
             pkDisplayName = chosenSrc->zoneDisplayName;
             primarySpotName = pkDisplayName;
             pkDist = chosenSrc->dist;
@@ -656,6 +687,10 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
                 }
                 if (firstSpot && prevSpot) {
                     pk = firstSpot;
+                    hasPk = true;
+                    pkZoneId = pk->name;
+                    pkX = pk->x;
+                    pkZ = pk->z;
                     primarySpotName = ctx.strings.ZoneName(*firstSpot);
                     pkDisplayName = primarySpotName;
                     const size_t pickedSpotCount = 1 + extraPalletSpots.size();
@@ -671,26 +706,26 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
                 }
             }
         }
-        if (!pk) {
+        if (!hasPk) {
             if (carriedNow > 0) emitDeliveryOnly();
             continue;
         }
 
-        if (pk->name == dp->name) continue;
-        const float haul = Dist2D(dp->x - pk->x, dp->z - pk->z) + extraPalletHaul;
+        if (pkZoneId == dp->name) continue;
+        const float haul = Dist2D(dp->x - pkX, dp->z - pkZ) + extraPalletHaul;
         const GiverTripEval gEval = EvalPickupDropoffWithGiver(
-            ctx, taskGiverZone, pk->x, pk->z, dp->x, dp->z, pkDist, haul, pickupSpawnsOnAccept);
+            ctx, taskGiverZone, pkX, pkZ, dp->x, dp->z, pkDist, haul, pickupSpawnsOnAccept);
         const float trip = gEval.totalMeters;
         const int legSlots = cdb.hasLogs ? 0 : (cdb.perUnitSlots * std::max(1, deliverTarget));
         const int extraSlotsNeeded = cdb.hasLogs ? 0 : (cdb.perUnitSlots * std::max(1, pickTarget));
         const bool shares = ctx.trackedCargos.count(cid) != 0;
 
         // Single-trip synergy multipliers:
-        // - samePickupWarehouse: zero extra pickup stop (co-load at tracked warehouse!)
+        // - samePickupWarehouse: zero extra pickup stop (co-load at tracked warehouse/trailer!)
         // - sameDropoff: zero extra dropoff stop (deliver to same site as tracked!)
         // - isBackhaul: pickup sits right by tracked dropoff (chain after unloading!)
         const bool sameWh = extraPalletStops == 0 && !ctx.trackedPickupZones.empty() &&
-                            ctx.trackedPickupZones.count(pk->name) != 0 &&
+                            ctx.trackedPickupZones.count(pkZoneId) != 0 &&
                             (pkStock < 0 || pkStock >= pickTarget);
         const bool sameDrop =
             ctx.haveTrackedTarget &&
@@ -698,9 +733,9 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
              Dist2D(dp->x - ctx.trackedTargetX, dp->z - ctx.trackedTargetZ) <= 150.0f);
         const bool backhaul =
             ctx.haveTrackedTarget && !sameWh &&
-            Dist2D(pk->x - ctx.trackedTargetX, pk->z - ctx.trackedTargetZ) <= 320.0f;
+            Dist2D(pkX - ctx.trackedTargetX, pkZ - ctx.trackedTargetZ) <= 320.0f;
 
-        const auto [pkOnRoute, pkDet] = EvalRouteProximity(ctx, pk->x, pk->z);
+        const auto [pkOnRoute, pkDet] = EvalRouteProximity(ctx, pkX, pkZ);
         const auto [dpOnRoute, dpDet] = EvalRouteProximity(ctx, dp->x, dp->z);
         // Passing only the dropoff does NOT make a task "on route" if you must drive
         // far out of your way to pick up the cargo first.
@@ -757,6 +792,8 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         ts.pickupSpawnsOnAccept = pickupSpawnsOnAccept;
         ts.isOnboardTopUp = shouldTopUpFirst;
         ts.isSpawnPickup = usedSpawnPickup;
+        ts.isWorldCargoPickup = usedWorldCargo;
+        ts.isPreloadedTrailerPickup = usedPreloadedTrailer;
         ts.couldOverpackFull = overpackWouldFinish;
         ts.additionalSlots = extraSlotsNeeded;
         ts.stopCount = 2 + extraPalletStops + (gEval.needsGiverStop ? 1 : 0);
@@ -768,11 +805,11 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         ts.slots = legSlots;
         ts.hasLogs = cdb.hasLogs;
         ts.completesQuest = oneCargoLeft && deliverTarget >= cdb.totalRemaining;
-        ts.pickupZoneId = pk->name;
+        ts.pickupZoneId = pkZoneId;
         ts.pickupZoneName = pkDisplayName;
         ts.primaryPickupSpotName = primarySpotName.empty() ? pkDisplayName : primarySpotName;
-        ts.pickupX = pk->x;
-        ts.pickupZ = pk->z;
+        ts.pickupX = pkX;
+        ts.pickupZ = pkZ;
         ts.pickupDist = pkDist;
         ts.pickupRelAngle = pkRelAngle;
         ts.dropoffZoneId = dp->name;
@@ -2118,6 +2155,18 @@ void BuildCargoDemandManifest(LogisticsBuildContext& ctx) {
                 if (src.dist < bulkLocal->dist) bulkLocal = &src;
             }
         }
+        const std::vector<WorldCargoSpot> looseSpots = CollectWorldCargoSpots(ctx, cid);
+        if (!looseSpots.empty()) {
+            int totalWorldHere = 0;
+            for (const WorldCargoSpot& ws : looseSpots) totalWorldHere += ws.count;
+            row.localSpawnUnits = std::max(row.localSpawnUnits, totalWorldHere);
+            if (row.localSpawnSummary.empty()) {
+                row.localSpawnSummary = looseSpots.front().label;
+                if (looseSpots.size() > 1) {
+                    row.localSpawnSummary += " (+" + std::to_string(looseSpots.size() - 1) + ")";
+                }
+            }
+        }
         if (bulkLocal && bulkLocal->zone) {
             row.hasLocalSource = true;
             row.sourceIsCraft = bulkLocal->isCraft;
@@ -2129,15 +2178,6 @@ void BuildCargoDemandManifest(LogisticsBuildContext& ctx) {
             row.sourceDist = bulkLocal->dist;
             row.sourceStock = bulkLocal->stock;
         } else {
-            const std::vector<WorldCargoSpot> looseSpots = CollectWorldCargoSpots(ctx, cid);
-            if (!looseSpots.empty()) {
-                int totalLooseHere = 0;
-                for (const WorldCargoSpot& ws : looseSpots) totalLooseHere += ws.count;
-                row.localSpawnUnits = std::max(row.localSpawnUnits, totalLooseHere);
-                if (row.localSpawnSummary.empty()) {
-                    row.localSpawnSummary = looseSpots.front().label;
-                }
-            }
             if (auto uit = ctx.sources.unlockableBy.find(cid);
                 uit != ctx.sources.unlockableBy.end()) {
                 row.unlockQuestTitle = uit->second;
@@ -2625,8 +2665,8 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
                 const float prePrimary = ts.pickupDist + ts.haulDist;
                 const float extraTail = std::max(0.0f, prevTripMeters - prePrimary);
 
-                if (!ts.isVehicleRecovery && !ts.isSpawnPickup && ts.extraPickupZoneIds.empty() &&
-                    !ts.cargoId.empty()) {
+                if (!ts.isVehicleRecovery && !ts.isSpawnPickup && !ts.isWorldCargoPickup &&
+                    ts.extraPickupZoneIds.empty() && !ts.cargoId.empty()) {
                     const auto ait = ctx.sources.all.find(ts.cargoId);
                     if (ait != ctx.sources.all.end() && ait->second.size() > 1) {
                         if (const LocalSource* bestRoadWh = ChooseBestSource(

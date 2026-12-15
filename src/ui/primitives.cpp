@@ -93,7 +93,7 @@ UiThemeColors BuildThemeColors(int colorTheme) noexcept {
     t.tagBorderLight = IM_COL32(255, 224, 178, 120);
     t.tagStripeDark = IM_COL32(20, 12, 6, 70);
     t.looseSlotTint = IM_COL32(240, 154, 42, 34);
-    t.progressTrack = IM_COL32(255, 255, 255, 34);
+    t.progressTrack = IM_COL32(236, 234, 226, 62);
     t.topoAccentTint = IM_COL32(255, 255, 255, 28);
     t.topoHeaderTint = IM_COL32(255, 255, 255, 42);
 
@@ -113,8 +113,8 @@ UiThemeColors BuildThemeColors(int colorTheme) noexcept {
     t.playerStroke = IM_COL32(15, 23, 42, 220);
     t.playerOutline = IM_COL32(9, 12, 16, 245);
 
-    t.tapeBgEdge = IM_COL32(12, 14, 18, 92);
-    t.tapeBgCenter = IM_COL32(12, 14, 18, 178);
+    t.tapeBgEdge = IM_COL32(10, 12, 16, 128);
+    t.tapeBgCenter = IM_COL32(10, 12, 16, 212);
     t.tapeRuleEdge = IM_COL32(238, 236, 228, 22);
     t.tapeRuleCenter = IM_COL32(238, 236, 228, 68);
     t.tapeWing = IM_COL32(238, 236, 228, 66);
@@ -869,6 +869,7 @@ const char* StopKindVerb(RouteStopKind kind) noexcept {
 
 const char* StopKindVerb(const RouteStop& st) noexcept {
     if (st.isGateway) return "GATEWAY";
+    if (st.isPreloadedTrailer) return st.completed ? "LOADED" : "TRAILER";
     if (st.isCraft) return st.completed ? "CRAFTED" : "CRAFT";
     return StopKindVerb(st.kind);
 }

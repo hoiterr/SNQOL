@@ -42,7 +42,7 @@ float DrawCompassTape(ImDrawList* dl, float y, const GameState& gs, const Config
     const float cx = layout.safeCenterX;
 
     const float tapeW = std::min(460.0f * uiScale, layout.safeW * 0.38f);
-    const float tapeH = 28.0f * uiScale;
+    const float tapeH = 30.0f * uiScale;
     const float halfW = tapeW * 0.5f;
     constexpr float kFovHalfRad = 68.0f * (kPi / 180.0f);
 
@@ -71,6 +71,12 @@ float DrawCompassTape(ImDrawList* dl, float y, const GameState& gs, const Config
                                 theme.tapeBgCenter, theme.tapeBgCenter, theme.tapeBgEdge);
     dl->AddRectFilledMultiColor(ImVec2(cx, y), ImVec2(cx + halfW, baseY), theme.tapeBgCenter,
                                 theme.tapeBgEdge, theme.tapeBgEdge, theme.tapeBgCenter);
+    const ImU32 topRuleEdge = ScaleAlpha(theme.tapeRuleEdge, 0.82f);
+    const ImU32 topRuleCenter = ScaleAlpha(theme.tapeRuleCenter, 0.71f);
+    dl->AddRectFilledMultiColor(ImVec2(cx - halfW, y), ImVec2(cx, y + 1.0f), topRuleEdge,
+                                topRuleCenter, topRuleCenter, topRuleEdge);
+    dl->AddRectFilledMultiColor(ImVec2(cx, y), ImVec2(cx + halfW, y + 1.0f), topRuleCenter,
+                                topRuleEdge, topRuleEdge, topRuleCenter);
     dl->AddRectFilledMultiColor(ImVec2(cx - halfW, baseY), ImVec2(cx, baseY + 1.0f),
                                 theme.tapeRuleEdge, theme.tapeRuleCenter, theme.tapeRuleCenter,
                                 theme.tapeRuleEdge);
@@ -134,7 +140,7 @@ float DrawCompassTape(ImDrawList* dl, float y, const GameState& gs, const Config
                 const float lsz = major ? szSmall : microSz;
                 const ImVec2 ls = lblFont->CalcTextSizeA(lsz, 44.0f * uiScale, 0.0f, kCardinals[idx]);
                 DrawShadowText(dl, lblFont, lsz,
-                               ImVec2(tx - ls.x * 0.5f, y + (major ? 2.0f : 4.0f) * uiScale),
+                               ImVec2(tx - ls.x * 0.5f, y + (major ? 1.0f : 3.0f) * uiScale),
                                ScaleAlpha(major ? theme.textPrimary : theme.textMuted, lblAlpha),
                                kCardinals[idx], theme);
             }
@@ -420,7 +426,7 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
         cue.cargoCountStr.empty()
             ? 0.0f
             : fBold->CalcTextSizeA(szSmall, 180.0f * uiScale, 0.0f, cue.cargoCountStr.c_str()).x +
-                  12.0f * uiScale;
+                  12.0f * uiScale + (!cue.hasSprite ? 12.0f * uiScale : 0.0f);
     const float lockW = logi.route.locked ? (22.0f * uiScale) : 0.0f;
     const float etaW =
         cue.etaStr.empty()
@@ -565,6 +571,12 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
         cursorX += spW + 6.0f * uiScale;
     }
     if (!cue.cargoCountStr.empty() && cursorX + 18.0f * uiScale <= rightX) {
+        if (!cue.hasSprite) {
+            dl->AddLine(ImVec2(cursorX - 2.0f * uiScale, midY - 6.0f * uiScale),
+                        ImVec2(cursorX - 2.0f * uiScale, midY + 6.0f * uiScale),
+                        ScaleAlpha(theme.borderStrong, 0.75f), 1.0f);
+            cursorX += 8.0f * uiScale;
+        }
         const std::string fitCnt = FitText(fBold, szSmall, cue.cargoCountStr, rightX - cursorX);
         const ImVec2 fcs = fBold->CalcTextSizeA(szSmall, 180.0f * uiScale, 0.0f, fitCnt.c_str());
         dl->AddText(fBold, szSmall, ImVec2(cursorX, midY - fcs.y * 0.5f), theme.textSecondary,

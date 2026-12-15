@@ -666,9 +666,8 @@ int main(int argc, char** argv) {
         assert(dropIdx > pickupIdx);
         const RouteStop& pk = cross.route.stops[static_cast<size_t>(pickupIdx)];
         assert(pk.isGateway);
-        std::string gwZoneId = pk.zoneId;
-        if (gwZoneId.rfind("__gw_", 0) == 0) gwZoneId.erase(0, 5);
-        const Zone* gw = winter.FindZone(gwZoneId);
+        assert(pk.zoneId.rfind("__gw_", 0) == 0);
+        const Zone* gw = winter.FindZone(pk.zoneId.substr(5));
         assert(gw != nullptr);
         assert(gw->gatewayToMap == "level_us_01_01");
         assert(pk.headline.find("GATEWAY") != std::string::npos);

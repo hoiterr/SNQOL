@@ -148,7 +148,8 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
                                 const ObjectiveState* activeTracked, const Zone* preTargetZone,
                                 TrackedCargoRow& row, std::set<std::string>& seenCarriedCargos,
                                 std::unordered_map<std::string, int>& remainingPackedForTracked,
-                                std::unordered_map<std::string, int>& remainingLooseForTracked) {
+                                std::unordered_map<std::string, int>& remainingLooseForTracked,
+                                const std::set<std::string>& trackedStageNeededCargos) {
     row.slots = ctx.strings.CargoSlots(row.cargoId);
     int totalPacked = 0, totalLoose = 0;
     if (const auto ecIt = ctx.effectiveCarried.find(row.cargoId);
@@ -199,12 +200,21 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
             if (d < bestSpawnDist) bestSpawnDist = d;
         }
     }
+
+    // Evaluate unified world cargo spots (live loose cargo + free pre-loaded trailers)
+    // against local warehouses using road-aware total trip + sufficiency + synergy.
     const std::vector<WorldCargoSpot> worldSpots =
-        (spawnZones.empty() && (!chosen || !chosen->zone || chosen->isCraft))
-            ? CollectWorldCargoSpots(ctx, row.cargoId)
-            : std::vector<WorldCargoSpot>{};
+        spawnZones.empty() ? CollectWorldCargoSpots(ctx, row.cargoId)
+                           : std::vector<WorldCargoSpot>{};
     int worldSpotsTotalUnits = 0;
     for (const WorldCargoSpot& ws : worldSpots) worldSpotsTotalUnits += ws.count;
+    const WorldCargoSpot* bestWorld =
+        spawnZones.empty()
+            ? ChooseBestWorldSpot(ctx, worldSpots, row.cargoId, std::max(1, toLoad),
+                                  dropZ != nullptr, dropZ ? dropZ->x : 0.0f,
+                                  dropZ ? dropZ->z : 0.0f, ctx.trackedPickupZones,
+                                  trackedStageNeededCargos, true, chosen)
+            : nullptr;
 
     if (!spawnZones.empty() && (!chosen || !chosen->zone || bestSpawnDist < chosen->dist)) {
         const Zone* firstSpawn = nullptr;
@@ -220,6 +230,7 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
             row.hasLocalSource = true;
             row.sourceIsCraft = false;
             row.sourceIsWorldCargo = false;
+            row.sourceIsPreloadedTrailer = false;
             row.sourceZoneId = firstSpawn->name;
             row.sourceZoneName = ctx.strings.ZoneName(*firstSpawn);
             if (spawnZones.size() > 1) {
@@ -234,22 +245,24 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
             row.sourceStock = -1;
             if (toLoad > 0) ctx.trackedPickupZones.insert(firstSpawn->name);
         }
-    } else if (!worldSpots.empty()) {
-        const WorldCargoSpot& first = worldSpots.front();
+    } else if (bestWorld != nullptr) {
         row.hasLocalSource = true;
         row.sourceIsCraft = false;
         row.sourceIsWorldCargo = true;
-        row.sourceZoneId = first.zoneId;
-        row.sourceZoneName = first.label;
-        if (worldSpots.size() > 1) {
+        row.sourceIsPreloadedTrailer = bestWorld->isPreloadedTrailer;
+        row.sourceZoneId = bestWorld->zoneId;
+        row.sourceZoneName = bestWorld->label;
+        if (bestWorld->count < toLoad && worldSpots.size() > 1) {
             row.sourceZoneName += " (+" + std::to_string(worldSpots.size() - 1) + ")";
         }
-        row.sourceX = first.x;
-        row.sourceZ = first.z;
-        row.sourceDist = first.dist;
-        row.sourceRelAngle = first.relAngle;
-        row.sourceStock = worldSpotsTotalUnits;
-        if (worldSpotsTotalUnits < toLoad) {
+        row.sourceX = bestWorld->x;
+        row.sourceZ = bestWorld->z;
+        row.sourceDist = bestWorld->dist;
+        row.sourceRelAngle = bestWorld->relAngle;
+        row.sourceStock =
+            (bestWorld->count >= toLoad) ? bestWorld->count : worldSpotsTotalUnits;
+        if (toLoad > 0) ctx.trackedPickupZones.insert(bestWorld->zoneId);
+        if (worldSpotsTotalUnits < toLoad && (!chosen || !chosen->zone || chosen->isCraft)) {
             const RemoteCandidate rc = FindRemoteSource(ctx, row.cargoId);
             if (!rc.mapId.empty() && rc.unlockQuestTitle.empty()) {
                 row.remoteMapName = rc.mapName;
@@ -269,6 +282,7 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
         row.hasLocalSource = true;
         row.sourceIsCraft = chosen->isCraft;
         row.sourceIsWorldCargo = false;
+        row.sourceIsPreloadedTrailer = false;
         row.craftRecipeHint = chosen->craftHint;
         row.craftInputs = chosen->craftInputs;
         row.craftOutCount = chosen->craftOutCount;
@@ -827,6 +841,25 @@ void SolveTrackedMission(LogisticsBuildContext& ctx) {
             if (cc.looseCount > 0) remainingLooseForTracked[cid] = cc.looseCount;
         }
 
+        // Pre-collect all needed cargo IDs for the tracked stage so multi-cargo trailer
+        // synergy is order-independent across rows.
+        std::set<std::string> trackedStageNeededCargos;
+        if (activeTracked && !activeTracked->cargos.empty()) {
+            for (const CargoNeed& cn : activeTracked->cargos) {
+                if (ctx.out.tracked.onCurrentMap && !cn.map.empty() && cn.map != ctx.level.id) {
+                    continue;
+                }
+                if (cn.cur < cn.aim) trackedStageNeededCargos.insert(cn.cargo);
+            }
+        } else if (tq && !tq->stages.empty()) {
+            for (const StageDelivery& sd : tq->stages[ctx.out.tracked.stageIndex].deliveries) {
+                if (ctx.out.tracked.onCurrentMap && !sd.map.empty() && sd.map != ctx.level.id) {
+                    continue;
+                }
+                if (sd.count > 0) trackedStageNeededCargos.insert(sd.cargo);
+            }
+        }
+
         if (activeTracked && !activeTracked->cargos.empty()) {
             // For multi-map contracts active on this map, filter out foreign-map cargo rows
             // so they don't inflate local slot counts or get routed to a local fallback zone.
@@ -876,7 +909,7 @@ void SolveTrackedMission(LogisticsBuildContext& ctx) {
                 row.aim = cn.aim;
                 PopulateTrackedCargoSource(ctx, tq, activeTracked, preTargetZone, row,
                                            seenCarriedCargos, remainingPackedForTracked,
-                                           remainingLooseForTracked);
+                                           remainingLooseForTracked, trackedStageNeededCargos);
                 ctx.out.tracked.cargoRows.push_back(std::move(row));
             }
         } else if (tq && !tq->stages.empty()) {
@@ -903,7 +936,7 @@ void SolveTrackedMission(LogisticsBuildContext& ctx) {
                 row.aim = sd.count;
                 PopulateTrackedCargoSource(ctx, tq, activeTracked, preTargetZone, row,
                                            seenCarriedCargos, remainingPackedForTracked,
-                                           remainingLooseForTracked);
+                                           remainingLooseForTracked, trackedStageNeededCargos);
                 ctx.out.tracked.cargoRows.push_back(std::move(row));
             }
         }

@@ -449,6 +449,12 @@ inline void DrawSegmentedProgressBar(ImDrawList* dl, const ImVec2& pmin, const I
     const int dSegs = static_cast<int>(std::round(dFrac * segs));
     const int totSegs = static_cast<int>(std::round((dFrac + oFrac) * segs));
 
+    const float trkAlpha = static_cast<float>((trackCol >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+    dl->AddRectFilled(
+        ImVec2(pmin.x - 1.0f, pmin.y - 1.0f),
+        ImVec2(pmax.x + skewPx + 1.0f, pmax.y + 1.0f),
+        ScaleAlpha(IM_COL32(6, 8, 11, 145), std::clamp(trkAlpha * 4.0f, 0.0f, 1.0f)), 1.5f);
+
     for (int i = 0; i < segs; ++i) {
         const float x0 = pmin.x + static_cast<float>(i) * (segW + gap);
         const float x1 = x0 + segW;
@@ -1327,9 +1333,9 @@ inline void DrawOdometerText(ImDrawList* dl, ImFont* font, float fontSize, const
 
     const float colAlpha = static_cast<float>((col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
     const ImU32 shadowBase = IM_COL32(0, 0, 0, 170);
+    const float dispX = ImGui::GetIO().DisplaySize.x;
     const float dispY = ImGui::GetIO().DisplaySize.y;
-    const float maxSafeY = (dispY > 32.0f) ? (dispY - fontSize - 1.5f) : 10000.0f;
-    const float travel = std::min(fontSize * 0.52f, 9.5f);
+    const float travel = fontSize * 1.08f;
 
     float cx = pos.x;
     size_t digitIdx = 0;
@@ -1359,41 +1365,44 @@ inline void DrawOdometerText(ImDrawList* dl, ImFont* font, float fontSize, const
             } else {
                 const float ease = hud_motion::EaseOutQuart(cell.progress);
                 const float dir = (cell.dir < 0) ? -1.0f : 1.0f;
-                const ImVec2 cmin(cx - 1.0f, std::max(0.0f, pos.y - 1.0f));
-                const ImVec2 cmax(cx + digitW + 1.0f, std::min(dispY > 0.0f ? dispY : 10000.0f,
-                                                               pos.y + fontSize + 1.0f));
-                dl->PushClipRect(cmin, cmax, true);
-
-                if (cell.prevChar >= '0' && cell.prevChar <= '9' && ease < 0.96f) {
-                    const char prevBuf[2] = {cell.prevChar, '\0'};
-                    const float pw =
-                        font->CalcTextSizeA(fontSize, 40.0f, 0.0f, prevBuf, prevBuf + 1).x;
-                    const float px = cx + (digitW - pw) * 0.5f;
-                    const float py = std::clamp(pos.y - dir * ease * travel, 0.0f, maxSafeY);
-                    const float pa = 1.0f - ease;
-                    if (withShadow) {
-                        dl->AddText(font, fontSize, ImVec2(px + 1.0f, py + 1.0f),
-                                    ScaleAlpha(shadowBase, colAlpha * pa), prevBuf, prevBuf + 1);
+                const float clipX0 = std::max(0.0f, cx - 1.5f);
+                const float clipX1 =
+                    std::min((dispX > 0.0f) ? dispX : 10000.0f, cx + digitW + 2.5f);
+                const float clipY0 = std::max(0.0f, pos.y - 1.0f);
+                const float clipY1 =
+                    std::min((dispY > 0.0f) ? dispY : 10000.0f, pos.y + fontSize + 1.0f);
+                if (clipX1 > clipX0 && clipY1 > clipY0) {
+                    const ImVec4 fineClip(clipX0, clipY0, clipX1, clipY1);
+                    if (cell.prevChar >= '0' && cell.prevChar <= '9' && ease < 0.96f) {
+                        const char prevBuf[2] = {cell.prevChar, '\0'};
+                        const float pw =
+                            font->CalcTextSizeA(fontSize, 40.0f, 0.0f, prevBuf, prevBuf + 1).x;
+                        const float px = cx + (digitW - pw) * 0.5f;
+                        const float py = pos.y - dir * ease * travel;
+                        const float pa = 1.0f - ease;
+                        if (withShadow) {
+                            dl->AddText(font, fontSize, ImVec2(px + 1.0f, py + 1.0f),
+                                        ScaleAlpha(shadowBase, colAlpha * pa), prevBuf,
+                                        prevBuf + 1, 0.0f, &fineClip);
+                        }
+                        dl->AddText(font, fontSize, ImVec2(px, py), ScaleAlpha(col, pa), prevBuf,
+                                    prevBuf + 1, 0.0f, &fineClip);
                     }
-                    dl->AddText(font, fontSize, ImVec2(px, py), ScaleAlpha(col, pa), prevBuf,
-                                prevBuf + 1);
-                }
-                if (ease > 0.04f) {
-                    const char curBuf[2] = {cell.curChar, '\0'};
-                    const float cw =
-                        font->CalcTextSizeA(fontSize, 40.0f, 0.0f, curBuf, curBuf + 1).x;
-                    const float gx = cx + (digitW - cw) * 0.5f;
-                    const float gy =
-                        std::clamp(pos.y + dir * (1.0f - ease) * travel, 0.0f, maxSafeY);
-                    if (withShadow) {
-                        dl->AddText(font, fontSize, ImVec2(gx + 1.0f, gy + 1.0f),
-                                    ScaleAlpha(shadowBase, colAlpha * ease), curBuf, curBuf + 1);
+                    if (ease > 0.04f) {
+                        const char curBuf[2] = {cell.curChar, '\0'};
+                        const float cw =
+                            font->CalcTextSizeA(fontSize, 40.0f, 0.0f, curBuf, curBuf + 1).x;
+                        const float gx = cx + (digitW - cw) * 0.5f;
+                        const float gy = pos.y + dir * (1.0f - ease) * travel;
+                        if (withShadow) {
+                            dl->AddText(font, fontSize, ImVec2(gx + 1.0f, gy + 1.0f),
+                                        ScaleAlpha(shadowBase, colAlpha * ease), curBuf,
+                                        curBuf + 1, 0.0f, &fineClip);
+                        }
+                        dl->AddText(font, fontSize, ImVec2(gx, gy), ScaleAlpha(col, ease), curBuf,
+                                    curBuf + 1, 0.0f, &fineClip);
                     }
-                    dl->AddText(font, fontSize, ImVec2(gx, gy), ScaleAlpha(col, ease), curBuf,
-                                curBuf + 1);
                 }
-
-                dl->PopClipRect();
             }
             cx += digitW;
             ++p;

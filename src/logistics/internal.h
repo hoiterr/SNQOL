@@ -232,6 +232,8 @@ struct WorldCargoSpot {
     float dist = 0.0f;
     float relAngle = 0.0f;
     int count = 0;
+    bool isPreloadedTrailer = false;
+    const WorldVehicleEntry* vehicle = nullptr;
 };
 
 struct RouteSeg {
@@ -315,6 +317,7 @@ struct LogisticsBuildContext {
     float nearestAnyGwAngle = 0.0f;
 
     std::unordered_map<std::string, const ObjectiveState*> activeById;
+    mutable std::unordered_map<std::string, int> deliveredOnMapCache;
 
     EffectiveLevelSources sources;
     const std::unordered_map<std::string, EffectiveLevelSources>* siblingSources = nullptr;
@@ -399,6 +402,13 @@ std::vector<SpawnSpotEntry> CollectUnpickedSpawnSpots(const LogisticsBuildContex
                                                       int* rawSpotCountOut = nullptr);
 std::vector<WorldCargoSpot> CollectWorldCargoSpots(const LogisticsBuildContext& ctx,
                                                    const std::string& cargoId);
+const WorldCargoSpot* ChooseBestWorldSpot(const LogisticsBuildContext& ctx,
+                                          const std::vector<WorldCargoSpot>& spots,
+                                          const std::string& cargoId, int neededCount, bool hasDrop,
+                                          float dropX, float dropZ,
+                                          const std::set<std::string>& preferredZones,
+                                          const std::set<std::string>& wantedCargos, bool useRoad,
+                                          const LocalSource* warehouseSrc);
 
 // --- Stage 2: onboard_ledger.cpp ---
 void PopulateRigCapacitySummary(TrackedJobSummary& tracked, const SaveState& save,

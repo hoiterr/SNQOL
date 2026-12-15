@@ -857,15 +857,17 @@ void DrawMinimapZonesAndMarkers(ImDrawList* dl, const MinimapView& v, const Game
             if (cfg.showMinimapLabels && (isNext || i == firstIdx + 1 || v.isFullMap)) {
                 const char* verb = st.isGateway
                                        ? "GATEWAY "
-                                       : (st.isCraft
-                                              ? "CRAFT "
-                                              : (st.kind == RouteStopKind::Pickup
-                                                     ? "PICKUP "
-                                                     : (st.kind == RouteStopKind::Dropoff
-                                                            ? "DROP "
-                                                            : (st.kind == RouteStopKind::Accept
-                                                                   ? "ACCEPT "
-                                                                   : "VISIT "))));
+                                       : (st.isPreloadedTrailer
+                                              ? "TRAILER "
+                                              : (st.isCraft
+                                                     ? "CRAFT "
+                                                     : (st.kind == RouteStopKind::Pickup
+                                                            ? "PICKUP "
+                                                            : (st.kind == RouteStopKind::Dropoff
+                                                                   ? "DROP "
+                                                                   : (st.kind == RouteStopKind::Accept
+                                                                          ? "ACCEPT "
+                                                                          : "VISIT ")))));
                 labels.Push(p, std::to_string(st.stepNumber) + ". " + verb + Shorten(st.zoneName, 14),
                             col, isNext ? 112 : 98);
             }
@@ -935,9 +937,13 @@ NorthChromeInfo DrawMinimapLabelsAndInteriorChrome(ImDrawList* dl, const Minimap
         north.dir.y /= north.nlen;
         north.hasBadge = true;
         north.rad = std::max(9.0f * v.uiScale, north.fontSz * 0.58f);
+        const float northInset =
+            v.useCircle ? (north.dir.y > 0.55f ? 13.0f
+                                               : (v.zoomStep > 0 && north.dir.y < -0.65f ? 11.0f : 7.0f))
+                        : 7.0f;
         north.pos = v.useCircle
-                        ? ImVec2(v.center.x + north.dir.x * (v.half - north.rad - 7.0f),
-                                 v.center.y + north.dir.y * (v.half - north.rad - 7.0f))
+                        ? ImVec2(v.center.x + north.dir.x * (v.half - north.rad - northInset),
+                                 v.center.y + north.dir.y * (v.half - north.rad - northInset))
                         : ImVec2(v.pmax.x - north.rad - 9.0f, v.pmin.y + north.rad + 9.0f);
     }
 
@@ -965,9 +971,9 @@ NorthChromeInfo DrawMinimapLabelsAndInteriorChrome(ImDrawList* dl, const Minimap
             const float bx = v.center.x - v.half + 12.0f;
             const float by = v.center.y + v.half - pillH - 8.0f;
             const float pillW = std::max(scaleBarPx, scaleTextSz.x) + 12.0f;
-            const bool northAtBottom = v.useCircle && north.hasBadge && north.dir.y > 0.65f;
+            const bool northAtBottom = v.useCircle && north.hasBadge && north.dir.y > 0.55f;
             scaleMin = v.useCircle ? ImVec2(v.center.x - pillW * 0.5f,
-                                            northAtBottom ? (v.center.y + v.half - pillH - 40.0f)
+                                            northAtBottom ? (v.center.y + v.half - pillH - 44.0f)
                                                           : (v.center.y + v.half - pillH - 18.0f))
                                    : ImVec2(bx, by);
             scaleMax = ImVec2(scaleMin.x + pillW, scaleMin.y + pillH);
@@ -1082,7 +1088,7 @@ NorthChromeInfo DrawMinimapLabelsAndInteriorChrome(ImDrawList* dl, const Minimap
         dl->AddPolyline(playerPoly, 4, theme.playerStroke, ImDrawFlags_Closed, 1.1f);
     }
 
-    if (v.zoomStep > 0) {
+    if (v.zoomStep > 0 && !v.useCircle) {
         const char* zText = v.isFullMap ? "FULL MAP · 0" : "REGIONAL · 0";
         const float zSz = std::max(13.0f * v.uiScale, szSmall - 3.0f * v.uiScale);
         DrawBadge(dl, fSmall, zSz, ImVec2(v.pmin.x + 10.0f, v.pmin.y + 9.0f), zText,
@@ -1155,6 +1161,25 @@ void DrawMinimapBezelAndGauges(ImDrawList* dl, MinimapView& v, const GameState& 
             const ImVec2 bR(v.center.x + north.dir.x * (v.half + 9.5f) + perp.x * 4.5f,
                             v.center.y + north.dir.y * (v.half + 9.5f) + perp.y * 4.5f);
             dl->AddTriangleFilled(tip, bL, bR, theme.amber);
+        }
+        if (v.zoomStep > 0) {
+            const char* zText = v.isFullMap ? "FULL MAP · 0" : "REGIONAL · 0";
+            const float zSz = std::max(13.0f * v.uiScale, szSmall - 3.0f * v.uiScale);
+            const ImVec2 zts = fSmall->CalcTextSizeA(zSz, 200.0f * v.uiScale, 0.0f, zText);
+            const float zw = zts.x + 18.0f * v.uiScale;
+            const float zh = zts.y + 5.0f * v.uiScale;
+            const float zy = std::max(4.0f, v.pmin.y - zh * 0.5f - 2.0f);
+            const ImVec2 zmin(
+                std::clamp(v.center.x - zw * 0.5f, 8.0f, layout.displayW - zw - 8.0f), zy);
+            const ImVec2 zmax(zmin.x + zw, zmin.y + zh);
+            DrawChamferedPanel(
+                dl, zmin, zmax,
+                ChamferSpec{4.0f * v.uiScale, 4.0f * v.uiScale, 6.0f * v.uiScale, 6.0f * v.uiScale},
+                PanelMaterial::Carbon, 1.0f, theme.cyan, false, 0, atlasTex, layout.DisplaySize(),
+                false, true);
+            dl->AddText(fSmall, zSz, ImVec2(zmin.x + 9.0f * v.uiScale, zmin.y + 2.5f * v.uiScale),
+                        theme.cyan, zText);
+            v.outRect.y0 = std::min(v.outRect.y0, zmin.y - 2.0f);
         }
     } else {
         dl->AddRect(v.pmin, v.pmax, v.isFullMap ? ScaleAlpha(theme.cyan, 0.58f) : theme.borderStrong,

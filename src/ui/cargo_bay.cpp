@@ -499,8 +499,13 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
             12.0f * uiScale;
     }
 
+    const bool hasEyebrow =
+        tj.hasTracked ||
+        (!tj.hasTracked && logi.route.active && logi.route.autoSuggested &&
+         !logi.route.autoSuggestedTitle.empty());
+    const float minBayW = hasEyebrow ? (230.0f * uiScale) : (130.0f * uiScale);
     const float targetW =
-        std::clamp(rigW + rightSectionW, 130.0f * uiScale, std::min(760.0f * uiScale, availW));
+        std::clamp(rigW + rightSectionW, minBayW, std::min(760.0f * uiScale, availW));
     if (save.lastLevel != bayState.bayLevel) {
         bayState.bayW = 0.0f;
         bayState.bayWidthOla.Reset();
@@ -555,7 +560,9 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     }
 
     const float midY = bayY + bayH * 0.5f;
-    float lx = bayX + 12.0f * uiScale;
+    float lx = bayX + (rightSectionW <= 1.0f
+                           ? std::max(12.0f * uiScale, (bayW - (rigW - 26.0f * uiScale)) * 0.5f)
+                           : 12.0f * uiScale);
     DrawMiniTruckCab(dl, ImVec2(lx, midY - 14.0f * uiScale),
                      ImVec2(lx + 38.0f * uiScale, midY + 14.0f * uiScale), bayAlpha, atlasTex);
     lx += 40.0f * uiScale;
@@ -575,11 +582,17 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                           rackAssign.trailerCount, atlasTex, ctx);
     }
 
+    const int shownCap =
+        (tj.capacityKnown && tj.capacitySlots > 0) ? tj.capacitySlots : (shownBed + shownTrl);
+    const int shownOcc =
+        (tj.capacityKnown && tj.capacitySlots > 0) ? tj.occupiedSlots : save.totalCarriedUnits;
+    const bool overBedCap = (shownCap > 0 && shownOcc > shownCap);
+    const ImU32 capCol = (tj.overpackSlots > 0 || tj.cargoUnknown)
+                             ? theme.warn
+                             : ((save.totalLooseUnits > 0 || overBedCap) ? theme.amber
+                                                                         : theme.textPrimary);
     dl->AddText(fBold, cntSz, ImVec2(lx + 5.0f * uiScale, midY - capSz.y * 0.5f),
-                ScaleAlpha((tj.overpackSlots > 0 || tj.cargoUnknown) ? theme.warn
-                                                                     : theme.textPrimary,
-                           bayAlpha),
-                capBuf);
+                ScaleAlpha(capCol, bayAlpha), capBuf);
     lx += capSz.x + 12.0f * uiScale;
 
     if (rightSectionW <= 1.0f) return;

@@ -146,11 +146,13 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
         float tx = x0;
         dl->AddCircleFilled(ImVec2(tx + 4.0f * s, ry + bm.szReg * 0.5f), 3.5f * s, lc, 10);
         tx += 14.0f * s;
+        float rowTopH = bm.szReg;
         if (!e.infraTag.empty()) {
             const ImU32 ic = InfraColor(e.infraTag, theme);
-            const ImVec2 is = DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(tx, ry + 1.5f * s),
+            const ImVec2 is = DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(tx, ry + 1.0f * s),
                                         e.infraTag.c_str(), theme.bgPill, ic, ScaleAlpha(ic, 0.45f));
             tx += is.x + 6.0f * s;
+            rowTopH = std::max(rowTopH, is.y + 3.0f * s);
         }
 
         std::string rightTxt;
@@ -170,7 +172,7 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
         }
         dl->AddText(bm.fReg, bm.szReg, ImVec2(tx, ry), theme.textPrimary,
                     FitText(bm.fReg, bm.szReg, e.title, x1 - rightW - tx).c_str());
-        ry += bm.szReg + 2.0f * s;
+        ry += rowTopH + 4.0f * s;
 
         std::string detail;
         ImU32 dcol = theme.textMuted;
@@ -228,7 +230,11 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
     float ry = yTop;
     for (size_t i = begin; i < end; ++i) {
         const WorldVehicleEntry& v = vehicles[i];
-        if (ry + bm.szReg + bm.szSmall + 16.0f * s > yMax) break;
+        const bool hasTask = !v.task.empty();
+        const bool hasCargo = !v.cargo.empty();
+        const float needH = bm.szReg + (hasTask ? (bm.szSmall + 3.0f * s) : 0.0f) +
+                            (hasCargo ? (bm.szSmall + 3.0f * s) : 0.0f) + 12.0f * s;
+        if (ry + needH > yMax) break;
         const ImU32 vc = VehicleKindColor(v, theme);
         const ImVec2 bs = DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(x0, ry + 1.0f * s),
                                     VehicleKindBadge(v), theme.bgPill, vc, ScaleAlpha(vc, 0.5f));
@@ -252,7 +258,16 @@ void DrawVehicleColumn(ImDrawList* dl, const std::vector<WorldVehicleEntry>& veh
                     FitText(bm.fReg, bm.szReg, v.displayName, x1 - rightW - (x0 + bs.x + 8.0f * s))
                         .c_str());
         ry += std::max(bm.szReg + 2.0f * s, 1.0f * s + bs.y + 3.0f * s);
-        if (!v.task.empty()) {
+        if (hasCargo) {
+            const std::string cargoDetail = "Cargo: " + FormatTrailerCargoSummary(v, strings);
+            const ImU32 cargoCol =
+                IsFreePreloadedTrailer(v) ? theme.emerald : theme.textSecondary;
+            dl->AddText(bm.fSmall, bm.szSmall, ImVec2(x0 + bs.x + 8.0f * s, ry), cargoCol,
+                        FitText(bm.fSmall, bm.szSmall, cargoDetail, x1 - (x0 + bs.x + 8.0f * s))
+                            .c_str());
+            ry += bm.szSmall + 3.0f * s;
+        }
+        if (hasTask) {
             const std::string detail = "Task: " + strings.QuestName(v.task, PrettifyName(v.task));
             dl->AddText(bm.fSmall, bm.szSmall, ImVec2(x0 + bs.x + 8.0f * s, ry), theme.textMuted,
                         FitText(bm.fSmall, bm.szSmall, detail, x1 - (x0 + bs.x + 8.0f * s)).c_str());
@@ -318,17 +333,23 @@ float DrawBoardHeader(ImDrawList* dl, const BoardMetrics& bm, const LevelInfo& l
                 boardState->tabPillW.Snap(pillW);
                 boardState->tabPillInit = true;
             } else {
-                boardState->tabPillX.Step(pillX, bm.dt, 420.0f, 34.0f);
-                boardState->tabPillW.Step(pillW, bm.dt, 420.0f, 34.0f);
+                boardState->tabPillX.Step(pillX, bm.dt, 780.0f, 55.85f);
+                boardState->tabPillW.Step(pillW, bm.dt, 780.0f, 55.85f);
             }
             pillX = std::max(bm.pmin.x + bm.pad, boardState->tabPillX.value);
             pillW = std::max(24.0f * s, std::min(boardState->tabPillW.value, maxTabRight - pillX));
         }
-        const ImVec2 tb0(pillX, y + (bm.szBold - tabSz) * 0.5f - 3.0f * s);
-        const ImVec2 tb1(pillX + pillW, y + (bm.szBold + tabSz) * 0.5f + 3.0f * s);
+        const ImVec2 tb0(tabX[tab], y + (bm.szBold - tabSz) * 0.5f - 3.0f * s);
+        const ImVec2 tb1(tabX[tab] + tabW[tab], y + (bm.szBold + tabSz) * 0.5f + 3.0f * s);
         DrawSkewedRibbon(dl, tb0, tb1, 5.0f * s, ScaleAlpha(theme.amber, 0.24f),
                          ScaleAlpha(theme.amber, 0.14f), ScaleAlpha(theme.amber, 0.65f), atlasTex,
                          ScaleAlpha(theme.amber, 0.14f));
+        dl->AddRectFilled(ImVec2(pillX + 1.0f * s, y + bm.szBold + 0.5f * s),
+                          ImVec2(pillX + pillW - 1.0f * s, y + bm.szBold + 4.5f * s),
+                          ScaleAlpha(theme.amber, 0.25f), 1.5f);
+        dl->AddRectFilled(ImVec2(pillX + 2.0f * s, y + bm.szBold + 1.5f * s),
+                          ImVec2(pillX + pillW - 2.0f * s, y + bm.szBold + 4.0f * s), theme.amber,
+                          1.0f);
     }
     for (int i = 0; i < 5; ++i) {
         if (!tabVis[i]) continue;
@@ -357,7 +378,7 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
     const float tileH = 74.0f * s;
     const size_t tileRows = std::max<size_t>(2, static_cast<size_t>(gridH / (tileH + 8.0f * s)));
     const size_t leftPerPage = tileRows * 2;
-    const float rightRowH = bm.szReg + bm.szSmall + 10.0f * s;
+    const float rightRowH = bm.szReg + bm.szSmall + 14.0f * s;
     const size_t rightPerPage =
         std::max<size_t>(3, static_cast<size_t>((bm.bodyH - bm.szSmall - 10.0f * s) / rightRowH));
 
@@ -442,9 +463,9 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
             const float tileProg =
                 (!boardState || bm.dt <= 0.001f)
                     ? 1.0f
-                    : hud_motion::StaggerProgress(bm.tabElapsed, local, 0.025f, 0.16f);
-            const float tyLift = (1.0f - tileProg) * 8.0f * s;
-            const float tAlpha = std::clamp(tileProg * std::max(0.25f, bm.openEase), 0.10f, 1.0f);
+                    : hud_motion::StaggerProgress(bm.tabElapsed, local, 0.014f, 0.11f);
+            const float tyLift = (1.0f - tileProg) * 4.0f * s;
+            const float tAlpha = std::clamp(0.82f + 0.18f * tileProg * bm.openEase, 0.82f, 1.0f);
             const float ty0 = baseTy0 + tyLift;
 
             const CargoDemandRow& cr = logi.cargoDemand[idx];
@@ -508,9 +529,14 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
                          FormatDistCompact(cr.sourceDist, bm.metric) + ")";
                 srcCol = theme.emerald;
             } else if (cr.localSpawnUnits > 0) {
-                srcStr = "Spawn: " + cr.localSpawnSummary + " (" +
-                         std::to_string(cr.localSpawnUnits) + ")";
-                srcCol = theme.cyan;
+                const bool isMapTrailer =
+                    cr.localSpawnSummary.find("Semi") != std::string::npos ||
+                    cr.localSpawnSummary.find("Trailer") != std::string::npos ||
+                    cr.localSpawnSummary.find("Flatbed") != std::string::npos ||
+                    cr.localSpawnSummary.find("Carrier") != std::string::npos;
+                srcStr = std::string(isMapTrailer ? "Trailer: " : "Map: ") +
+                         cr.localSpawnSummary + " (" + std::to_string(cr.localSpawnUnits) + ")";
+                srcCol = theme.emerald;
             } else if (!cr.unlockQuestTitle.empty()) {
                 srcStr = "Unlock via " + cr.unlockQuestTitle;
                 srcCol = theme.cyan;
@@ -544,12 +570,14 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
         const ImU32 bcol = StatusBadgeColor(oq.status, oq.sharesTrackedCargo, oq.onRoute, theme);
         dl->AddCircleFilled(ImVec2(rx0 + 4.0f * s, ry + bm.szReg * 0.5f), 3.5f * s, bcol, 10);
         float tx0 = rx0 + 13.0f * s;
+        float rowTopH = bm.szReg;
         if (!oq.infraTag.empty()) {
             const ImU32 icol = InfraColor(oq.infraTag, theme);
-            const ImVec2 iSz = DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(tx0, ry + 1.5f * s),
+            const ImVec2 iSz = DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(tx0, ry + 1.0f * s),
                                          oq.infraTag.c_str(), theme.bgPill, icol,
                                          ScaleAlpha(icol, 0.45f));
             tx0 += iSz.x + 6.0f * s;
+            rowTopH = std::max(rowTopH, iSz.y + 3.0f * s);
         }
         const std::string dstr = FormatDist(oq.minDist, bm.metric);
         const ImVec2 ds = bm.fSmall->CalcTextSizeA(bm.szSmall, 100.0f * s, 0.0f, dstr.c_str());
@@ -558,7 +586,7 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
                     dstr.c_str());
         dl->AddText(bm.fReg, bm.szReg, ImVec2(tx0, ry), theme.textPrimary,
                     FitText(bm.fReg, bm.szReg, oq.title, rx1 - ds.x - tx0 - 8.0f * s).c_str());
-        ry += bm.szReg + 1.0f * s;
+        ry += rowTopH + 3.0f * s;
 
         char rew[32]{};
         float rewW = 0.0f;
@@ -936,17 +964,32 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
             (planner && !planner->slotBudgetManual)
                 ? "Auto"
                 : (budget > 0 ? (std::to_string(budget) + "s") : "Unlim");
-        char st2[128];
-        std::snprintf(st2, sizeof(st2),
-                      "Budget: %s  ·  Auto-Bundle: %s  ·  Lock: %s  ·  Overpack: %s",
-                      budStr.c_str(), autoOn ? "ON" : "OFF", lockOn ? "LOCKED" : "OFF",
-                      overOn ? "ON" : "OFF");
         const float stSz = std::max(10.0f, bm.bsz - 0.5f * s);
-        dl->AddText(bm.fBold, stSz, ImVec2(smin.x + 12.0f * s, smin.y + 7.0f * s), theme.textPrimary,
+        dl->AddText(bm.fBold, stSz, ImVec2(smin.x + 12.0f * s, smin.y + 6.0f * s), theme.textPrimary,
                     FitText(bm.fBold, stSz, st1, smax.x - smin.x - 24.0f * s).c_str());
-        dl->AddText(bm.fSmall, stSz, ImVec2(smin.x + 12.0f * s, smin.y + 27.0f * s),
-                    theme.textSecondary,
-                    FitText(bm.fSmall, stSz, st2, smax.x - smin.x - 24.0f * s).c_str());
+        const float chipSz = std::max(12.0f * s, bm.bsz - 2.0f * s);
+        float cx = smin.x + 12.0f * s;
+        const float cy = smin.y + 26.0f * s;
+        const auto drawStatusChip = [&](const std::string& label, ImU32 bg, ImU32 fg, ImU32 border) {
+            if (cx >= smax.x - 36.0f * s) return;
+            const ImVec2 ts = bm.fBold->CalcTextSizeA(chipSz, 200.0f * s, 0.0f, label.c_str());
+            if (cx + ts.x + 11.0f * s > smax.x - 8.0f * s) return;
+            const ImVec2 chip =
+                DrawBadge(dl, bm.fBold, chipSz, ImVec2(cx, cy), label.c_str(), bg, fg, border);
+            cx += chip.x + 6.0f * s;
+        };
+        drawStatusChip("BUDGET " + budStr, ScaleAlpha(theme.cyan, 0.14f), theme.cyan, theme.cyan);
+        drawStatusChip(autoOn ? "AUTO-BUNDLE ON" : "AUTO-BUNDLE OFF",
+                       autoOn ? ScaleAlpha(theme.emerald, 0.15f) : theme.bgPill,
+                       autoOn ? theme.emerald : theme.textMuted,
+                       autoOn ? theme.emerald : theme.border);
+        drawStatusChip(lockOn ? "PLAN LOCKED" : "LOCK OFF",
+                       lockOn ? ScaleAlpha(theme.warn, 0.18f) : theme.bgPill,
+                       lockOn ? theme.warn : theme.textMuted, lockOn ? theme.warn : theme.border);
+        drawStatusChip(overOn ? "OVERPACK ON" : "OVERPACK OFF",
+                       overOn ? ScaleAlpha(theme.amber, 0.16f) : theme.bgPill,
+                       overOn ? theme.amber : theme.textMuted,
+                       overOn ? theme.amber : theme.border);
     }
 
     return BoardPageResult{1, 0};
@@ -975,8 +1018,22 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
                       pg.curPage + 1, pg.totalPages,
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     }
-    dl->AddText(bm.fSmall, bm.bsz, ImVec2(bm.pmin.x + bm.pad, bm.pmax.y - bm.bsz - 10.0f * s),
-                theme.textMuted, hintBuf);
+    const ImVec2 hPos(bm.pmin.x + bm.pad, bm.pmax.y - bm.bsz - 10.0f * s);
+    dl->AddText(bm.fSmall, bm.bsz, hPos, theme.textMuted, hintBuf);
+    if (tab != kBoardTabLegend && tab != kBoardTabSettings && pg.totalPages > 1) {
+        const ImVec2 hs = bm.fSmall->CalcTextSizeA(bm.bsz, 480.0f * s, 0.0f, hintBuf);
+        float pipX = hPos.x + hs.x + 14.0f * s;
+        const float pipY = hPos.y + bm.bsz * 0.52f;
+        const int maxPips = std::min(pg.totalPages, 12);
+        for (int pi = 0; pi < maxPips; ++pi) {
+            const bool cur = (pi == pg.curPage);
+            const float pw = (cur ? 14.0f : 6.0f) * s;
+            if (pipX + pw > bm.pmax.x - bm.pad - 220.0f * s) break;
+            dl->AddRectFilled(ImVec2(pipX, pipY - 2.5f * s), ImVec2(pipX + pw, pipY + 2.5f * s),
+                              cur ? theme.amber : IM_COL32(148, 163, 184, 96), 2.5f * s);
+            pipX += pw + 4.0f * s;
+        }
+    }
 
     if (tab != kBoardTabSettings && session &&
         (session->missionsCompleted > 0 || session->cargoUnitsDelivered > 0 ||
@@ -1046,13 +1103,16 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                 boardState->openSpring.Snap(1.0f);
                 boardState->tabElapsedSec = 1.0f;
             } else {
-                boardState->openSpring.Step(1.0f, bm.dt, 380.0f, 39.0f, 0.005f, 0.02f);
+                if (boardState->openSpring.value < 0.55f) {
+                    boardState->openSpring.Snap(0.55f);
+                }
+                boardState->openSpring.Step(1.0f, bm.dt, 625.0f, 50.0f, 0.005f, 0.02f);
                 boardState->tabElapsedSec = bm.dt;
             }
             boardState->lastTab = tab;
             boardState->wasOpen = true;
         } else {
-            boardState->openSpring.Step(1.0f, bm.dt, 380.0f, 39.0f, 0.005f, 0.02f);
+            boardState->openSpring.Step(1.0f, bm.dt, 625.0f, 50.0f, 0.005f, 0.02f);
             if (tab != boardState->lastTab) {
                 boardState->lastTab = tab;
                 boardState->tabElapsedSec = (bm.dt <= 0.001f) ? 1.0f : bm.dt;
@@ -1061,7 +1121,7 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                     (bm.dt <= 0.001f) ? 1.0f : std::min(1.0f, boardState->tabElapsedSec + bm.dt);
             }
         }
-        bm.openEase = std::clamp(boardState->openSpring.value, 0.0f, 1.0f);
+        bm.openEase = std::clamp(boardState->openSpring.value, 0.55f, 1.0f);
         bm.tabElapsed = boardState->tabElapsedSec;
     }
 
@@ -1070,7 +1130,7 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
     const float marginY = 96.0f * std::min(1.0f, s);
     bm.bw = std::min(1120.0f * s, std::max(320.0f, layout.safeW - marginX));
     bm.bh = std::min(620.0f * s, std::max(240.0f, layout.displayH - marginY));
-    const float ySlide = (1.0f - bm.openEase) * 14.0f * s;
+    const float ySlide = (1.0f - bm.openEase) * 8.0f * s;
     bm.pmin = ImVec2(layout.safeCenterX - bm.bw * 0.5f, (layout.displayH - bm.bh) * 0.5f + ySlide);
     bm.pmax = ImVec2(bm.pmin.x + bm.bw, bm.pmin.y + bm.bh);
     bm.pad = 18.0f * s;
