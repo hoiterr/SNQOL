@@ -3,6 +3,7 @@
 // comparison renderer for Horizon Phase 1 (road_graph + progression).
 #include "imgui.h"
 #include "json.hpp"
+#include "level_loader.h"
 #include "logistics.h"
 #include "progression.h"
 #include "road_graph.h"
@@ -21,169 +22,17 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
 
 namespace {
 
-std::string ReadText(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in.is_open()) return {};
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-std::string GetStr(const json& j, const char* k, std::string def = {}) {
-    auto it = j.find(k);
-    return (it != j.end() && it->is_string()) ? it->get<std::string>() : def;
-}
-
-int GetInt(const json& j, const char* k, int def = 0) {
-    auto it = j.find(k);
-    if (it == j.end() || it->is_null()) return def;
-    if (it->is_number_integer()) return it->get<int>();
-    if (it->is_number()) return static_cast<int>(it->get<double>());
-    return def;
-}
-
-float GetFlt(const json& j, const char* k, float def = 0.0f) {
-    auto it = j.find(k);
-    return (it != j.end() && it->is_number()) ? static_cast<float>(it->get<double>()) : def;
-}
-
-const json& GetArr(const json& j, const char* k) {
-    static const json empty = json::array();
-    auto it = j.find(k);
-    return (it != j.end() && it->is_array()) ? *it : empty;
-}
-
-std::vector<std::string> GetStrs(const json& j) {
-    std::vector<std::string> out;
-    if (!j.is_array()) return out;
-    for (const auto& x : j) {
-        if (x.is_string()) out.push_back(x.get<std::string>());
-    }
-    return out;
-}
-
-Quest ParseQuestJson(const json& j) {
-    Quest q;
-    q.id = GetStr(j, "id");
-    q.name = GetStr(j, "name", q.id);
-    q.kind = GetStr(j, "kind");
-    q.giver = GetStr(j, "giver");
-    q.employer = GetStr(j, "employer");
-    q.region = GetStr(j, "region");
-    q.infraTag = GetStr(j, "infra");
-    q.recommendedTruck = GetStr(j, "recommendedTruck");
-    q.money = GetInt(j, "money");
-    q.exp = GetInt(j, "exp");
-    q.blockers = GetStrs(GetArr(j, "blockers"));
-    for (const auto& u : GetArr(j, "unlocks")) {
-        if (!u.is_object()) continue;
-        QuestUnlock qu;
-        qu.map = GetStr(u, "m");
-        qu.zone = GetStr(u, "z");
-        qu.kind = GetStr(u, "kind");
-        if (u.contains("loads") && u["loads"].is_array()) {
-            for (const auto& l : u["loads"]) {
-                if (l.is_object()) qu.loads.push_back(ZoneCargo{GetStr(l, "c"), GetInt(l, "n", -1)});
-            }
-        }
-        q.unlocks.push_back(std::move(qu));
-    }
-    for (const auto& s : GetArr(j, "stages")) {
-        if (!s.is_object()) continue;
-        QuestStage st;
-        st.zones = GetStrs(GetArr(s, "zones"));
-        st.desc = GetStr(s, "desc");
-        for (const auto& d : GetArr(s, "deliveries")) {
-            if (!d.is_object()) continue;
-            st.deliveries.push_back(
-                StageDelivery{GetStr(d, "m"), GetStr(d, "z"), GetStr(d, "c"), GetInt(d, "n", 1)});
-        }
-        for (const auto& sp : GetArr(s, "spawns")) {
-            if (!sp.is_object()) continue;
-            st.spawns.push_back(
-                StageDelivery{GetStr(sp, "m"), GetStr(sp, "z"), GetStr(sp, "c"), GetInt(sp, "n", 1)});
-        }
-        for (const auto& t : GetArr(s, "trucks")) {
-            if (!t.is_object()) continue;
-            st.trucks.push_back(StageTruck{GetStr(t, "m"), GetStr(t, "z"), GetStr(t, "t")});
-        }
-        for (const auto& rp : GetArr(s, "repairs")) {
-            if (!rp.is_object()) continue;
-            st.repairs.push_back(StageTruck{GetStr(rp, "m"), GetStr(rp, "z"), GetStr(rp, "t")});
-        }
-        for (const auto& v : GetArr(s, "visits")) {
-            if (!v.is_object()) continue;
-            st.visits.push_back(StageZoneRef{GetStr(v, "m"), GetStr(v, "z")});
-        }
-        for (const auto& a : GetArr(s, "actions")) {
-            if (!a.is_object()) continue;
-            st.actions.push_back(StageZoneRef{GetStr(a, "m"), GetStr(a, "z")});
-        }
-        q.stages.push_back(std::move(st));
-    }
-    return q;
-}
-
 bool LoadLevel(const fs::path& dataDir, const std::string& id, LevelInfo& lv) {
-    lv = LevelInfo{};
-    lv.id = id;
-    json j = json::parse(ReadText(dataDir / "levels" / (id + ".json")), nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return false;
-    lv.region = GetStr(j, "region");
-    lv.image = GetStr(j, "image");
-    lv.mapX = GetFlt(j, "mapX");
-    lv.mapZ = GetFlt(j, "mapZ");
-    for (const auto& z : GetArr(j, "zones")) {
-        if (!z.is_object()) continue;
-        Zone zn;
-        zn.name = GetStr(z, "n");
-        zn.label = GetStr(z, "label");
-        zn.x = GetFlt(z, "x");
-        zn.z = GetFlt(z, "z");
-        zn.types = GetStrs(GetArr(z, "types"));
-        zn.gatewayToMap = GetStr(z, "gwTo");
-        for (const auto& ld : GetArr(z, "loads")) {
-            if (ld.is_object()) zn.loads.push_back(ZoneCargo{GetStr(ld, "c"), GetInt(ld, "n", -1)});
-        }
-        for (const auto& cr : GetArr(z, "crafts")) {
-            if (!cr.is_object()) continue;
-            CraftRecipe rec;
-            rec.output = GetStr(cr, "out");
-            rec.outCount = GetInt(cr, "n", 1);
-            for (const auto& in : GetArr(cr, "in")) {
-                if (!in.is_object()) continue;
-                ZoneCargo zc{GetStr(in, "c"), GetInt(in, "n", 1)};
-                if (!zc.cargo.empty()) rec.inputs.push_back(std::move(zc));
-            }
-            if (!rec.output.empty()) zn.crafts.push_back(std::move(rec));
-        }
-        lv.zones.push_back(std::move(zn));
-    }
-    for (const auto& q : GetArr(j, "tasks")) {
-        if (q.is_object()) lv.quests.push_back(ParseQuestJson(q));
-    }
-    if (!lv.region.empty()) {
-        json cj =
-            json::parse(ReadText(dataDir / "contracts" / (lv.region + ".json")), nullptr, false);
-        if (cj.is_array()) {
-            for (const auto& q : cj) {
-                if (q.is_object()) lv.quests.push_back(ParseQuestJson(q));
-            }
-        }
-    }
-    for (size_t i = 0; i < lv.zones.size(); ++i) lv.zoneIndex[lv.zones[i].name] = i;
-    for (size_t i = 0; i < lv.quests.size(); ++i) lv.questIndex[lv.quests[i].id] = i;
-    lv.loaded = true;
-    return true;
+    return LoadLevelJsonInfo(lv, id, dataDir.string(), false);
 }
 
 struct ImageRGBA {
@@ -308,15 +157,15 @@ int main(int argc, char** argv) {
 
     // 2. Verify World Vehicles & Free Trailers table
     std::unordered_map<std::string, std::vector<WorldVehicleEntry>> worldVehicles;
-    assert(LoadWorldVehiclesJson(ReadText(dataDir / "roads" / "trucks.json"), worldVehicles));
+    assert(LoadWorldVehiclesFromDataDir(dataDir.string(), worldVehicles));
     assert(worldVehicles.size() >= 60);
     std::cout << "[PASS] Loaded world vehicles/trailers across " << worldVehicles.size()
               << " levels\n";
 
     // 3. Load strings & Alaska levels
     StringTable strings;
-    assert(strings.LoadNamesJsonText(ReadText(dataDir / "names.json")));
-    assert(strings.LoadStringsJsonText(ReadText(dataDir / "strings.json")));
+    assert(strings.LoadNamesJsonText(ReadFileTextUtf8((dataDir / "names.json").string())));
+    assert(strings.LoadStringsJsonText(ReadFileTextUtf8((dataDir / "strings.json").string())));
 
     LevelInfo pedro, mountain, northPort, whiteValley, blackRiver;
     assert(LoadLevel(dataDir, "level_us_02_04_new", pedro));
@@ -934,11 +783,12 @@ int main(int argc, char** argv) {
         reqB.save = saveB;
 
         AsyncLogisticsQueue queue;
-        bool skippedA = false, skippedB = false;
-        assert(queue.Submit(reqA, &skippedA));
-        assert(!skippedA);
-        assert(queue.Submit(reqB, &skippedB));
-        assert(!skippedB);  // Must NOT be skipped as clean!
+        assert(queue.Submit(reqA));
+        assert(!queue.Submit(reqA));  // Identical request must hit clean cache
+        assert(queue.Submit(reqB));   // Phased building flip must NOT be skipped as clean!
+        const AsyncLogisticsStats qStats = queue.GetStats();
+        assert(qStats.skippedClean == 1);
+        assert(qStats.submitted == 2);
 
         std::cout << "[PASS] C++20 live ModelsPhaseBuildingManager bridge routing (Main: "
                   << static_cast<int>(unbuiltMain.roadMeters) << "m -> "
@@ -1019,7 +869,7 @@ int main(int argc, char** argv) {
     // 15. Fuel & Refueling Intelligence + Live FuelRangeEstimator regression suite
     {
         std::unordered_map<std::string, std::vector<WorldVehicleEntry>> vehMap;
-        assert(LoadWorldVehiclesJson(ReadText(dataDir / "roads" / "trucks.json"), vehMap));
+        assert(LoadWorldVehiclesFromDataDir(dataDir.string(), vehMap));
 
         // 15a. Island Lake (zero fuel stations, 7 parked fuel trailers): must locate nearest fuel trailer
         LevelInfo islandLv;
@@ -1345,7 +1195,7 @@ int main(int argc, char** argv) {
         // 17b. P2: World Vehicles Board filters completed task vehicles, matches live positions
         //      case-insensitively, and distinguishes Water Tankers from Fuel Trailers.
         std::unordered_map<std::string, std::vector<WorldVehicleEntry>> allVehs;
-        assert(LoadWorldVehiclesJson(ReadText(dataDir / "roads" / "trucks.json"), allVehs));
+        assert(LoadWorldVehiclesFromDataDir(dataDir.string(), allVehs));
         const auto amurVehIt = allVehs.find("level_ru_04_01");
         assert(amurVehIt != allVehs.end() && !amurVehIt->second.empty());
         SaveState vSave;
@@ -4976,6 +4826,57 @@ int main(int argc, char** argv) {
 
             std::cout << "[PASS] Suite 34: Island Lake Lumber Mill Revival loose world cargo + gateway routing verified "
                          "(PNG=/tmp/island_lake_loose_cargo.png & /tmp/island_lake_gateway.png)\n";
+        }
+        // 35. Unified src/level_loader.h verification (roadGrid, typeMask, indexes, safe malformed JSON)
+        {
+            LevelInfo fullBr;
+            std::string err;
+            assert(LoadLevelJsonInfo(fullBr, "level_us_01_01", dataDir.string(), true, &err));
+            assert(err.empty());
+            assert(fullBr.loaded);
+            assert(fullBr.roadGrid && fullBr.roadGrid->loaded());
+            assert(!fullBr.zones.empty() && fullBr.zoneIndex.size() <= fullBr.zones.size());
+            assert(!fullBr.quests.empty() && fullBr.questIndex.size() <= fullBr.quests.size());
+            bool sawMask = false;
+            for (const Zone& z : fullBr.zones) {
+                assert(z.typeMask == ComputeZoneTypeMask(z.types));
+                if (z.typeMask != 0) sawMask = true;
+            }
+            assert(sawMask);
+
+            LevelInfo missingLvl;
+            std::string missErr;
+            assert(!LoadLevelJsonInfo(missingLvl, "level_does_not_exist_99", dataDir.string(), true,
+                                      &missErr));
+            assert(!missingLvl.loaded && !missErr.empty());
+
+            // Malformed / wrong-typed JSON must never throw nlohmann::json::type_error
+            const nlohmann::json badQuest = nlohmann::json::parse(R"({
+                "id": 12345,
+                "name": ["not-a-string"],
+                "money": "lots",
+                "exp": 42.9,
+                "blockers": [1, "VALID_BLOCKER", null],
+                "unlocks": [42, {"m": 99, "z": "Z1", "loads": [{"c": "CargoBricks", "n": "bad"}]}],
+                "stages": ["oops", {"zones": [null, "S1"], "deliveries": [{"z": "D1", "c": "CargoFuel", "n": 2}]}]
+            })");
+            const Quest parsed = ParseQuest(badQuest);
+            assert(parsed.id.empty());
+            assert(parsed.money == 0);
+            assert(parsed.exp == 42);
+            assert(parsed.blockers.size() == 1 && parsed.blockers[0] == "VALID_BLOCKER");
+            assert(parsed.unlocks.size() == 1 && parsed.unlocks[0].zone == "Z1");
+            assert(parsed.unlocks[0].loads.size() == 1 && parsed.unlocks[0].loads[0].count == -1);
+            assert(parsed.stages.size() == 1 && parsed.stages[0].deliveries.size() == 1);
+            assert(ParseQuest(nlohmann::json::array()).id.empty());
+
+            std::unordered_map<std::string, std::vector<WorldVehicleEntry>> missingVehs;
+            std::string vehErr;
+            assert(!LoadWorldVehiclesFromDataDir((dataDir / "nonexistent_dir").string(),
+                                                 missingVehs, &vehErr));
+            assert(missingVehs.empty() && !vehErr.empty());
+
+            std::cout << "[PASS] Suite 35: Unified level_loader (roadGrid, typeMask, indexes, safe JSON) verified\n";
         }
     }
 

@@ -41,12 +41,14 @@ CXX="${LLVM_MINGW}/x86_64-w64-mingw32-clang++"
 CXXFLAGS=(
     -std=c++20 -O2 -DNDEBUG
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS
-    -I"$ROOT/src" -I"$ROOT/third_party" -I"$ROOT/third_party/imgui"
-    -I"$ROOT/third_party/imgui/backends"
+    -I"$ROOT/src" -isystem "$ROOT/third_party" -isystem "$ROOT/third_party/imgui"
+    -isystem "$ROOT/third_party/imgui/backends"
 )
+MOD_WARN_FLAGS=(-Wall -Wextra -Wno-unused-parameter)
 MOD_SRCS=(
     src/common.cpp
     src/text.cpp
+    src/level_loader.cpp
     src/game.cpp
     src/data.cpp
     src/logistics.cpp
@@ -88,11 +90,21 @@ mkdir -p "$OBJ_DIR" "$ROOT/dist"
 
 # Invalidate cached objects if compiler path or CXXFLAGS changed.
 FLAGS_STAMP="$OBJ_DIR/.flags"
-CUR_FLAGS="$CXX ${CXXFLAGS[*]}"
+CUR_FLAGS="$CXX ${CXXFLAGS[*]} | ${MOD_WARN_FLAGS[*]}"
 if [[ ! -f "$FLAGS_STAMP" ]] || [[ "$(cat "$FLAGS_STAMP")" != "$CUR_FLAGS" ]]; then
     rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.d
     printf '%s\n' "$CUR_FLAGS" > "$FLAGS_STAMP"
 fi
+
+is_mod_src() {
+    local candidate="$1" m
+    for m in "${MOD_SRCS[@]}"; do
+        if [[ "$m" == "$candidate" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 obj_for() {
     local flat="${1//\//__}"
@@ -160,8 +172,12 @@ compile_units() {
     for src in "${stale_srcs[@]}"; do
         obj="$(obj_for "$src")"
         dep="$(dep_for "$src")"
+        local -a unit_flags=("${CXXFLAGS[@]}")
+        if is_mod_src "$src"; then
+            unit_flags+=("${MOD_WARN_FLAGS[@]}")
+        fi
         echo "     CC $src"
-        "$CXX" "${CXXFLAGS[@]}" -MMD -MP -MF "$dep" -c "$src" -o "$obj" &
+        "$CXX" "${unit_flags[@]}" -MMD -MP -MF "$dep" -c "$src" -o "$obj" &
         pids+=("$!")
         names+=("$src")
         if (( ${#pids[@]} >= JOBS )); then
