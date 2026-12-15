@@ -27,10 +27,33 @@ IDXGISwapChain* g_swapchain = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 HWND g_hwnd = nullptr;
 bool g_imguiReady = false;
-PresentFn g_originalPresent = nullptr;
-ResizeBuffersFn g_originalResizeBuffers = nullptr;
+SafeVtableHook g_presentHook(/*autoUninstall=*/false);
+SafeVtableHook g_resizeBuffersHook(/*autoUninstall=*/false);
+std::atomic<bool> g_overlayActive{false};
+ThrottledErrorGuard g_presentErrorGuard(5.0);
+ThrottledErrorGuard g_drawErrorGuard(5.0);
+ThrottledErrorGuard g_resizeErrorGuard(5.0);
 std::mutex g_renderMutex;
 UiFonts g_fonts{};
+
+bool Win32PageProtect(void* addr, size_t size, bool makeWritable, uintptr_t& stateToken) {
+    if (!addr || size == 0) return false;
+    if (makeWritable) {
+        DWORD oldProtect = 0;
+        if (!VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            return false;
+        }
+        stateToken = static_cast<uintptr_t>(oldProtect);
+        return true;
+    }
+    DWORD dummy = 0;
+    return VirtualProtect(addr, size, static_cast<DWORD>(stateToken), &dummy) != FALSE;
+}
+
+bool IsDxgiDeviceLost(HRESULT hr) noexcept {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
 
 bool g_keyDown[256]{};
 bool g_altKeyDown[256]{};
@@ -716,12 +739,19 @@ void CreateRenderTarget() {
         g_rtv->Release();
         g_rtv = nullptr;
     }
+    if (!g_swapchain || !g_device) return;
+    if (FAILED(g_device->GetDeviceRemovedReason())) return;
+
     ID3D11Texture2D* backBuffer = nullptr;
-    if (SUCCEEDED(g_swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                         reinterpret_cast<void**>(&backBuffer))) &&
-        backBuffer) {
-        g_device->CreateRenderTargetView(backBuffer, nullptr, &g_rtv);
+    const HRESULT hrBuf = g_swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                                 reinterpret_cast<void**>(&backBuffer));
+    if (SUCCEEDED(hrBuf) && backBuffer) {
+        const HRESULT hrRtv = g_device->CreateRenderTargetView(backBuffer, nullptr, &g_rtv);
         backBuffer->Release();
+        if (FAILED(hrRtv) && g_rtv) {
+            g_rtv->Release();
+            g_rtv = nullptr;
+        }
     }
 }
 
@@ -732,12 +762,17 @@ void ShutdownImGui() {
     g_data.SetDevice(nullptr);
     g_frameLogiGen = 0;
     g_frameLogiLevel.clear();
+    g_minimalLevel.clear();
+    g_minimalSaveRev = ~0ULL;
+    g_lockedPlanApplied = false;
     g_hudState.Reset();
     if (g_imguiReady) {
+        g_imguiReady = false;
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        g_imguiReady = false;
+        if (ImGui::GetCurrentContext() != nullptr) {
+            ImGui::DestroyContext();
+        }
         g_fonts = {};
     }
     if (g_rtv) {
@@ -752,6 +787,8 @@ void ShutdownImGui() {
         g_device->Release();
         g_device = nullptr;
     }
+    g_swapchain = nullptr;
+    g_hwnd = nullptr;
 }
 
 void LoadUiFonts(ImGuiIO& io) {
@@ -773,36 +810,62 @@ void LoadUiFonts(ImGuiIO& io) {
 }
 
 void InitImGui() {
+    if (g_imguiReady || !g_device || !g_context || !g_hwnd) return;
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    io.ConfigErrorRecovery = true;
+    io.ConfigErrorRecoveryEnableAssert = false;
+    io.ConfigErrorRecoveryEnableTooltip = false;
     LoadUiFonts(io);
     ApplyUiTheme();
-    ImGui_ImplWin32_Init(g_hwnd);
-    ImGui_ImplDX11_Init(g_device, g_context);
+    if (!ImGui_ImplWin32_Init(g_hwnd)) {
+        ImGui::DestroyContext();
+        g_fonts = {};
+        return;
+    }
+    if (!ImGui_ImplDX11_Init(g_device, g_context)) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        g_fonts = {};
+        return;
+    }
     g_imguiReady = true;
     Log("overlay: ImGui ready on hwnd=%p device=%p", reinterpret_cast<void*>(g_hwnd),
         reinterpret_cast<void*>(g_device));
 }
 
 bool EnsureDevice(IDXGISwapChain* swapchain) {
+    if (!swapchain) return false;
     ID3D11Device* device = nullptr;
     if (FAILED(swapchain->GetDevice(__uuidof(ID3D11Device),
                                     reinterpret_cast<void**>(&device))) ||
         !device) {
         return false;
     }
+    if (FAILED(device->GetDeviceRemovedReason())) {
+        device->Release();
+        ShutdownImGui();
+        return false;
+    }
     DXGI_SWAP_CHAIN_DESC desc{};
-    swapchain->GetDesc(&desc);
+    if (FAILED(swapchain->GetDesc(&desc)) || !desc.OutputWindow) {
+        device->Release();
+        return false;
+    }
     const HWND hwnd = desc.OutputWindow;
 
     if (device != g_device) {
         ShutdownImGui();
         g_device = device;  // keep the reference returned by GetDevice
         g_device->GetImmediateContext(&g_context);
+        if (!g_context) {
+            ShutdownImGui();
+            return false;
+        }
         g_data.SetDevice(g_device);
         g_swapchain = swapchain;
         g_hwnd = hwnd;
@@ -811,17 +874,27 @@ bool EnsureDevice(IDXGISwapChain* swapchain) {
     } else {
         device->Release();
         if (hwnd != g_hwnd) {
-            ImGui_ImplWin32_Shutdown();
-            g_hwnd = hwnd;
-            ImGui_ImplWin32_Init(g_hwnd);
+            if (g_imguiReady) {
+                ImGui_ImplWin32_Shutdown();
+                g_hwnd = hwnd;
+                if (!ImGui_ImplWin32_Init(g_hwnd)) {
+                    ImGui_ImplDX11_Shutdown();
+                    if (ImGui::GetCurrentContext() != nullptr) ImGui::DestroyContext();
+                    g_imguiReady = false;
+                    g_fonts = {};
+                }
+            } else {
+                g_hwnd = hwnd;
+            }
         }
         if (swapchain != g_swapchain) {
             g_swapchain = swapchain;
             CreateRenderTarget();
         }
+        if (!g_imguiReady) InitImGui();
         if (!g_rtv) CreateRenderTarget();
     }
-    return g_imguiReady && g_rtv != nullptr;
+    return g_imguiReady && g_rtv != nullptr && g_context != nullptr;
 }
 
 float HalfToFloat(uint16_t h) {
@@ -946,64 +1019,158 @@ void CaptureBackbuffer() {
     back->Release();
 }
 
+struct RenderTargetRestoreGuard {
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11RenderTargetView* prevRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11DepthStencilView* prevDsv = nullptr;
+
+    explicit RenderTargetRestoreGuard(ID3D11DeviceContext* context) : ctx(context) {
+        if (ctx) {
+            ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, &prevDsv);
+        }
+    }
+
+    ~RenderTargetRestoreGuard() {
+        if (ctx) {
+            ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
+        }
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            if (prevRtvs[i]) prevRtvs[i]->Release();
+        }
+        if (prevDsv) prevDsv->Release();
+    }
+
+    RenderTargetRestoreGuard(const RenderTargetRestoreGuard&) = delete;
+    RenderTargetRestoreGuard& operator=(const RenderTargetRestoreGuard&) = delete;
+};
+
 HRESULT WINAPI ResizeBuffersHook(IDXGISwapChain* swapchain, UINT count, UINT width, UINT height,
                                   DXGI_FORMAT format, UINT flags) {
-    std::unique_lock<std::mutex> lock(g_renderMutex);
-    if (swapchain == g_swapchain && g_rtv) {
-        g_hudBlur.ReleaseTargets();
-        g_blurTex = 0;
-        if (g_context) g_context->OMSetRenderTargets(0, nullptr, nullptr);
-        g_rtv->Release();
-        g_rtv = nullptr;
+    const auto origResize = g_resizeBuffersHook.Original<ResizeBuffersFn>();
+    if (!origResize) return E_FAIL;
+
+    if (!g_overlayActive.load(std::memory_order_acquire) ||
+        !g_running.load(std::memory_order_acquire)) {
+        return origResize(swapchain, count, width, height, format, flags);
     }
-    lock.unlock();
-    const HRESULT hr = g_originalResizeBuffers(swapchain, count, width, height, format, flags);
-    lock.lock();
-    if (SUCCEEDED(hr) && swapchain == g_swapchain) CreateRenderTarget();
+
+    auto logErr = [](const std::string& msg) { Log("%s", msg.c_str()); };
+    try {
+        std::lock_guard<std::mutex> lock(g_renderMutex);
+        if (swapchain == g_swapchain) {
+            g_hudBlur.ReleaseTargets();
+            g_blurTex = 0;
+            if (g_context) g_context->OMSetRenderTargets(0, nullptr, nullptr);
+            if (g_rtv) {
+                g_rtv->Release();
+                g_rtv = nullptr;
+            }
+        }
+    } catch (const std::exception& e) {
+        g_resizeErrorGuard.Report("ResizeBuffersHook(pre)",
+                                  e.what() ? e.what() : "(null what)", logErr);
+    } catch (...) {
+        g_resizeErrorGuard.Report("ResizeBuffersHook(pre)", "unknown non-std exception", logErr);
+    }
+
+    const HRESULT hr = origResize(swapchain, count, width, height, format, flags);
+
+    try {
+        std::lock_guard<std::mutex> lock(g_renderMutex);
+        if (IsDxgiDeviceLost(hr)) {
+            ShutdownImGui();
+        } else if (SUCCEEDED(hr) && swapchain == g_swapchain &&
+                   g_overlayActive.load(std::memory_order_acquire)) {
+            CreateRenderTarget();
+        }
+    } catch (const std::exception& e) {
+        g_resizeErrorGuard.Report("ResizeBuffersHook(post)",
+                                  e.what() ? e.what() : "(null what)", logErr);
+    } catch (...) {
+        g_resizeErrorGuard.Report("ResizeBuffersHook(post)", "unknown non-std exception", logErr);
+    }
     return hr;
 }
 
 HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) {
-    std::unique_lock<std::mutex> lock(g_renderMutex);
-    if (!EnsureDevice(swapchain)) {
-        lock.unlock();
-        return g_originalPresent(swapchain, syncInterval, flags);
+    const auto origPresent = g_presentHook.Original<PresentFn>();
+    if (!origPresent) return E_FAIL;
+
+    if (!g_overlayActive.load(std::memory_order_acquire) ||
+        !g_running.load(std::memory_order_acquire)) {
+        return origPresent(swapchain, syncInterval, flags);
     }
 
-    HandleHotkeys();
-    const bool needBlur =
-        g_config.frostedGlass &&
-        (g_config.showLogisticsBoard ||
-         ((g_config.hudPreset != 3) &&
-          (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
-           g_config.showNearbyNeeds)));
-    g_blurTex =
-        needBlur ? g_hudBlur.CaptureAndBlur(g_device, g_context, g_swapchain) : static_cast<ImTextureID>(0);
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
-    DrawFrame();
-    ImGui::Render();
-    ID3D11RenderTargetView* prevRtv = nullptr;
-    ID3D11DepthStencilView* prevDsv = nullptr;
-    g_context->OMGetRenderTargets(1, &prevRtv, &prevDsv);
-    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    g_context->OMSetRenderTargets(1, &prevRtv, prevDsv);
-    if (prevRtv) prevRtv->Release();
-    if (prevDsv) prevDsv->Release();
-    if (g_capturePending) {
-        CaptureBackbuffer();
-        g_capturePending = false;
-        if (!g_captureLevel.empty()) g_lastCapturedLevel = g_captureLevel;
+    auto logErr = [](const std::string& msg) { Log("%s", msg.c_str()); };
+    try {
+        std::lock_guard<std::mutex> lock(g_renderMutex);
+        if (g_overlayActive.load(std::memory_order_acquire) &&
+            g_running.load(std::memory_order_acquire) && EnsureDevice(swapchain)) {
+            HandleHotkeys();
+            const bool needBlur =
+                g_config.frostedGlass &&
+                (g_config.showLogisticsBoard ||
+                 ((g_config.hudPreset != 3) &&
+                  (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
+                   g_config.showNearbyNeeds)));
+            g_blurTex = needBlur
+                            ? g_hudBlur.CaptureAndBlur(g_device, g_context, g_swapchain)
+                            : static_cast<ImTextureID>(0);
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+
+            bool drawOk = false;
+            try {
+                DrawFrame();
+                drawOk = true;
+            } catch (const std::exception& e) {
+                g_drawErrorGuard.Report("DrawFrame", e.what() ? e.what() : "(null what)", logErr);
+            } catch (...) {
+                g_drawErrorGuard.Report("DrawFrame", "unknown non-std exception", logErr);
+            }
+
+            if (drawOk) {
+                ImGui::Render();
+                {
+                    RenderTargetRestoreGuard rtvGuard(g_context);
+                    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+                    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                }
+                if (g_capturePending) {
+                    CaptureBackbuffer();
+                    g_capturePending = false;
+                    if (!g_captureLevel.empty()) g_lastCapturedLevel = g_captureLevel;
+                }
+            } else {
+                ImGui::EndFrame();
+            }
+        }
+    } catch (const std::exception& e) {
+        g_presentErrorGuard.Report("PresentHook", e.what() ? e.what() : "(null what)", logErr);
+    } catch (...) {
+        g_presentErrorGuard.Report("PresentHook", "unknown non-std exception", logErr);
     }
-    lock.unlock();
-    return g_originalPresent(swapchain, syncInterval, flags);
+
+    const HRESULT hr = origPresent(swapchain, syncInterval, flags);
+    if (IsDxgiDeviceLost(hr)) {
+        try {
+            std::lock_guard<std::mutex> lock(g_renderMutex);
+            ShutdownImGui();
+        } catch (...) {
+        }
+    }
+    return hr;
 }
 
 }  // namespace
 
 bool InstallOverlay() {
+    if (g_presentHook.IsInstalled() && g_resizeBuffersHook.IsInstalled()) {
+        g_overlayActive.store(true, std::memory_order_release);
+        return true;
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = DefWindowProcW;
@@ -1015,6 +1182,7 @@ bool InstallOverlay() {
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
         Log("overlay: dummy window creation failed");
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
         return false;
     }
 
@@ -1041,44 +1209,85 @@ bool InstallOverlay() {
                                            D3D11_SDK_VERSION, &sd, &dummySwap, &dummyDevice,
                                            &featureLevel, &dummyContext);
     }
+
+    auto cleanupDummy = [&]() {
+        if (dummySwap) {
+            dummySwap->Release();
+            dummySwap = nullptr;
+        }
+        if (dummyContext) {
+            dummyContext->Release();
+            dummyContext = nullptr;
+        }
+        if (dummyDevice) {
+            dummyDevice->Release();
+            dummyDevice = nullptr;
+        }
+        if (hwnd) {
+            DestroyWindow(hwnd);
+            hwnd = nullptr;
+        }
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    };
+
     if (FAILED(hr) || !dummySwap) {
         Log("overlay: dummy D3D11 device failed hr=0x%08lX", static_cast<unsigned long>(hr));
-        DestroyWindow(hwnd);
+        cleanupDummy();
         return false;
     }
 
     void** vtable = *reinterpret_cast<void***>(dummySwap);
     if (!vtable) {
         Log("overlay: dummy swapchain has no vtable");
-        dummySwap->Release();
-        if (dummyContext) dummyContext->Release();
-        if (dummyDevice) dummyDevice->Release();
-        DestroyWindow(hwnd);
+        cleanupDummy();
         return false;
     }
 
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(&vtable[8], (13 - 8 + 1) * sizeof(void*), PAGE_EXECUTE_READWRITE,
-                        &oldProtect)) {
-        Log("overlay: VirtualProtect failed");
-        dummySwap->Release();
-        if (dummyContext) dummyContext->Release();
-        if (dummyDevice) dummyDevice->Release();
-        DestroyWindow(hwnd);
+    const VtableHookStatus presentStatus =
+        g_presentHook.Install(vtable, 8, reinterpret_cast<void*>(&PresentHook), &Win32PageProtect);
+    if (presentStatus != VtableHookStatus::Ok &&
+        presentStatus != VtableHookStatus::AlreadyInstalled) {
+        Log("overlay: Present hook failed (%s)", VtableHookStatusToString(presentStatus));
+        cleanupDummy();
         return false;
     }
-    g_originalPresent = reinterpret_cast<PresentFn>(vtable[8]);
-    g_originalResizeBuffers = reinterpret_cast<ResizeBuffersFn>(vtable[13]);
-    vtable[8] = reinterpret_cast<void*>(&PresentHook);
-    vtable[13] = reinterpret_cast<void*>(&ResizeBuffersHook);
-    VirtualProtect(&vtable[8], (13 - 8 + 1) * sizeof(void*), oldProtect, &oldProtect);
 
-    dummySwap->Release();
-    if (dummyContext) dummyContext->Release();
-    if (dummyDevice) dummyDevice->Release();
-    DestroyWindow(hwnd);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    const VtableHookStatus resizeStatus = g_resizeBuffersHook.Install(
+        vtable, 13, reinterpret_cast<void*>(&ResizeBuffersHook), &Win32PageProtect);
+    if (resizeStatus != VtableHookStatus::Ok &&
+        resizeStatus != VtableHookStatus::AlreadyInstalled) {
+        Log("overlay: ResizeBuffers hook failed (%s); rolling back Present hook",
+            VtableHookStatusToString(resizeStatus));
+        g_presentHook.Uninstall();
+        cleanupDummy();
+        return false;
+    }
 
-    Log("overlay: Present hooked original=%p", reinterpret_cast<void*>(g_originalPresent));
+    g_overlayActive.store(true, std::memory_order_release);
+    cleanupDummy();
+
+    Log("overlay: Present hooked original=%p ResizeBuffers=%p", g_presentHook.OriginalRaw(),
+        g_resizeBuffersHook.OriginalRaw());
     return true;
+}
+
+void UninstallOverlay() {
+    g_overlayActive.store(false, std::memory_order_release);
+
+    const VtableHookStatus presentStatus = g_presentHook.Uninstall();
+    const VtableHookStatus resizeStatus = g_resizeBuffersHook.Uninstall();
+    if (presentStatus != VtableHookStatus::NotInstalled ||
+        resizeStatus != VtableHookStatus::NotInstalled) {
+        Log("overlay: uninstall Present=%s ResizeBuffers=%s",
+            VtableHookStatusToString(presentStatus), VtableHookStatusToString(resizeStatus));
+    }
+
+    std::lock_guard<std::mutex> lock(g_renderMutex);
+    ShutdownImGui();
+}
+
+void AbandonOverlayHooksOnExit() {
+    g_overlayActive.store(false, std::memory_order_release);
+    g_presentHook.Abandon();
+    g_resizeBuffersHook.Abandon();
 }
