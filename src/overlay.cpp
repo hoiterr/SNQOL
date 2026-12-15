@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "shared.h"
 #include "blur_dx11.h"
+#include "board_nav.h"
+#include "copilot_advisors.h"
+#include "gamepad_input.h"
 #include "ui.h"
+#include "ui_theme.h"
 
 #include <algorithm>
 #include <chrono>
@@ -66,6 +70,7 @@ AsyncLogisticsQueue g_logisticsQueue;
 HudBlurDX11 g_hudBlur;
 ImTextureID g_blurTex = 0;
 MapLogistics g_frameLogi{};
+std::shared_ptr<const CoPilotAdvisoryBundle> g_frameAdvisories;
 std::shared_ptr<const std::vector<WorldVehicleEntry>> g_regionVehicles;
 std::string g_regionVehiclesKey;
 LockedPlan g_lockedPlan{};
@@ -79,13 +84,21 @@ uint64_t g_minimalSaveRev = ~0ULL;
 std::chrono::steady_clock::time_point g_lastToastTick = std::chrono::steady_clock::now();
 std::string g_captureLevel;
 ConfigAutoSaver g_configAutoSaver{};
+BoardNavState g_boardNav{};
+GamepadChordTracker g_gamepadTracker{};
+XInputPoller g_xinputPoller{};
+float g_loadedFontScale = 1.0f;
+bool g_captureDown[256]{};
 
 double NowSteadySec() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
 
-void MarkConfigDirty() { g_configAutoSaver.MarkDirty(NowSteadySec()); }
+void MarkConfigDirty() {
+    ReplaceConfig(g_config);
+    g_configAutoSaver.MarkDirty(NowSteadySec());
+}
 
 void FlushConfigIfDue() {
     if (!g_configAutoSaver.ShouldFlush(NowSteadySec())) return;
@@ -351,40 +364,175 @@ void HandleHotkeys() {
                   g_config.showNearbyNeeds ? IM_COL32(64, 198, 255, 255)
                                            : IM_COL32(190, 200, 214, 255));
     }
+    if (AltPressed(g_config.hotkeyBundleBridge)) {
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else if (!g_overlayFeedback.bridgeFirstKey.empty()) {
+            const std::string& bKey = g_overlayFeedback.bridgeFirstKey;
+            const std::string& bTitle = g_overlayFeedback.bridgeFirstTitle;
+            if (g_routePlanner.selectedKeys.count(bKey)) {
+                g_routePlanner.selectedKeys.erase(bKey);
+                ++g_routePlanner.revision;
+                PushToast("Removed bridge repair: " + bTitle, IM_COL32(190, 200, 214, 255));
+            } else {
+                g_routePlanner.selectedKeys.insert(bKey);
+                ++g_routePlanner.revision;
+                PushToast("Bundled Bridge-First: " + bTitle, IM_COL32(46, 213, 125, 255));
+            }
+            Log("route: bridge-first toggled (%s)", bKey.c_str());
+        } else {
+            PushToast("No Bridge-First detour active on route", IM_COL32(190, 200, 214, 255));
+        }
+    }
+    if (Pressed(g_config.hotkeyDrawerPeek)) {
+        g_hudState.drawer.stoppedOpen = !g_hudState.drawer.stoppedOpen;
+        g_hudState.drawer.belowThreshSec = 0.0f;
+        PushToast(g_hudState.drawer.stoppedOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED",
+                  IM_COL32(64, 198, 255, 255), 1.6f);
+    }
+    if (Pressed(g_config.hotkeyToggleSettings)) {
+        if (g_config.showLogisticsBoard && g_config.boardTab == kBoardTabSettings) {
+            g_config.showLogisticsBoard = false;
+            g_boardNav.settings.capturingHotkey = false;
+        } else {
+            g_config.showLogisticsBoard = true;
+            OpenSettingsBoardTab(g_boardNav, g_config);
+            g_boardPage = 0;
+            PushToast("Board: Settings (Keyboard: Arrows · Enter · Esc)",
+                      IM_COL32(236, 184, 52, 255));
+        }
+    }
     if (Pressed(g_config.hotkeyToggleBoard)) {
         g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
+        g_boardNav.settings.capturingHotkey = false;
         g_boardPage = 0;
+        g_boardNav.boardPage = 0;
     }
-    if (g_config.showLogisticsBoard) {
-        if (Pressed(VK_ESCAPE)) {
-            g_config.showLogisticsBoard = false;
+
+    // Optional read-only XInput LB-chord controller actions
+    if (g_config.gamepadChordsEnabled) {
+        const GamepadChord chord =
+            g_xinputPoller.PollChord(g_gamepadTracker, NowSteadySec(), true, 0);
+        if (chord == GamepadChord::CycleMinimapZoom) {
+            g_config.minimapZoomStep = (g_config.minimapZoomStep + 1) % 3;
+            MarkConfigDirty();
+            static constexpr const char* kZoomNames[3] = {
+                "Cruising (Auto)", "Regional (520m)", "Full-Map Tactical"};
+            PushToast(std::string("Minimap Zoom: ") + kZoomNames[g_config.minimapZoomStep]);
+        } else if (chord == GamepadChord::CycleHudPreset) {
+            g_config.hudPreset = (g_config.hudPreset + 1) % 4;
+            MarkConfigDirty();
+            static constexpr const char* kPresetNames[4] = {"Full", "Focused", "Minimal", "Hidden"};
+            PushToast(std::string("HUD Preset: ") + kPresetNames[g_config.hudPreset]);
+        } else if (chord == GamepadChord::ToggleDrawerPeek) {
+            g_hudState.drawer.stoppedOpen = !g_hudState.drawer.stoppedOpen;
+            g_hudState.drawer.belowThreshSec = 0.0f;
+            PushToast(g_hudState.drawer.stoppedOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED");
+        } else if (chord == GamepadChord::ToggleDispatchBoard) {
+            g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
+            g_boardNav.settings.capturingHotkey = false;
             g_boardPage = 0;
+        } else if (chord == GamepadChord::TogglePlanLock) {
+            if (!g_routePlanner.locked) {
+                if (g_frameLogi.route.active && !g_frameLogi.route.stops.empty()) {
+                    g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
+                    g_routePlanner.locked = true;
+                    g_lockedPlanApplied = false;
+                    ++g_routePlanner.revision;
+                    PushToast("Plan LOCKED (LB+Right)", IM_COL32(244, 184, 37, 255));
+                }
+            } else {
+                g_routePlanner.locked = false;
+                g_lockedPlan = LockedPlan{};
+                g_lockedPlanApplied = false;
+                ++g_routePlanner.revision;
+                PushToast("Plan UNLOCKED (LB+Right)", IM_COL32(190, 200, 214, 255));
+            }
         }
     }
+
+    // Keyboard-only 5-tab Dispatch Board & Settings navigation (no mouse usage needed)
     if (g_config.showLogisticsBoard) {
-        static constexpr const char* kBoardTabNames[4] = {
-            "Cargo Grid", "Mission Progression", "World Fleet", "Legend & Keys"};
-        if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
-            g_config.boardTab = (g_config.boardTab + 1) % 4;
-            g_boardPage = 0;
-            MarkConfigDirty();
-            PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
-            Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
+        auto applyBoardAction = [&](BoardKeyAction act, int capturedVk = 0) {
+            const BoardActionResult res = HandleBoardKeyAction(g_boardNav, g_config, act, capturedVk);
+            if (res.closeRequested) {
+                g_config.showLogisticsBoard = false;
+                g_boardPage = 0;
+                g_boardNav.boardPage = 0;
+            }
+            if (res.configChanged) {
+                MarkConfigDirty();
+                g_overpackRadiusMeters.store(g_config.overpackRadiusMeters,
+                                             std::memory_order_relaxed);
+                g_routePlanner.slotBudget = g_config.routeSlotBudget;
+                ++g_routePlanner.revision;
+            }
+            if (res.tabChanged || res.filterChanged) {
+                g_boardPage = 0;
+                g_boardNav.boardPage = 0;
+            }
+            if (!res.toastText.empty()) {
+                PushToast(res.toastText,
+                          res.configChanged ? IM_COL32(46, 213, 125, 255)
+                                            : IM_COL32(64, 198, 255, 255));
+            }
+        };
+
+        if (g_boardNav.settings.capturingHotkey && g_config.boardTab == kBoardTabSettings) {
+            if (Pressed(VK_ESCAPE)) {
+                applyBoardAction(BoardKeyAction::Escape);
+            } else {
+                for (int vk = 0x08; vk <= 0xDF; ++vk) {
+                    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                    const bool edge = down && !g_captureDown[vk];
+                    g_captureDown[vk] = down;
+                    if (edge && IsBindableHotkeyVk(vk)) {
+                        applyBoardAction(BoardKeyAction::CaptureKey, vk);
+                        break;
+                    }
+                }
+            }
+            return;
         }
-        if (Pressed(g_config.hotkeyBoardPrevTab)) {
-            g_config.boardTab = (g_config.boardTab + 3) % 4;
-            g_boardPage = 0;
-            MarkConfigDirty();
-            PushToast(std::string("Board: ") + kBoardTabNames[g_config.boardTab]);
-            Log("hotkey: board tab=%d (%s)", g_config.boardTab, kBoardTabNames[g_config.boardTab]);
+        std::fill(std::begin(g_captureDown), std::end(g_captureDown), false);
+
+        if (Pressed(VK_ESCAPE)) applyBoardAction(BoardKeyAction::Escape);
+        if (g_config.showLogisticsBoard) {
+            if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
+                applyBoardAction(BoardKeyAction::BoardNextTab);
+            }
+            if (Pressed(g_config.hotkeyBoardPrevTab)) {
+                applyBoardAction(BoardKeyAction::BoardPrevTab);
+            }
+            if (Pressed(VK_TAB)) {
+                const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                applyBoardAction(shift ? BoardKeyAction::TabPrev : BoardKeyAction::TabNext);
+            }
+            if (g_config.boardTab == kBoardTabSettings) {
+                if (Pressed(VK_UP)) applyBoardAction(BoardKeyAction::Up);
+                if (Pressed(VK_DOWN)) applyBoardAction(BoardKeyAction::Down);
+                if (Pressed(VK_LEFT)) applyBoardAction(BoardKeyAction::Left);
+                if (Pressed(VK_RIGHT)) applyBoardAction(BoardKeyAction::Right);
+                if (Pressed(VK_RETURN)) applyBoardAction(BoardKeyAction::Enter);
+                if (Pressed(VK_BACK)) applyBoardAction(BoardKeyAction::Backspace);
+                if (Pressed(VK_DELETE)) applyBoardAction(BoardKeyAction::UnbindHotkey);
+                for (int ci = 0; ci < 6; ++ci) {
+                    if (Pressed('1' + ci)) {
+                        applyBoardAction(static_cast<BoardKeyAction>(
+                            static_cast<int>(BoardKeyAction::SelectCategory1) + ci));
+                    }
+                }
+            } else {
+                if (g_config.boardTab == kBoardTabMissions) {
+                    if (Pressed('F')) applyBoardAction(BoardKeyAction::CycleFilter);
+                    if (Pressed(VK_BACK)) applyBoardAction(BoardKeyAction::Backspace);
+                }
+                if (Pressed(VK_NEXT)) ++g_boardPage;
+                if (Pressed(VK_PRIOR)) g_boardPage = std::max(0, g_boardPage - 1);
+                g_boardPage = std::clamp(g_boardPage, 0, g_overlayFeedback.maxBoardPage);
+                g_boardNav.boardPage = g_boardPage;
+            }
         }
-        if (Pressed(VK_NEXT)) {
-            ++g_boardPage;
-        }
-        if (Pressed(VK_PRIOR)) {
-            g_boardPage = std::max(0, g_boardPage - 1);
-        }
-        g_boardPage = std::clamp(g_boardPage, 0, g_overlayFeedback.maxBoardPage);
     }
     if (Pressed(g_config.hotkeyCyclePreset)) {
         g_config.hudPreset = (g_config.hudPreset + 1) % 4;
@@ -457,6 +605,7 @@ void HandleHotkeys() {
     }
     if (Pressed(g_config.hotkeyReload)) {
         g_config = LoadConfig(g_modDir);
+        ReplaceConfig(g_config);
         g_configAutoSaver.Clear();
         g_overpackRadiusMeters.store(g_config.overpackRadiusMeters, std::memory_order_relaxed);
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
@@ -661,6 +810,7 @@ void DrawFrame() {
                 if (auto latest = g_logisticsQueue.GetLatest(level->id)) {
                     if (latest->generation != g_frameLogiGen || g_frameLogiLevel != level->id) {
                         g_frameLogi = latest->logistics;
+                        g_frameAdvisories = latest->advisories;
                         g_frameLogiGen = latest->generation;
                         g_frameLogiLevel = level->id;
                     }
@@ -670,6 +820,7 @@ void DrawFrame() {
                     if (g_frameLogiGen != 0 || g_minimalLevel != level->id ||
                         g_minimalSaveRev != save.revision) {
                         g_frameLogi = BuildMinimalLogistics(level, save, g_data.strings(), &gs);
+                        g_frameAdvisories.reset();
                         g_frameLogiGen = 0;
                         g_frameLogiLevel.clear();
                         g_minimalLevel = level->id;
@@ -697,6 +848,7 @@ void DrawFrame() {
     } else if (hudVisible) {
         if (g_frameLogiGen != 0 || !g_minimalLevel.empty() || g_minimalSaveRev != save.revision) {
             g_frameLogi = BuildMinimalLogistics(nullptr, save, g_data.strings(), &gs);
+            g_frameAdvisories.reset();
             g_frameLogiGen = 0;
             g_frameLogiLevel.clear();
             g_minimalLevel.clear();
@@ -731,6 +883,9 @@ void DrawFrame() {
     frame.blurTex = g_blurTex;
     frame.hudAtlasTex = hudAtlasTex;
     frame.state = &g_hudState;
+    frame.boardNav = &g_boardNav;
+    frame.mutableCfg = &g_config;
+    frame.advisories = g_frameAdvisories.get();
     DrawOverlay(frame);
 }
 
@@ -757,11 +912,13 @@ void CreateRenderTarget() {
 
 void ShutdownImGui() {
     g_logisticsQueue.Stop();
+    g_xinputPoller.Shutdown();
     g_hudBlur.Shutdown();
     g_blurTex = 0;
     g_data.SetDevice(nullptr);
     g_frameLogiGen = 0;
     g_frameLogiLevel.clear();
+    g_frameAdvisories.reset();
     g_minimalLevel.clear();
     g_minimalSaveRev = ~0ULL;
     g_lockedPlanApplied = false;
@@ -791,22 +948,44 @@ void ShutdownImGui() {
     g_hwnd = nullptr;
 }
 
-void LoadUiFonts(ImGuiIO& io) {
+void LoadUiFonts(ImGuiIO& io, float targetScale = 1.0f) {
+    io.Fonts->Clear();
     g_fonts = {};
+    const float s = std::clamp(targetScale, 0.65f, 2.50f);
+    const float szReg = std::round(22.0f * s);
+    const float szSmall = std::round(19.0f * s);
+    const float szBold = std::round(26.0f * s);
     const std::wstring medPath = PathJoin(g_modDir, L"TTLakesCompressed-Medium.ttf");
     const std::wstring boldPath = PathJoin(g_modDir, L"TTLakesCompressed-DemiBold.ttf");
     if (FileExists(medPath)) {
         const std::string p = Narrow(medPath);
-        g_fonts.regular = io.Fonts->AddFontFromFileTTF(p.c_str(), 22.0f);
-        g_fonts.small = io.Fonts->AddFontFromFileTTF(p.c_str(), 19.0f);
+        g_fonts.regular = io.Fonts->AddFontFromFileTTF(p.c_str(), szReg);
+        g_fonts.small = io.Fonts->AddFontFromFileTTF(p.c_str(), szSmall);
     }
     if (FileExists(boldPath)) {
         const std::string p = Narrow(boldPath);
-        g_fonts.bold = io.Fonts->AddFontFromFileTTF(p.c_str(), 26.0f);
+        g_fonts.bold = io.Fonts->AddFontFromFileTTF(p.c_str(), szBold);
     }
     if (!g_fonts.regular) g_fonts.regular = io.Fonts->AddFontDefault();
     if (!g_fonts.small) g_fonts.small = g_fonts.regular;
     if (!g_fonts.bold) g_fonts.bold = g_fonts.regular;
+    g_fonts.bakedScale = s;
+    g_loadedFontScale = s;
+}
+
+void MaybeRebuildFontsForDisplay() {
+    if (!g_imguiReady || !g_hwnd) return;
+    RECT rc{};
+    if (!GetClientRect(g_hwnd, &rc)) return;
+    const float w = static_cast<float>(rc.right - rc.left);
+    const float h = static_cast<float>(rc.bottom - rc.top);
+    if (w < 100.0f || h < 100.0f) return;
+    const UiMetrics m = ComputeUiMetrics(ImVec2(w, h), g_config);
+    if (!NeedsFontRebuild(g_loadedFontScale, m.scale)) return;
+    ImGuiIO& io = ImGui::GetIO();
+    LoadUiFonts(io, m.scale);
+    ImGui_ImplDX11_InvalidateDeviceObjects();
+    Log("overlay: rebuilt DPI font atlas for %.0fx%.0f (scale=%.2f)", w, h, m.scale);
 }
 
 void InitImGui() {
@@ -820,7 +999,16 @@ void InitImGui() {
     io.ConfigErrorRecovery = true;
     io.ConfigErrorRecoveryEnableAssert = false;
     io.ConfigErrorRecoveryEnableTooltip = false;
-    LoadUiFonts(io);
+    float initScale = 1.0f;
+    RECT rc{};
+    if (GetClientRect(g_hwnd, &rc) && (rc.right - rc.left) > 100 && (rc.bottom - rc.top) > 100) {
+        initScale = ComputeUiMetrics(
+                        ImVec2(static_cast<float>(rc.right - rc.left),
+                               static_cast<float>(rc.bottom - rc.top)),
+                        g_config)
+                        .scale;
+    }
+    LoadUiFonts(io, initScale);
     ApplyUiTheme();
     if (!ImGui_ImplWin32_Init(g_hwnd)) {
         ImGui::DestroyContext();
@@ -1107,6 +1295,7 @@ HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT fl
         if (g_overlayActive.load(std::memory_order_acquire) &&
             g_running.load(std::memory_order_acquire) && EnsureDevice(swapchain)) {
             HandleHotkeys();
+            MaybeRebuildFontsForDisplay();
             const bool needBlur =
                 g_config.frostedGlass &&
                 (g_config.showLogisticsBoard ||

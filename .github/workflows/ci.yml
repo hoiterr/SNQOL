@@ -27,3 +27,29 @@ jobs:
 
       - name: Run host tests via CTest
         run: ctest --test-dir build-ci --output-on-failure
+
+  windows-cross-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+
+      - name: Build Windows PE64 ASI and dinput8 proxy
+        run: ./build.sh --clean
+
+      - name: Verify zero non-Windows DLL imports
+        run: |
+          for bin in dist/VXNQRQoL.asi dist/dinput8.dll; do
+            echo "== Imports for $bin =="
+            x86_64-w64-mingw32-objdump -p "$bin" | grep "DLL Name"
+            if x86_64-w64-mingw32-objdump -p "$bin" | grep -iE "DLL Name:.*(winpthread|libstdc\+\+|libgcc)"; then
+              echo "ERROR: $bin has non-system runtime DLL dependency!" >&2
+              exit 1
+            fi
+          done
+

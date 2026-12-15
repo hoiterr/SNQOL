@@ -33,7 +33,7 @@ std::string Lower(std::string s) {
 void LogInit(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     g_logPath = PathJoin(dir, L"VXNQRQoL.log");
-    g_logFile.open(g_logPath, std::ios::out | std::ios::app);
+    g_logFile.open(std::filesystem::path(g_logPath), std::ios::out | std::ios::app);
 }
 
 void Log(const char* fmt, ...) {

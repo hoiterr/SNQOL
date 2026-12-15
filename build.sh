@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build the Windows ASI + dinput8 proxy with llvm-mingw (parallel incremental builds).
+# Cross-build the Windows ASI + dinput8 proxy with llvm-mingw or MinGW-w64 GCC (parallel incremental builds).
 # Usage: ./build.sh [--clean]
 set -euo pipefail
 
@@ -21,23 +21,47 @@ for arg in "$@"; do
     esac
 done
 
-if [[ -z "${LLVM_MINGW:-}" ]]; then
-    for cand in \
-        "$HOME/.local/share/llvm-mingw/bin" \
-        "$ROOT/tools/toolchain/llvm-mingw-"*/bin \
-        /tmp/sr/toolchain/llvm-mingw-*/bin; do
-        if [[ -x "$cand/x86_64-w64-mingw32-clang++" ]]; then
-            LLVM_MINGW="$cand"
-            break
-        fi
-    done
-fi
-if [[ -z "${LLVM_MINGW:-}" || ! -x "${LLVM_MINGW}/x86_64-w64-mingw32-clang++" ]]; then
-    echo "llvm-mingw not found. Set LLVM_MINGW=/path/to/llvm-mingw/bin" >&2
-    exit 1
+CXX_KIND="clang"
+if [[ -n "${CXX:-}" && -x "${CXX}" ]]; then
+    if [[ "$(basename "$CXX")" == *g++* ]]; then
+        CXX_KIND="gcc"
+    fi
+else
+    if [[ -z "${LLVM_MINGW:-}" ]]; then
+        for cand in \
+            "$HOME/.local/share/llvm-mingw/bin" \
+            "$ROOT/tools/toolchain/llvm-mingw-"*/bin \
+            /tmp/sr/toolchain/llvm-mingw-*/bin; do
+            if [[ -x "$cand/x86_64-w64-mingw32-clang++" ]]; then
+                LLVM_MINGW="$cand"
+                break
+            fi
+        done
+    fi
+    if [[ -n "${LLVM_MINGW:-}" && -x "${LLVM_MINGW}/x86_64-w64-mingw32-clang++" ]]; then
+        CXX="${LLVM_MINGW}/x86_64-w64-mingw32-clang++"
+        CXX_KIND="clang"
+    elif command -v x86_64-w64-mingw32-clang++ >/dev/null 2>&1; then
+        CXX="$(command -v x86_64-w64-mingw32-clang++)"
+        CXX_KIND="clang"
+    elif command -v x86_64-w64-mingw32-g++-posix >/dev/null 2>&1; then
+        CXX="$(command -v x86_64-w64-mingw32-g++-posix)"
+        CXX_KIND="gcc"
+    elif command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
+        CXX="$(command -v x86_64-w64-mingw32-g++)"
+        CXX_KIND="gcc"
+    else
+        echo "No Windows x64 cross-compiler found. Install llvm-mingw (set LLVM_MINGW=...) or g++-mingw-w64-x86-64-posix." >&2
+        exit 1
+    fi
 fi
 
-CXX="${LLVM_MINGW}/x86_64-w64-mingw32-clang++"
+if [[ "$CXX_KIND" == "gcc" ]]; then
+    LINK_STATIC_FLAGS=(-static -s -Wl,--subsystem,windows)
+else
+    LINK_STATIC_FLAGS=(-static-libgcc -static-libstdc++)
+fi
+
 CXXFLAGS=(
     -std=c++20 -O2 -DNDEBUG
     -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS
@@ -47,14 +71,33 @@ CXXFLAGS=(
 MOD_WARN_FLAGS=(-Wall -Wextra -Wno-unused-parameter)
 MOD_SRCS=(
     src/common.cpp
+    src/config_schema.cpp
     src/text.cpp
     src/level_loader.cpp
     src/game.cpp
+    src/game/ssl_schema.cpp
+    src/game/sig_scan.cpp
     src/data.cpp
-    src/logistics.cpp
     src/road_graph.cpp
     src/progression.cpp
+    src/copilot_advisors.cpp
+    src/logistics.cpp
+    src/logistics/supply_index.cpp
+    src/logistics/onboard_ledger.cpp
+    src/logistics/tracked_solver.cpp
+    src/logistics/opportunities.cpp
+    src/logistics/route_optimizer.cpp
+    src/ui_theme.cpp
+    src/board_nav.cpp
+    src/gamepad_input.cpp
     src/ui.cpp
+    src/ui/primitives.cpp
+    src/ui/minimap.cpp
+    src/ui/compass_bar.cpp
+    src/ui/cargo_bay.cpp
+    src/ui/stopped_drawer.cpp
+    src/ui/dispatch_board.cpp
+    src/ui/toasts.cpp
     src/overlay.cpp
     src/mod.cpp
 )
@@ -207,6 +250,7 @@ needs_link() {
     return 1
 }
 
+echo "== Compiler: $CXX ($CXX_KIND)"
 echo "== VXNQRQoL.asi"
 ALL_MOD_SRCS=("${MOD_SRCS[@]}" "${IMGUI_SRCS[@]}")
 compile_units "${ALL_MOD_SRCS[@]}"
@@ -218,7 +262,7 @@ if needs_link dist/VXNQRQoL.asi "${MOD_OBJS[@]}"; then
     echo "   [ld] linking dist/VXNQRQoL.asi"
     "$CXX" -shared -o dist/VXNQRQoL.asi \
         "${MOD_OBJS[@]}" "${LIBS[@]}" \
-        -static-libgcc -static-libstdc++
+        "${LINK_STATIC_FLAGS[@]}"
 else
     echo "   [cache] dist/VXNQRQoL.asi up to date"
 fi
@@ -231,7 +275,7 @@ if needs_link dist/dinput8.dll "$PROXY_OBJ" dinput8.def; then
     "$CXX" -shared -o dist/dinput8.dll \
         "$PROXY_OBJ" dinput8.def \
         -luser32 -lole32 -loleaut32 -luuid \
-        -static-libgcc -static-libstdc++
+        "${LINK_STATIC_FLAGS[@]}"
 else
     echo "   [cache] dist/dinput8.dll up to date"
 fi

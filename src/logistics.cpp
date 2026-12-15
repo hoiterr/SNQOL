@@ -2,6 +2,7 @@
 // Spatial quest & cargo logistics orchestrator, per-frame spatial refresh, minimal frame-1
 // builder, and coalescing AsyncLogisticsQueue worker.
 #include "logistics/internal.h"
+#include "copilot_advisors.h"
 
 #include <algorithm>
 #include <chrono>
@@ -766,6 +767,9 @@ void AsyncLogisticsQueue::WorkerLoop() {
             *req.level, req.gs, *req.save, req.cfg, *req.strings, sibs,
             req.hasPlanner ? &req.planner : nullptr, req.worldVehicles,
             req.regionVehicles ? req.regionVehicles.get() : nullptr);
+        CoPilotAdvisoryBundle adv =
+            EvaluateCoPilotAdvisors(*req.level, req.gs, *req.save, req.cfg, *req.strings, built,
+                                    req.worldVehicles, &sibs);
         const auto t1 = std::chrono::steady_clock::now();
         const uint64_t elapsedUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
@@ -775,6 +779,7 @@ void AsyncLogisticsQueue::WorkerLoop() {
         res->requestHash = reqHash;
         res->computeUs = elapsedUs;
         res->logistics = std::move(built);
+        res->advisories = std::make_shared<CoPilotAdvisoryBundle>(std::move(adv));
 
         {
             std::lock_guard<std::mutex> lock(mu_);

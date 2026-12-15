@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Top-center live scrolling horizon compass tape, rally co-driver pill, and priority alert strips.
 #include "internal.h"
+#include "../copilot_advisors.h"
 
 #include <algorithm>
 #include <cmath>
@@ -585,7 +586,8 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
 float DrawCompassAlertStrips(ImDrawList* dl, float y, const GameState& gs, const SaveState& save,
                              const Config& cfg, const MapLogistics& logi, ImFont* fBold,
                              float microSz, ImTextureID blurTex, ImTextureID atlasTex,
-                             const UiContext& ctx, const DroppedCargoAlert* droppedCargo) {
+                             const UiContext& ctx, const DroppedCargoAlert* droppedCargo,
+                             const CoPilotAdvisoryBundle* advisories = nullptr) {
     const UiThemeColors& theme = ctx.theme;
     const UiLayoutMetrics& layout = ctx.layout;
     const float uiScale = layout.uiScale;
@@ -670,6 +672,48 @@ float DrawCompassAlertStrips(ImDrawList* dl, float y, const GameState& gs, const
         if (!dest.empty()) rmsg += " -> " + dest;
         drawAlertPill(rmsg, theme.emerald, false, 0.0f);
     }
+    if (advisories) {
+        if (advisories->recovery.active &&
+            (advisories->recovery.need == RecoveryAdvice::NeedKind::Submerged ||
+             advisories->recovery.need == RecoveryAdvice::NeedKind::Repair ||
+             (!logi.route.lowFuelForRoute &&
+              advisories->recovery.severity == RecoveryAdvice::Severity::Critical))) {
+            std::string rmsg = advisories->recovery.reason;
+            if (!advisories->recovery.targetName.empty()) {
+                rmsg += " · " + Shorten(advisories->recovery.targetName, 18) + " " +
+                        FormatDistCompact(advisories->recovery.roadDistMeters, metric);
+            }
+            const ImU32 rcol =
+                advisories->recovery.severity == RecoveryAdvice::Severity::Critical ? theme.danger
+                                                                                    : theme.warn;
+            drawAlertPill(rmsg, rcol, !advisories->recovery.targetName.empty(),
+                          advisories->recovery.relAngleRad);
+        }
+        if (advisories->bridgeFirst.active && !advisories->bridgeFirst.headline.empty()) {
+            std::string bmsg = advisories->bridgeFirst.headline;
+            if (advisories->bridgeFirst.questUnblocked) {
+                bmsg += " · Alt+" + FormatVirtualKeyName(cfg.hotkeyBundleBridge);
+            }
+            const float bAng =
+                gs.valid ? RelativeBearingRad(gs, cfg,
+                                              advisories->bridgeFirst.blockerX - gs.position.x,
+                                              advisories->bridgeFirst.blockerZ - gs.position.z)
+                         : 0.0f;
+            drawAlertPill(bmsg, theme.amber, gs.valid, bAng);
+        }
+        if (cfg.showRouteHazards && advisories->routeHazards.valid &&
+            !advisories->routeHazards.hazards.empty() &&
+            advisories->routeHazards.nearestHazardMeters >= 0.0f &&
+            advisories->routeHazards.nearestHazardMeters <= 320.0f &&
+            !advisories->routeHazards.prepTag.empty()) {
+            std::string hmsg = advisories->routeHazards.prepTag;
+            if (!advisories->routeHazards.adviceBadge.empty()) {
+                hmsg += " · " + advisories->routeHazards.adviceBadge;
+            }
+            const ImU32 hcol = advisories->routeHazards.hasWater ? theme.danger : theme.warn;
+            drawAlertPill(hmsg, hcol, false, 0.0f);
+        }
+    }
     if (gs.valid) {
         const bool closeUpg = logi.hasNearbyUpgrade && logi.nearbyUpgradeDist <= 180.0f;
         const bool closeWp = logi.hasNearbyWatchpoint && logi.nearbyWatchpointDist <= 180.0f;
@@ -692,7 +736,8 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
                             const UiFonts& fonts, ImTextureID blurTex, ImTextureID atlasTex,
                             bool showStatus, bool showQuest, HudRuntimeState& state,
                             const UiContext& ctx, const DroppedCargoAlert* droppedCargo,
-                            const RouteSurfaceProfile* activeSurfProf) {
+                            const RouteSurfaceProfile* activeSurfProf,
+                            const CoPilotAdvisoryBundle* advisories) {
     if (!showStatus && !showQuest) return 0.0f;
 
     const ImGuiIO& io = ImGui::GetIO();
@@ -719,7 +764,7 @@ float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState
         y = DrawCoDriverPill(dl, y, gs, level, logi, cue, fBold, fSmall, szReg, szSmall, microSz,
                              dt, blurTex, atlasTex, state.compass, ctx);
         y = DrawCompassAlertStrips(dl, y, gs, save, cfg, logi, fBold, microSz, blurTex, atlasTex,
-                                   ctx, droppedCargo);
+                                   ctx, droppedCargo, advisories);
     }
 
     return y;

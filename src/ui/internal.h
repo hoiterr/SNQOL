@@ -169,11 +169,13 @@ struct UiLayoutMetrics {
     float resScale = 1.0f;
     float userScale = 1.0f;
     float uiScale = 1.0f;
-    float hudScale = 1.0f;  // Panel scale matching resScale * userScale, clamped [0.65..2.25]
+    float hudScale = 1.0f;        // Panel scale matching resScale * userScale, clamped [0.65..2.25]
+    float fontBakedScale = 1.0f;  // Scale factor baked into UiFonts atlas
 
     ImVec2 DisplaySize() const noexcept { return ImVec2(displayW, displayH); }
-    float ScaleFont(float baseSize) const noexcept {
-        return std::max(10.0f, baseSize * uiScale);
+    float ScaleFont(float bakedFontSize) const noexcept {
+        const float logicalBase = bakedFontSize / std::max(0.5f, fontBakedScale);
+        return std::max(10.0f, logicalBase * uiScale);
     }
 };
 
@@ -270,14 +272,16 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                         const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
                         ImTextureID blurTex, ImTextureID atlasTex, HudRuntimeState& state,
                         const UiContext& ctx, const DroppedCargoAlert* droppedCargo = nullptr,
-                        const RouteSurfaceProfile* activeSurfProf = nullptr);
+                        const RouteSurfaceProfile* activeSurfProf = nullptr,
+                        const CoPilotAdvisoryBundle* advisories = nullptr);
 
 float DrawHorizonCompassBar(ImDrawList* dl, const GameState& gs, const SaveState& save,
                             const Config& cfg, const LevelInfo* level, const MapLogistics& logi,
                             const UiFonts& fonts, ImTextureID blurTex, ImTextureID atlasTex,
                             bool showStatus, bool showQuest, HudRuntimeState& state,
                             const UiContext& ctx, const DroppedCargoAlert* droppedCargo = nullptr,
-                            const RouteSurfaceProfile* activeSurfProf = nullptr);
+                            const RouteSurfaceProfile* activeSurfProf = nullptr,
+                            const CoPilotAdvisoryBundle* advisories = nullptr);
 
 void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
                      const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
@@ -296,7 +300,9 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                        ImTextureID atlasTex, const UiContext& ctx,
                        const SessionHaulStats* session = nullptr,
                        const RoutePlannerState* planner = nullptr,
-                       HudRuntimeState::BoardState* boardState = nullptr);
+                       HudRuntimeState::BoardState* boardState = nullptr,
+                       const BoardNavState* boardNav = nullptr,
+                       Config* mutableCfg = nullptr);
 
 void DrawMilestoneRibbon(ImDrawList* dl, const MilestoneBanner& banner, const Config& cfg,
                          const UiFonts& fonts, ImTextureID blurTex, ImTextureID atlasTex,

@@ -6,6 +6,8 @@
 #include "road_graph.h"
 #include "types.h"
 
+struct CoPilotAdvisoryBundle;
+
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -681,6 +683,7 @@ struct AsyncLogisticsResult {
     uint64_t generation = 0;
     uint64_t computeUs = 0;
     MapLogistics logistics;
+    std::shared_ptr<const CoPilotAdvisoryBundle> advisories;
 };
 
 struct AsyncLogisticsStats {

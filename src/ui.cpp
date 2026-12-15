@@ -3,6 +3,7 @@
 // Cohesive panel renderers live under src/ui/{primitives,minimap,compass_bar,cargo_bay,
 // stopped_drawer,dispatch_board,toasts}.cpp.
 #include "ui.h"
+#include "copilot_advisors.h"
 #include "ui/internal.h"
 
 #include <algorithm>
@@ -39,12 +40,15 @@ void SyncPlannerLevelAndCompletion(RoutePlannerState* planner, const LevelInfo* 
     }
 }
 
-void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi) {
+void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi,
+                             const CoPilotAdvisoryBundle* advisories) {
     if (!feedback) return;
     feedback->quickWinKeys.clear();
     feedback->quickWinTitles.clear();
     feedback->activePickupKey.clear();
     feedback->activePickupZone.clear();
+    feedback->bridgeFirstKey.clear();
+    feedback->bridgeFirstTitle.clear();
     feedback->maxBoardPage = 0;
     for (const TripSuggestion& qw : logi.quickWins) {
         feedback->quickWinKeys.push_back(qw.key);
@@ -58,6 +62,10 @@ void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi
             feedback->activePickupKey = activeStop.visitKey;
             feedback->activePickupZone = activeStop.zoneName;
         }
+    }
+    if (advisories && advisories->bridgeFirst.active && !advisories->bridgeFirst.bundleKey.empty()) {
+        feedback->bridgeFirstKey = advisories->bridgeFirst.bundleKey;
+        feedback->bridgeFirstTitle = advisories->bridgeFirst.blockerTitle;
     }
 }
 
@@ -215,7 +223,8 @@ void DrawOverlay(const OverlayFrame& frame) {
 
     const ImGuiIO& io = ImGui::GetIO();
     const float dt = std::clamp(io.DeltaTime, 0.0f, 0.25f);
-    const UiContext ctx{BuildThemeColors(cfg.colorTheme), ComputeLayoutMetrics(io.DisplaySize, cfg)};
+    UiContext ctx{BuildThemeColors(cfg.colorTheme), ComputeLayoutMetrics(io.DisplaySize, cfg)};
+    ctx.layout.fontBakedScale = std::max(0.5f, fonts.bakedScale);
     const ImTextureID effBlur = cfg.frostedGlass ? blurTex : static_cast<ImTextureID>(0);
 
     const bool haveLevel = level && level->loaded;
@@ -258,7 +267,7 @@ void DrawOverlay(const OverlayFrame& frame) {
     }
     const MapLogistics& logi = precomputedLogi ? *precomputedLogi : syncLogi;
 
-    PopulateOverlayFeedback(feedback, logi);
+    PopulateOverlayFeedback(feedback, logi, frame.advisories);
 
     state.milestones.Update(save, level, gs, strings, dt, logi.watchpointsDone,
                             logi.watchpointsTotal, logi.upgradesDone, logi.upgradesTotal);
@@ -291,7 +300,8 @@ void DrawOverlay(const OverlayFrame& frame) {
     MinimapRect mapRect{};
     if (!boardOpen && showMinimap && gs.valid && haveLevel && mapTex) {
         mapRect = DrawMinimap(dl, gs, save, cfg, *level, mapTex, strings, logi, fonts, effBlur,
-                              hudAtlasTex, state, ctx, droppedCargoPtr, activeSurfProfPtr);
+                              hudAtlasTex, state, ctx, droppedCargoPtr, activeSurfProfPtr,
+                              frame.advisories);
     }
 
     // 2. Top-Center Horizon Compass + Co-Driver Cue
@@ -299,7 +309,8 @@ void DrawOverlay(const OverlayFrame& frame) {
     if (!boardOpen && (showStatus || showQuest)) {
         topStackBottomY = DrawHorizonCompassBar(dl, gs, save, cfg, level, logi, fonts, effBlur,
                                                 hudAtlasTex, showStatus, showQuest, state, ctx,
-                                                droppedCargoPtr, activeSurfProfPtr);
+                                                droppedCargoPtr, activeSurfProfPtr,
+                                                frame.advisories);
     }
 
     // 3. Bottom-Center Visual Rig & Cargo Bay
@@ -315,11 +326,12 @@ void DrawOverlay(const OverlayFrame& frame) {
                           fonts, effBlur, hudAtlasTex, mapRect, state, ctx, planner);
     }
 
-    // 5. Visual F12 Dispatch Board
+    // 5. Visual F12 Dispatch Board (including keyboard-only Tab 5 Settings)
     if (boardOpen) {
         const int totalPages = DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts,
                                                   boardPage, effBlur, hudAtlasTex, ctx,
-                                                  &state.milestones.session, planner, &state.board);
+                                                  &state.milestones.session, planner, &state.board,
+                                                  frame.boardNav, frame.mutableCfg);
         if (feedback) {
             feedback->maxBoardPage = std::max(0, totalPages - 1);
         }

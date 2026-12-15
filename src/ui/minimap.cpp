@@ -2,6 +2,7 @@
 // Minimap renderer: disc + terrain, breadcrumbs, road polylines, 4-tier markers,
 // collision-free micro-labels, machined bezel ring, curved tilt/fuel gauges & speed plate.
 #include "internal.h"
+#include "../copilot_advisors.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1379,7 +1380,8 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
                         const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
                         ImTextureID blurTex, ImTextureID atlasTex, HudRuntimeState& state,
                         const UiContext& ctx, const DroppedCargoAlert* droppedCargo,
-                        const RouteSurfaceProfile* activeSurfProf) {
+                        const RouteSurfaceProfile* activeSurfProf,
+                        const CoPilotAdvisoryBundle* advisories) {
     if (!level.loaded || !mapTex) return MinimapRect{};
 
     ImFont* fReg = fonts.regular ? fonts.regular : ImGui::GetFont();
@@ -1393,6 +1395,22 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
     dl->PushClipRect(v.pmin, v.pmax, true);
     DrawMinimapBreadcrumbs(dl, v, gs, cfg, level, state, ctx.theme);
     DrawMinimapRoutes(dl, v, gs, level, logi, state, ctx.theme, activeSurfProf);
+
+    if (advisories && cfg.showRouteHazards && advisories->routeHazards.valid &&
+        !advisories->routeHazards.hazards.empty()) {
+        const float hr = std::clamp(5.2f * v.uiScale * cfg.markerScale, 4.0f, 8.5f);
+        for (const RouteHazardPoint& hp : advisories->routeHazards.hazards) {
+            const ImVec2 p =
+                WorldToMap(hp.x - v.camX, hp.z - v.camZ, v.c, v.s, v.mpp, v.mirrorX, v.center);
+            if (!VisibleInMap(p, v.center, v.half, v.useCircle, -5.0f)) continue;
+            const ImU32 hcol = (hp.kind == HazardKind::DeepWater)
+                                   ? ctx.theme.danger
+                                   : (hp.kind == HazardKind::SteepSlope
+                                          ? ctx.theme.amber
+                                          : ctx.theme.warn);
+            DrawShape(dl, p, hr, hcol, MarkerShape::TriangleUp, ctx.theme);
+        }
+    }
 
     LabelBuffer labels;
     DrawMinimapZonesAndMarkers(dl, v, gs, save, cfg, level, strings, logi, fSmall, szSmall, state,

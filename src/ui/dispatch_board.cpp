@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Visual F12 Dispatch Board: Cargo Grid, Mission Progression, World Fleet, and Legend & Keys tabs.
 #include "internal.h"
+#include "../board_nav.h"
 
 #include <algorithm>
 #include <cmath>
@@ -283,31 +284,32 @@ float DrawBoardHeader(ImDrawList* dl, const BoardMetrics& bm, const LevelInfo& l
                 mapTitle.c_str());
     const float titleW = bm.fBold->CalcTextSizeA(bm.szBold, 235.0f * s, 0.0f, mapTitle.c_str()).x;
 
-    char tabLabels[4][40];
+    char tabLabels[5][40];
     std::snprintf(tabLabels[0], sizeof(tabLabels[0]), "CARGO GRID");
     std::snprintf(tabLabels[1], sizeof(tabLabels[1]), "MISSIONS %zu",
                   logi.progression.missions.size());
     std::snprintf(tabLabels[2], sizeof(tabLabels[2]), "FLEET %zu",
                   logi.progression.vehicles.size());
     std::snprintf(tabLabels[3], sizeof(tabLabels[3]), "LEGEND & KEYS");
+    std::snprintf(tabLabels[4], sizeof(tabLabels[4]), "SETTINGS");
 
-    const float tabSz = std::max(15.5f * s, bm.szSmall - 1.5f * s);
+    const float tabSz = std::max(15.0f * s, bm.szSmall - 2.0f * s);
     const float maxTabRight = bm.pmax.x - bm.pad - chs.x - 10.0f * s;
-    float tabX[4]{};
-    float tabW[4]{};
-    bool tabVis[4]{};
-    float tx = bm.pmin.x + bm.pad + titleW + 18.0f * s;
-    for (int i = 0; i < 4; ++i) {
+    float tabX[5]{};
+    float tabW[5]{};
+    bool tabVis[5]{};
+    float tx = bm.pmin.x + bm.pad + titleW + 14.0f * s;
+    for (int i = 0; i < 5; ++i) {
         const ImVec2 ts = bm.fBold->CalcTextSizeA(tabSz, 180.0f * s, 0.0f, tabLabels[i]);
-        const float cellW = ts.x + 14.0f * s;
+        const float cellW = ts.x + 12.0f * s;
         if (tx + cellW < maxTabRight) {
             tabX[i] = tx;
             tabW[i] = cellW;
             tabVis[i] = true;
-            tx += cellW + 8.0f * s;
+            tx += cellW + 6.0f * s;
         }
     }
-    if (tabVis[tab]) {
+    if (tab >= 0 && tab < 5 && tabVis[tab]) {
         float pillX = tabX[tab];
         float pillW = tabW[tab];
         if (boardState) {
@@ -328,11 +330,11 @@ float DrawBoardHeader(ImDrawList* dl, const BoardMetrics& bm, const LevelInfo& l
                          ScaleAlpha(theme.amber, 0.14f), ScaleAlpha(theme.amber, 0.65f), atlasTex,
                          ScaleAlpha(theme.amber, 0.14f));
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (!tabVis[i]) continue;
         const bool sel = (i == tab);
         dl->AddText(bm.fBold, tabSz,
-                    ImVec2(tabX[i] + 7.0f * s, y + (bm.szBold - tabSz) * 0.5f),
+                    ImVec2(tabX[i] + 6.0f * s, y + (bm.szBold - tabSz) * 0.5f),
                     sel ? theme.amber : theme.textMuted, tabLabels[i]);
     }
     y += bm.szBold + 6.0f * s;
@@ -581,38 +583,69 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
 
 BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm,
                                           const SaveState& save, const MapLogistics& logi,
-                                          int boardPage, const UiThemeColors& theme) {
+                                          int boardPage, const UiThemeColors& theme,
+                                          const BoardNavState* boardNav = nullptr) {
     const float s = bm.uiScale;
     const float lx = bm.pmin.x + bm.pad;
     const float splitX = bm.pmin.x + bm.bw * 0.5f;
     const float lrx = splitX - 14.0f * s;
     const float rx0 = splitX + 14.0f * s;
     const float rx1 = bm.pmax.x - bm.pad;
-    dl->AddLine(ImVec2(splitX, bm.bodyTopY), ImVec2(splitX, bm.bodyMaxY), theme.divider, 1.0f);
+
+    const MissionFilter filter = boardNav ? boardNav->missionFilter : MissionFilter::All;
+    float contentTopY = bm.bodyTopY;
+    if (boardNav && filter != MissionFilter::All) {
+        char fbuf[96];
+        std::snprintf(fbuf, sizeof(fbuf), "FILTER: %s   (F cycle · Backspace reset)",
+                      MissionFilterLabel(filter));
+        DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(lx, contentTopY), fbuf, theme.bgPill, theme.amber,
+                  ScaleAlpha(theme.amber, 0.55f));
+        contentTopY += bm.bsz + 10.0f * s;
+    }
+
+    dl->AddLine(ImVec2(splitX, contentTopY), ImVec2(splitX, bm.bodyMaxY), theme.divider, 1.0f);
 
     BoardPageResult res;
-    const auto& missions = logi.progression.missions;
-    if (missions.empty()) {
-        dl->AddText(bm.fReg, bm.szReg, ImVec2(lx, bm.bodyTopY + 4.0f * s), theme.textMuted,
-                    "No open missions on this map.");
+    std::vector<const MissionBoardEntry*> filtered;
+    filtered.reserve(logi.progression.missions.size());
+    for (const MissionBoardEntry& m : logi.progression.missions) {
+        if (filter == MissionFilter::PickedUp &&
+            m.lifecycle != MissionLifecycle::Tracked && m.lifecycle != MissionLifecycle::PickedUp) {
+            continue;
+        }
+        if (filter == MissionFilter::Ready &&
+            m.lifecycle != MissionLifecycle::ContractReady &&
+            m.lifecycle != MissionLifecycle::AvailableAtGiver) {
+            continue;
+        }
+        if (filter == MissionFilter::Locked && m.lifecycle != MissionLifecycle::Locked) {
+            continue;
+        }
+        filtered.push_back(&m);
+    }
+
+    if (filtered.empty()) {
+        dl->AddText(bm.fReg, bm.szReg, ImVec2(lx, contentTopY + 4.0f * s), theme.textMuted,
+                    filter == MissionFilter::All ? "No open missions on this map."
+                                                 : "No missions match this filter (press F).");
         return res;
     }
 
+    const float availH = std::max(80.0f * s, bm.bodyMaxY - contentTopY);
     const size_t perCol =
-        std::max<size_t>(3, static_cast<size_t>(bm.bodyH / (bm.szReg + bm.szSmall + 22.0f * s)));
+        std::max<size_t>(3, static_cast<size_t>(availH / (bm.szReg + bm.szSmall + 22.0f * s)));
     const size_t perPage = perCol * 2;
     res.totalPages =
-        static_cast<int>(std::max<size_t>(1, (missions.size() + perPage - 1) / perPage));
+        static_cast<int>(std::max<size_t>(1, (filtered.size() + perPage - 1) / perPage));
     res.curPage = ClampBoardPage(boardPage, res.totalPages);
-    const size_t mStart = std::min(missions.size(), static_cast<size_t>(res.curPage) * perPage);
-    const size_t mEnd = std::min(missions.size(), mStart + perPage);
-    std::vector<const MissionBoardEntry*> items;
-    items.reserve(mEnd - mStart);
-    for (size_t mi = mStart; mi < mEnd; ++mi) items.push_back(&missions[mi]);
+    const size_t mStart = std::min(filtered.size(), static_cast<size_t>(res.curPage) * perPage);
+    const size_t mEnd = std::min(filtered.size(), mStart + perPage);
+    std::vector<const MissionBoardEntry*> items(filtered.begin() + static_cast<ptrdiff_t>(mStart),
+                                                filtered.begin() + static_cast<ptrdiff_t>(mEnd));
     const size_t mid = (items.size() + 1) / 2;
-    DrawMissionColumn(dl, items, 0, mid, lx, lrx, bm.bodyTopY + 2.0f * s, bm.bodyMaxY, save, bm,
+    DrawMissionColumn(dl, items, 0, mid, lx, lrx, contentTopY + 2.0f * s, bm.bodyMaxY, save, bm,
                       theme);
-    DrawMissionColumn(dl, items, mid, items.size(), rx0, rx1, bm.bodyTopY + 2.0f * s, bm.bodyMaxY,
+    DrawMissionColumn(dl, items, mid, items.size(), rx0, rx1, contentTopY + 2.0f * s, bm.bodyMaxY,
                       save, bm, theme);
     return res;
 }
@@ -923,9 +956,18 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
                      const BoardPageResult& pg, const SessionHaulStats* session,
                      const UiThemeColors& theme) {
     const float s = bm.uiScale;
-    char hintBuf[112];
-    if (tab == 3) {
-        std::snprintf(hintBuf, sizeof(hintBuf), "[ ] or / Switch Tab  ·  %s / Esc Close",
+    char hintBuf[144];
+    if (tab == kBoardTabSettings) {
+        std::snprintf(hintBuf, sizeof(hintBuf),
+                      "Up/Dn Select · Lt/Rt Adjust · Enter Toggle/Rebind · Bksp Reset · Tab Cat · [ ] Tab · Esc Close");
+    } else if (tab == kBoardTabLegend) {
+        std::snprintf(hintBuf, sizeof(hintBuf), "[ ] or / Switch Tab  ·  %s Settings  ·  %s / Esc Close",
+                      FormatVirtualKeyName(cfg.hotkeyToggleSettings).c_str(),
+                      FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
+    } else if (tab == kBoardTabMissions) {
+        std::snprintf(hintBuf, sizeof(hintBuf),
+                      "Page %d/%d  ·  F Filter  ·  [ ] Tab  ·  PgUp/PgDn  ·  %s / Esc Close",
+                      pg.curPage + 1, pg.totalPages,
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else {
         std::snprintf(hintBuf, sizeof(hintBuf),
@@ -936,9 +978,10 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
     dl->AddText(bm.fSmall, bm.bsz, ImVec2(bm.pmin.x + bm.pad, bm.pmax.y - bm.bsz - 10.0f * s),
                 theme.textMuted, hintBuf);
 
-    if (session && (session->missionsCompleted > 0 || session->cargoUnitsDelivered > 0 ||
-                    session->watchpointsFound > 0 || session->upgradesFound > 0 ||
-                    session->distanceDrivenMeters >= 50.0f)) {
+    if (tab != kBoardTabSettings && session &&
+        (session->missionsCompleted > 0 || session->cargoUnitsDelivered > 0 ||
+         session->watchpointsFound > 0 || session->upgradesFound > 0 ||
+         session->distanceDrivenMeters >= 50.0f)) {
         std::string sess = "SESSION: ";
         bool needSep = false;
         auto addPart = [&](const std::string& part) {
@@ -976,7 +1019,8 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                        const UiFonts& fonts, int boardPage, ImTextureID blurTex,
                        ImTextureID atlasTex, const UiContext& ctx,
                        const SessionHaulStats* session, const RoutePlannerState* planner,
-                       HudRuntimeState::BoardState* boardState) {
+                       HudRuntimeState::BoardState* boardState, const BoardNavState* boardNav,
+                       Config* mutableCfg) {
     const ImGuiIO& io = ImGui::GetIO();
     const UiLayoutMetrics& layout = ctx.layout;
     const UiThemeColors& theme = ctx.theme;
@@ -994,7 +1038,7 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
     bm.szSmall = layout.ScaleFont(bm.fSmall->FontSize > 0 ? bm.fSmall->FontSize : 19.0f);
     bm.bsz = std::max(13.5f * s, bm.szSmall - 3.0f * s);
 
-    const int tab = std::clamp(cfg.boardTab, 0, 3);
+    const int tab = std::clamp(cfg.boardTab, 0, kBoardTabCount - 1);
     const bool wasOpenPrev = boardState ? boardState->wasOpen : true;
     if (boardState) {
         if (!wasOpenPrev) {
@@ -1043,12 +1087,20 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
     bm.bodyH = std::max(100.0f * s, bm.bodyMaxY - bm.bodyTopY);
 
     BoardPageResult pg;
-    if (tab == 0) {
+    if (tab == kBoardTabCargoGrid) {
         pg = DrawCargoGridTab(dl, bm, logi, boardPage, atlasTex, boardState, ctx);
-    } else if (tab == 1) {
-        pg = DrawMissionProgressionTab(dl, bm, save, logi, boardPage, theme);
-    } else if (tab == 2) {
+    } else if (tab == kBoardTabMissions) {
+        pg = DrawMissionProgressionTab(dl, bm, save, logi, boardPage, theme, boardNav);
+    } else if (tab == kBoardTabFleet) {
         pg = DrawWorldFleetTab(dl, bm, save, strings, logi, boardPage, theme);
+    } else if (tab == kBoardTabSettings) {
+        static const BoardNavState kDefaultNav{};
+        Config cfgCopy = cfg;
+        Config& targetCfg = mutableCfg ? *mutableCfg : cfgCopy;
+        DrawSettingsBoardTab(dl, ImVec2(bm.pmin.x + bm.pad, bm.bodyTopY),
+                             ImVec2(bm.pmax.x - bm.pad, bm.bodyMaxY), targetCfg,
+                             boardNav ? *boardNav : kDefaultNav, fonts, s, atlasTex);
+        pg = BoardPageResult{1, 0};
     } else {
         pg = DrawLegendKeysTab(dl, bm, logi, cfg, atlasTex, planner, ctx);
     }

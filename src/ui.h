@@ -10,9 +10,10 @@
 #include <vector>
 
 struct UiFonts {
-    ImFont* regular = nullptr;  // ~22px Medium
-    ImFont* bold = nullptr;     // ~26px DemiBold
-    ImFont* small = nullptr;    // ~19px Medium
+    ImFont* regular = nullptr;  // ~22px Medium (at 1080p)
+    ImFont* bold = nullptr;     // ~26px DemiBold (at 1080p)
+    ImFont* small = nullptr;    // ~19px Medium (at 1080p)
+    float bakedScale = 1.0f;    // Scale factor at which these fonts were rasterized
 };
 
 struct UiToast {
@@ -22,11 +23,16 @@ struct UiToast {
     ImU32 accent = 0;
 };
 
+struct BoardNavState;
+struct CoPilotAdvisoryBundle;
+
 struct OverlayFeedback {
     std::vector<std::string> quickWinKeys;
     std::vector<std::string> quickWinTitles;
     std::string activePickupKey;
     std::string activePickupZone;
+    std::string bridgeFirstKey;
+    std::string bridgeFirstTitle;
     int maxBoardPage = 0;
 };
 
@@ -51,6 +57,9 @@ struct OverlayFrame {
     ImTextureID blurTex = 0;
     ImTextureID hudAtlasTex = 0;
     HudRuntimeState* state = nullptr;  // Optional: falls back to thread-local default when null
+    BoardNavState* boardNav = nullptr;  // Optional: keyboard-only Settings & Board nav state
+    Config* mutableCfg = nullptr;       // Optional: allows Settings tab to render live values
+    const CoPilotAdvisoryBundle* advisories = nullptr;  // Optional: async Bridge-First/Hazard/Recovery
 };
 
 // Apply SnowRunner-inspired dark slate industrial styling to current ImGui context.

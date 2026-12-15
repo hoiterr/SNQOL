@@ -23,14 +23,33 @@ target_include_directories(imgui_core SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui"
 )
 
-# Shared pure C++20 mod core (reused by all host test harnesses for ~2s incremental builds)
+# Shared pure C++20 mod core (reused by all host test harnesses for fast incremental builds)
 add_library(sr_qol_core STATIC
     src/text.cpp
     src/level_loader.cpp
+    src/config_schema.cpp
     src/road_graph.cpp
     src/progression.cpp
+    src/copilot_advisors.cpp
     src/logistics.cpp
+    src/logistics/supply_index.cpp
+    src/logistics/onboard_ledger.cpp
+    src/logistics/tracked_solver.cpp
+    src/logistics/opportunities.cpp
+    src/logistics/route_optimizer.cpp
+    src/ui_theme.cpp
+    src/board_nav.cpp
+    src/gamepad_input.cpp
     src/ui.cpp
+    src/ui/primitives.cpp
+    src/ui/minimap.cpp
+    src/ui/compass_bar.cpp
+    src/ui/cargo_bay.cpp
+    src/ui/stopped_drawer.cpp
+    src/ui/dispatch_board.cpp
+    src/ui/toasts.cpp
+    src/game/ssl_schema.cpp
+    src/game/sig_scan.cpp
 )
 target_include_directories(sr_qol_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -50,25 +69,22 @@ endif()
 
 target_compile_options(sr_qol_core PRIVATE ${SR_QOL_WARN_FLAGS})
 
-# Host test harness: headless ImGui software rasterizer + Passes 4-6 regression suite
-add_executable(snapshot
-    tools/snapshot.cpp
-)
-target_link_libraries(snapshot PRIVATE sr_qol_core)
-target_compile_options(snapshot PRIVATE ${SR_QOL_WARN_FLAGS})
+function(sr_add_host_test TARGET_NAME SOURCE_FILE)
+    add_executable(${TARGET_NAME} "${SOURCE_FILE}")
+    target_link_libraries(${TARGET_NAME} PRIVATE sr_qol_core)
+    target_compile_options(${TARGET_NAME} PRIVATE ${SR_QOL_WARN_FLAGS})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(${TARGET_NAME} PRIVATE -UNDEBUG)
+    endif()
+endfunction()
 
-# Host test harness: Horizon road-routing, progression, telemetry, and UI suite
-add_executable(test_horizon
-    tools/test_horizon.cpp
-)
-target_link_libraries(test_horizon PRIVATE sr_qol_core)
-target_compile_options(test_horizon PRIVATE ${SR_QOL_WARN_FLAGS})
-
-# Ensure assert() checks remain active in host test harnesses even under Release/RelWithDebInfo
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(snapshot PRIVATE -UNDEBUG)
-    target_compile_options(test_horizon PRIVATE -UNDEBUG)
-endif()
+sr_add_host_test(snapshot tools/snapshot.cpp)
+sr_add_host_test(test_horizon tools/test_horizon.cpp)
+sr_add_host_test(test_safety tools/test_safety.cpp)
+sr_add_host_test(test_ui_theme tools/test_ui_theme.cpp)
+sr_add_host_test(test_config_keyboard tools/test_config_keyboard.cpp)
+sr_add_host_test(test_game_resolvers tools/test_game_resolvers.cpp)
+sr_add_host_test(test_copilot_advisors tools/test_copilot_advisors.cpp)
 
 enable_testing()
 
@@ -81,5 +97,35 @@ add_test(
 add_test(
     NAME test_horizon
     COMMAND test_horizon "${CMAKE_CURRENT_BINARY_DIR}/horizon_preview.png"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_safety
+    COMMAND test_safety
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_ui_theme
+    COMMAND test_ui_theme
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_config_keyboard
+    COMMAND test_config_keyboard
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_game_resolvers
+    COMMAND test_game_resolvers
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_copilot_advisors
+    COMMAND test_copilot_advisors
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
