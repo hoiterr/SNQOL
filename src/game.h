@@ -2,14 +2,24 @@
 #pragma once
 
 #include "common.h"
+#include "game/ssl_schema.h"
 
 #include <string>
 
 // Resolve the module and validate the build hash. Safe to call repeatedly.
 bool InitGame(std::string& hashOut);
 
-// Read TRUCK_CONTROL -> vehicle -> rigid body and the live transform.
+// Read TRUCK_CONTROL -> vehicle -> rigid body, live transform, UI state, and driving state.
+// When the executable SHA-256 differs from build 26218478, attempts strict PE64/RTTI fallback.
 void RefreshGame(GameState& gs);
+
+// Read live game UI / menu state (MINIMAP_NAVIGATION + HudStateManagerMr + GameStatesManager)
+// into gs. Leaves gs.uiStateKnown = false (fail-safe: HUD visible) if unreadable.
+void ReadGameUiState(GameState& gs);
+
+// Read live truck driving & integrity telemetry (TruckInputState, TruckState,
+// TruckInfoPanelViewData) into gs. Leaves gs.truckStateKnown = false if unreadable.
+void ReadTruckLiveState(GameState& gs);
 
 // Locate and parse the active Steam Cloud CompleteSave*.cfg.
 bool ReadSave(SaveState& out, const StringTable* strings = nullptr);
