@@ -138,7 +138,8 @@ struct Config {
     int hotkeyToggleSettings = 0x70;       // VK_F1: open Dispatch Board directly to Settings tab
     int hotkeyBundleBridge = 'B';          // Alt+B: bundle suggested Repair-Bridge-First quest
     int routeMode = 0;                     // 0=Mission Completion, 1=Bulk Hauling (cargo-only fill & multi-drop)
-    int hotkeyCycleRouteMode = 'M';        // Alt+M: toggle Mission Completion vs Bulk Hauling mode
+    int haulScope = 0;                     // 0=Open+Future Stages, 1=Open Only, 2=Include Locked Pre-stage
+    int hotkeyCycleRouteMode = 'K';        // Alt+K: toggle Mission Completion vs Bulk Hauling mode
 };
 
 enum class RouteMode : int {
@@ -609,6 +610,7 @@ struct SaveState {
     bool valid = false;
     bool fromLiveMemory = false;
     bool cargoTelemetryValid = false;
+    bool snapshotCoherent = true;  // False if level/tracked changed mid-ReadLiveSave traversal
     uint64_t revision = 0;
     std::string path;
     int slotIndex = 0;  // 0=CompleteSave, 1..3=CompleteSave1..3

@@ -373,6 +373,63 @@ UiMetrics ComputeUiMetrics(ImVec2 displaySize, const Config& cfg) noexcept {
     return m;
 }
 
+HudLayoutPlan ComputeHudLayoutPlan(const UiMetrics& m, const Config& cfg,
+                                   bool hasActiveObjective, int zoomStep, bool circular,
+                                   bool showInstruments) noexcept {
+    HudLayoutPlan plan{};
+    plan.compassRect = m.CompassRect();
+
+    // Native SnowRunner HUD keepouts in 1080p-scaled display coordinates:
+    // Top-right tracked objective title + delivery lines occupy roughly y=[20..174]px on right.
+    if (hasActiveObjective) {
+        const float kw = std::min(440.0f * m.baseScale, m.safeWidth * 0.30f);
+        plan.nativeTopRightKeepout =
+            UiRect{m.safeMaxX - kw, 0.0f, m.safeMaxX, 174.0f * m.baseScale};
+    }
+    // Bottom-right native handbrake/AWD/diff-lock + gearbox cluster occupies ~y=[H-360..H].
+    {
+        const float bw = std::min(310.0f * m.baseScale, m.safeWidth * 0.24f);
+        plan.nativeBottomRightKeepout =
+            UiRect{m.safeMaxX - bw, std::max(0.0f, m.safeMaxY - 360.0f * m.baseScale), m.safeMaxX,
+                   m.safeMaxY};
+    }
+
+    const int corner = std::clamp(cfg.minimapCorner, 0, 3);
+    const bool onLeft = (corner == 1 || corner == 3);
+    const bool onBottom = (corner >= 2);
+    const bool useCircle = (zoomStep < 2) && circular;
+
+    UiRect mm = m.MinimapRectForCorner(corner, zoomStep, circular, showInstruments);
+    const float topPlateH =
+        (onBottom && !useCircle && (cfg.showMinimapHud || showInstruments))
+            ? (36.0f * m.scale + (cfg.showPositionCoords ? 18.0f * m.scale : 0.0f))
+            : 0.0f;
+    const float botPlateH =
+        (!onBottom || useCircle)
+            ? (34.0f * m.scale + (cfg.showPositionCoords ? 18.0f * m.scale : 0.0f))
+            : 0.0f;
+
+    // Right-side corners must stay below SnowRunner's native top-right tracked objective tracker,
+    // including the speed/map telemetry plate rendered above bottom-anchored square/full-map boxes.
+    if (!onLeft && !plan.nativeTopRightKeepout.Empty()) {
+        const float minTopY = plan.nativeTopRightKeepout.maxY + topPlateH;
+        if (mm.minY < minTopY) {
+            const float shift = minTopY - mm.minY;
+            const float maxShift =
+                std::max(0.0f, (m.safeMaxY - m.margin - botPlateH) - mm.maxY);
+            const float applied = std::min(shift, maxShift);
+            mm.minY += applied;
+            mm.maxY += applied;
+        }
+    }
+
+    plan.minimapRect = mm;
+    plan.minimapOuterRect =
+        UiRect{mm.minX, mm.minY - topPlateH, mm.maxX, mm.maxY + botPlateH};
+    plan.drawerRect = m.DrawerRectAvoidingMinimap(corner, plan.minimapOuterRect);
+    return plan;
+}
+
 bool NeedsFontRebuild(float loadedForScale, float currentScale) noexcept {
     if (!std::isfinite(currentScale) || currentScale <= 0.0f) return false;
     if (!std::isfinite(loadedForScale) || loadedForScale <= 0.0f) return true;

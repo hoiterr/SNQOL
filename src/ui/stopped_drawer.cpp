@@ -87,6 +87,34 @@ void DrawDrawerDispatchSection(ImDrawList* dl, float& cy, const DrawerLayout& d,
         cy += d.subSz + 5.0f * d.uiScale;
     }
 
+    // Compact "Why this load?" 1-2 line receipt when in Bulk Hauling mode
+    if (haulingMode && !logi.onboardHold && logi.loadPlan.valid && !logi.loadPlan.items.empty()) {
+        const float recSz = std::max(13.5f * d.uiScale, d.subSz - 1.5f * d.uiScale);
+        const size_t maxRec = std::min<size_t>(logi.loadPlan.items.size(), 2);
+        for (size_t ri = 0; ri < maxRec; ++ri) {
+            if (cy + recSz + 4.0f * d.uiScale > d.maxY - 56.0f * d.uiScale) break;
+            const LoadPlanItem& li = logi.loadPlan.items[ri];
+            std::string line = li.cargoName + " x" + std::to_string(li.take);
+            if (!li.allocations.empty()) {
+                line += " -> ";
+                const size_t maxAl = std::min<size_t>(li.allocations.size(), 2);
+                for (size_t ai = 0; ai < maxAl; ++ai) {
+                    if (ai > 0) line += " · ";
+                    line += li.allocations[ai].dropoffZoneName + " x" +
+                            std::to_string(li.allocations[ai].count);
+                }
+                if (li.allocations.size() > maxAl) {
+                    line += " +" + std::to_string(li.allocations.size() - maxAl);
+                }
+            }
+            dl->AddText(fSmall, recSz, ImVec2(d.lx + 2.0f * d.uiScale, cy),
+                        ScaleAlpha(li.forLater ? theme.amber : theme.cyan, 0.92f * d.ease),
+                        FitText(fSmall, recSz, line, d.rx - d.lx - 4.0f * d.uiScale).c_str());
+            cy += recSz + 3.0f * d.uiScale;
+        }
+        cy += 2.0f * d.uiScale;
+    }
+
     if (useQW) {
         const size_t n = std::min<size_t>(logi.quickWins.size(), 3);
         for (size_t i = 0; i < n; ++i) {
@@ -372,7 +400,7 @@ void DrawDrawerProximitySection(ImDrawList* dl, float& cy, const DrawerLayout& d
     }
 }
 
-void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d,
+void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d, const Config& cfg,
                             const MapLogistics& logi, const RoutePlannerState* planner,
                             ImFont* fBold, ImFont* fSmall, const UiThemeColors& theme) {
     DrawHairline(dl, d.lx, d.rx, cy + 2.0f * d.uiScale, theme, d.ease);
@@ -382,17 +410,19 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d,
     const bool overOn = (planner != nullptr && planner->allowOverpack);
     const bool haulOn =
         (planner != nullptr ? planner->routeMode : logi.route.routeMode) == RouteMode::Hauling;
+    const std::string modeCap = "ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode);
+    const std::string boardCap = FormatVirtualKeyName(cfg.hotkeyToggleBoard);
     struct KeyHint {
         const char* cap;
         const char* act;
         ImU32 activeCol;
     };
     const KeyHint kHints[5] = {
-        {"ALT+M", haulOn ? "Haul" : "Mode", haulOn ? theme.cyan : 0},
+        {modeCap.c_str(), haulOn ? "Haul" : "Mode", haulOn ? theme.cyan : 0},
         {"ALT+A", "Auto", autoOn ? theme.emerald : 0},
         {"ALT+L", "Lock", lockOn ? theme.amber : 0},
         {"ALT+O", "Over", overOn ? theme.warn : 0},
-        {"F12", "Board", 0},
+        {boardCap.c_str(), "Board", 0},
     };
     float kx = d.lx;
     const float keySz = std::max(13.5f * d.uiScale, d.subSz - 2.5f * d.uiScale);
@@ -490,7 +520,7 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
     DrawDrawerDispatchSection(dl, cy, d, save, logi, fBold, fSmall, atlasTex, theme);
     DrawDrawerQueuedStopsSection(dl, cy, d, logi, fBold, fSmall, state, theme);
     DrawDrawerProximitySection(dl, cy, d, logi, fBold, fSmall, atlasTex, theme);
-    DrawDrawerKeycapFooter(dl, cy, d, logi, planner, fBold, fSmall, theme);
+    DrawDrawerKeycapFooter(dl, cy, d, cfg, logi, planner, fBold, fSmall, theme);
 
     splitter.SetCurrentChannel(dl, 0);
     const ImU32 drawerAccent =

@@ -1,0 +1,251 @@
+=== VXNQR Live SSL Diagnostic Dump ===
+base=0000000140000000 poolBase=0000000001A00000 classMetaCached=86
+poolOff: SaveSystem=0x0015C502 TrackedObjectivesController=0x00168ED3 GameSession=0x0015F3F6
+roots: SaveSystem=000000002F08AF20 (VALID) slot=0 SaveObject=000000006BEFFA50
+       TrackedCtrl=000000006C7F08D0 (VALID) ObjStorage=000000006C7F0290
+       GameSession=000000006E0718F0 (VALID) NetEntityMgr=0000000000000000
+truck: valid=1 id=paystar_5600ts level=level_us_01_02 pos=(206.6, 91.0, 700.7) speed=35.2
+current SaveState: source=LIVE_MEMORY slot=0 tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 rev=75
+fresh ReadLiveSave: ok=1 tracked=US_01_03_LOST_CARGO_TSK active=80 finished=141 discovered=119 watchpoints_maps=13 upgrades_maps=58 cargoStock=546 hasWaypoints=0 cargoTelemetry=1 carried=1 loose=0 truckCap=1 trlCap=0 trlPtr=1 trlName='' metric=1 gameTime=16.45
+
+--- Persistent SSL Markers / Trailer / Resolver ---
+  marker key=US_01_02_LOGSTATION id=US_01_02_LOGSTATION icon=lumberjackImg isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_SERVICE_HUB_MANUAL id=US_01_02_SERVICE_HUB_MANUAL icon=loadingMarker40 isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_W7 id=US_01_02_W7 icon=watchTowerImg isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_BARRELS_LOADING id=US_01_02_BARRELS_LOADING icon=townStorage isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_HOUSE_RENOVATION_CNT id=US_01_02_HOUSE_RENOVATION_CNT icon=contestImg isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_UPGRADE_WHITE_ALLWHEELS id=US_01_02_UPGRADE_WHITE_ALLWHEELS icon=upgradeCreateImg40 isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=MAP_TRANSITION_01_01 id=MAP_TRANSITION_01_01 icon=gatewayImg isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_02_QUARRY_LOADING_ZONE id=US_01_02_QUARRY_LOADING_ZONE icon=townStorage isObj=0 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_03_ABANDONED_DS_01 id=US_01_03_ABANDONED_DS_01 icon=compassBarMarkerContractRoad isObj=1 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_03_ABANDONED_DS_02 id=US_01_03_ABANDONED_DS_02 icon=compassBarMarkerContractRoad isObj=1 hasPos=1 pos=(0.0,0.0,39.9)
+  marker key=US_01_03_ABANDONED_DS_03 id=US_01_03_ABANDONED_DS_03 icon=compassBarMarkerContractRoad isObj=1 hasPos=1 pos=(0.0,0.0,39.9)
+  TrailerStat.currentTrailerName='' hasLiveTrailerPtr=1 currObj='US_01_03_LOST_CARGO_TSK' currStage=0 resolverTrucks=0
+
+--- Phased Buildings / Bridges (GameSession[17] ModelsPhaseBuildingManager): 3 entries ---
+  us_01_02_wood_bridge_construction = "1000" [BUILT]
+  us_01_02_rockclear01 = "1000" [BUILT]
+  Fallen_rocks = "1000" [BUILT]
+
+--- Carried / Overpacked Cargo Near Truck ---
+  CargoBigDrill: packed=1 loose=0 minDist=0.0m
+
+--- Truck model cargo refs (addon=00000000777EFF60) ---
+  (no cargo id referenced in first 0x2000 bytes)
+  hudCargoSlots=ok [ok (taken=1 occ=1 resolved=1 unresolved=0 icons=145)] truckCap=1 trlCap=0 CargoBigDrill=1p
+    slot[0]: src=TRUCK ph=0 w=36.0 slots=1 shift=5 icon='cargoTypeBigDrills20' cargo='CargoBigDrill'
+  onTruck inferred: CargoBigDrill=1  level=level_us_01_02
+  held inferred: CargoBigDrill=0 CargoMetalPlanks=0 CargoLogsMedium=0 CargoLogsLong=0 CargoBarrelsOil=0 CargoConcreteSlab=0 CargoContainerSmallSpecial=0 CargoWoodenPlanks=0
+
+--- Spawned Cargo Diagnostics (GameSession[69]->TruckCollisionController[30]) ---
+  containerClass=levelSpawnedCargoById:dict ok=1 entries=19 matchedSpawned=19 missingCargoId=0 missingPos=0 outOfRange=19 matchedCarried=0
+  [0] obj=0000000017215960 cls=SpawnedCargoData cargo=CargoBarrelsOil slot=(loose) havePos=0 pos=(-554.7,78.8,-298.8) dist=1256.5m dy=-12.2m terr=00000000308C68F0 xform=000000001FFD43B0
+  [1] obj=00000000D34CEDF0 cls=SpawnedCargoData cargo=CargoBarrelsOil slot=(loose) havePos=0 pos=(-390.9,77.0,-192.2) dist=1074.4m dy=-14.0m terr=00000000BDC73390 xform=000000001FFD4440
+  [2] obj=00000000D34CEEC0 cls=SpawnedCargoData cargo=CargoBarrelsOil slot=(loose) havePos=0 pos=(-305.6,74.5,28.1) dist=845.4m dy=-16.5m terr=00000000BDC37100 xform=000000001FFD44D0
+  [3] obj=00000000D34CEF90 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-208.2,75.3,-736.0) dist=1495.4m dy=-15.7m terr=00000000BDF0FE20 xform=000000001FFD4560
+  [4] obj=00000000D34CF060 cls=SpawnedCargoData cargo=CargoLogsLong slot=(loose) havePos=0 pos=(-8.0,36.4,-329.4) dist=1052.3m dy=-54.5m terr=00000000BDF0FEA0 xform=000000001FFD45F0
+  [5] obj=00000000D34CF130 cls=SpawnedCargoData cargo=CargoLogsLong slot=(loose) havePos=0 pos=(-8.9,36.2,-329.9) dist=1052.9m dy=-54.8m terr=0000000040A19890 xform=000000001FFD4680
+  [6] obj=00000000D34CF200 cls=SpawnedCargoData cargo=CargoConcreteSlab slot=(loose) havePos=0 pos=(609.3,116.0,777.9) dist=410.1m dy=25.0m terr=0000000040A19910 xform=000000001FFD4320
+  [7] obj=00000000D3468500 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-204.1,71.9,-731.8) dist=1490.2m dy=-19.0m terr=000000002A95B6C0 xform=000000001F53A760
+  [8] obj=00000000D32E0320 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-202.3,72.4,-734.8) dist=1492.7m dy=-18.6m terr=00000000BDF0FF20 xform=000000001FFD4290
+  [9] obj=00000000D32E2D80 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-208.6,76.1,-737.3) dist=1496.8m dy=-14.9m terr=00000000BDC73410 xform=000000001E7DB290
+  [10] obj=00000000D32DAAC0 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-209.0,76.0,-736.7) dist=1496.3m dy=-14.9m terr=00000000BDC37180 xform=000000001F54B220
+  [11] obj=00000000D32E3200 cls=SpawnedCargoData cargo=CargoLogsMedium slot=(loose) havePos=0 pos=(-205.9,73.1,-733.3) dist=1492.2m dy=-17.9m terr=0000000040A19990 xform=000000001E7DB170
+  raw fields[0..9]: [0]tag=00,ptr=1421FC0B8 [1]tag=00,ptr=36DA [2]tag=00,ptr=18 [3]tag=00,ptr=17D89A10 [4]tag=00,ptr=19 [5]tag=00,ptr=10000000F [6]tag=61,ptr=7200426F67726143 [7]tag=6C,ptr=694F736C6572 [8]tag=00,ptr=26 [9]tag=00,ptr=898EF9F0
+
+--- Tracked Objective Detail (US_01_03_LOST_CARGO_TSK) ---
+  map=level_us_01_03 finished=0 progress=Drilling Equipment 0/3
+  zones (1): US_01_03_DRILLING_CARGO
+  cargos (1):
+    [1] CargoContainerLargeDrilling @ level_us_01_03/US_01_03_DRILLING_CARGO : 0/3
+  trucks (0):
+  visits (0):
+
+--- UI & Driving State Diagnostics ---
+  build: exact=1 patchFallbackActive=0 buildOk=1
+  MINIMAP_NAVIGATION=0000000000000000 (rva=0x2A93BB0) inMapScreen=0
+  HudStateManagerMr=0000000040FAFFC0 currentState=000000006B4CE820 class='HudStateIngame' isEnabled=1(read) statesStack=0
+  GameStatesManager.curState='GameStateIngame' Garage.isActive=0(read) IngameMenu.isShown=0(read)
+  Loading: mapTrans=0(read) initReady=1(read) loadMgr=00000000292B8030 inProc=0(read) mmReq=0 mmLoaded=0 loadScr=0000000000000000 stopTask=0000000000000000 cinematic=0(read)
+  uiDerived: uiStateKnown=1 inMap=0 inMenuOrGarage=0 inPhotoMode=0 inLoading=0 hudVisible=1 activeHudState='HudStateIngame'
+  TrucksManager=000000006B8A04F0 curTruck=00000000ADCA12C0 InputCtrl=000000001E5E7CB0 isEngineWorking=1(read) driving=1 moving=1 customAddon=0 fastAddon=0 winchActive=0
+  TruckInputState=0000000000000000 handBrake=0 isCraneMode=0 isAdvancedMode=0
+  TruckEffectsHandler=00000000D34C1380 curTruck=00000000ADCA12C0 subscribedDict=0000000016315580 (entries=0 valOff=0x0 sampleValCls='-') soundsDict=00000000163154F0 (entries=0 sampleValCls='-')
+  TruckState=0000000000000000 (match=none): submerged=0 gear=0 wasHb=0 wasDiff=0 wasAwd=0 steaming=0 ignited=1
+  HudControllers (24): qosNotifier:HudQosNotifierController Hint:HudHintController TruckStats:HudTruckStatsUiController DiffLock:HudDiffLockIndicatorController DiffLockSolo:HudDiffLockIndicatorController playersStatus:HudPlayersStatusPanelUiController Handbrake:HudHandbrakeIndicatorController leftPanel:HudLeftPanelController Transmission:HudTransmissionController AWD:HudAwdIndicatorController pcDiffLock:HudDiffLockIndicatorController FuelMeter:HudFuelBarController rightHint:HudRightPanelHintController damageBar:DamageBarController GameLog:HudGameLogController pcAWD:HudAwdIndicatorController Interaction:HudInteractionPanelController CargoSlots:HudCargoSlotsUiController AWDSolo:HudAwdIndicatorController rightPanel:HudRightPanelController navPanel:HudNavigationPanelController CurrentObjective:HudCurrentObjectiveController saveNotifier:HudNotifierController TruckState:HudTruckStateIndicationController
+  DamageBar=000000006A86DD70 enabled=1 cur=0 max=0 | TruckStateView=00000000168FEF50 dmgVisible=0 warnings=0
+  TruckInfoPanelViewData=0000000069C7F210 (src=data.truckActualInfo truck='-') integrityRaw=1 (val=0.000 min=0.000 max=0.000 -> norm=-1.000)
+  truckDerived: known=0 hb=0 eng=1 awd=0 diff=0 sub=0 stm=0 crane=0 integrity=-1.000
+
+--- TruckAddonsManager & XML CargoSlots Probe (§9.1/§9.3) ---
+  src=LevelStatesController[11] ptr=00000000294246C0 class='TruckAddonsManager' numFields=40 native=0000000142221480 fieldsOff=0x40(VERIFIED) worldId='vanilla'
+  [11] truckAddonsByCategories  = 00000000291BC320 dict(count=120)
+  [12] truckAddonsOriginals     = 00000000291BC290 dict(count=11)
+  [14] addonsGameData           = 00000000291BC170 dict(count=14419)
+  [15] trucksGameData           = 00000000163575E0 dict(count=120)
+  [16] uiDescs                  = 00000000291BC0E0 dict(count=835)
+  [21] trailersCache            = 0000000027C43FB0 dict(count=69)
+  [22] cargoesCache             = 0000000027C418E0 dict(count=113)
+  [33] cargosByType             = 00000000291BBBD0 dict(count=12)
+    addon key='stuff_hood_legion_paystar_5600ts' obj=000000006A08FE40 cls='XmlNode' nf=0 native=000000014226B628
+      +30: C8 3D 23 42 01 00 00 00 B0 40 07 53 00 00 00 00  .=#B.....@.S....
+      +40: 50 00 00 00 00 00 00 00 13 01 00 00 00 00 00 00  P...............
+      +50: 02 00 00 00 00 00 00 00 D0 11 4C FF FF 7F 00 00  ..........L.....
+      +60: 91 00 00 00 00 00 00 00 30 0B A7 24 00 00 00 00  ........0..$....
+    addon key='stuff_hood_snake_paystar_5600ts' obj=000000002E29A070 cls='XmlNode' nf=0 native=000000014226B628
+      +30: C8 3D 23 42 01 00 00 00 40 8B 38 41 00 00 00 00  .=#B....@.8A....
+      +40: 5F 64 65 72 72 79 5F 73 61 76 69 6F 72 00 00 00  _derry_savior...
+      +50: 60 00 00 00 00 00 00 00 53 00 00 00 00 00 00 00  `.......S.......
+      +60: 77 68 65 65 6C 73 5F 68 65 61 76 79 5F 6D 75 64  wheels_heavy_mud
+    addon key='frame_addon_flatbed_2_mercedes_3850' obj=00000000232A35B0 cls='XmlNode' nf=0 native=000000014226B628
+      +30: C8 3D 23 42 01 00 00 00 C0 8D 97 73 00 00 00 00  .=#B.......s....
+      +40: 50 00 00 00 00 00 00 00 43 00 00 00 00 00 00 00  P.......C.......
+      +50: 74 72 75 63 6B 73 5F 64 65 72 72 79 5F 6C 6F 6E  trucks_derry_lon
+      +60: 67 68 6F 72 6E 5F 33 31 39 34 5F 67 61 75 67 65  ghorn_3194_gauge
+    truckXml key='paystar_5600ts' obj=000000005307B000 cls='XmlNode' nf=0 native=000000014226B628
+      +30: C8 3D 23 42 01 00 00 00 40 B6 9A 33 00 00 00 00  .=#B....@..3....
+      +40: 67 5F 6B 65 6E 77 6F 72 74 68 5F 77 39 39 30 00  g_kenworth_w990.
+      +50: 60 00 00 00 00 00 00 00 33 00 00 00 00 00 00 00  `.......3.......
+      +60: 73 6C 65 69 74 65 72 5F 73 74 38 33 33 5F 63 68  sleiter_st833_ch
+    cargo key='cargo_logs_short_semitrailer_log_double_ls' obj=000000001854FE50 cls='Cargo' nf=0 native=00000001422212A0
+      +30: B0 69 20 42 01 00 00 00 01 00 00 00 00 00 00 00  .i B............
+      +40: 2A 00 00 00 00 00 00 00 80 3F B1 6C 00 00 00 00  *........?.l....
+      +50: 2B 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00  +...............
+      +60: 0E 00 00 00 01 00 00 00 43 61 72 67 6F 4C 6F 67  ........CargoLog
+    cargo key='cargo_concrete_blocks_1' obj=000000006B9C85E0 cls='Cargo' nf=0 native=00000001422212A0
+      +30: B0 69 20 42 01 00 00 00 01 00 00 00 00 00 00 00  .i B............
+      +40: 17 00 00 00 00 00 00 00 80 FB D4 40 00 00 00 00  ...........@....
+      +50: 18 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00  ................
+      +60: 13 00 00 00 00 00 00 00 F0 3A 04 41 00 00 00 00  .........:.A....
+    cargo key='cargo_burnt_logs_medium_frame_addon_kenworth_c500' obj=000000003954A990 cls='Cargo' nf=0 native=00000001422212A0
+      +30: B0 69 20 42 01 00 00 00 01 00 00 00 00 00 00 00  .i B............
+      +40: 31 00 00 00 00 00 00 00 C0 CC 0D 6E 00 00 00 00  1..........n....
+      +50: 32 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00  2...............
+      +60: 15 00 00 00 00 00 00 00 60 E4 D4 19 00 00 00 00  ........`.......
+
+--- Dynamic Field-Name Resolution Audit ---
+  cachedClasses=41 auditedFields=124 liveMatched=124 shifted=0 fallbacks=0
+  CargoSlotPool.takenObjects -> idx=4 (fallback=4) [LIVE_OK] hits=2025/2025
+  CargoSlotView.cargoWidth -> idx=1 (fallback=1) [LIVE_OK] hits=2025/2025
+  CargoSlotView.cargoShift -> idx=2 (fallback=2) [LIVE_OK] hits=2025/2025
+  CargoSlotView.iconHolder -> idx=4 (fallback=4) [LIVE_OK] hits=2025/2025
+  CargoStorage.cargoPacks -> idx=3 (fallback=3) [LIVE_OK] hits=507780/507780
+  DamageBarController.isEnabled -> idx=0 (fallback=0) [LIVE_OK] hits=6/6
+  DamageBarController.damageData -> idx=5 (fallback=5) [LIVE_OK] hits=6/6
+  DamageProgressBarData.currentDamage -> idx=0 (fallback=0) [LIVE_OK] hits=6/6
+  DamageProgressBarData.maxDamage -> idx=1 (fallback=1) [LIVE_OK] hits=6/6
+  GameSession.effectsController -> idx=7 (fallback=7) [LIVE_OK] hits=6384/6384
+  GameSession.levelStatesCtrl -> idx=8 (fallback=8) [LIVE_OK] hits=15901/15901
+  GameSession.modelsBuildingManager -> idx=17 (fallback=17) [LIVE_OK] hits=3089/3089
+  GameSession.trucksManager -> idx=19 (fallback=19) [LIVE_OK] hits=22279/22279
+  GameSession.markersProvider -> idx=22 (fallback=22) [LIVE_OK] hits=6304/6304
+  GameSession.objectiveTruckResolver -> idx=26 (fallback=26) [LIVE_OK] hits=3089/3089
+  GameSession.trailerStatController -> idx=37 (fallback=37) [LIVE_OK] hits=3089/3089
+  GameSession.hudMngr -> idx=48 (fallback=48) [LIVE_OK] hits=14876/14876
+  GameSession.cinematicMngr -> idx=49 (fallback=49) [LIVE_OK] hits=12680/12680
+  GameSession.gameStateManager -> idx=53 (fallback=53) [LIVE_OK] hits=12680/12680
+  GameSession.netEntityManager -> idx=59 (fallback=59) [LIVE_OK] hits=3215/3215
+  GameSession.loadingCargoManager -> idx=65 (fallback=65) [LIVE_OK] hits=930/930
+  GameSession.truckCollisionController -> idx=69 (fallback=69) [LIVE_OK] hits=2189/2189
+  GameSession.levelLoadManager -> idx=77 (fallback=77) [LIVE_OK] hits=12680/12680
+  GameSession.isGameSessionLevelInitReady -> idx=81 (fallback=81) [LIVE_OK] hits=12680/12680
+  GameSession.isMapTransitionInProgress -> idx=86 (fallback=86) [LIVE_OK] hits=12680/12680
+  GameStatesManager.curState -> idx=3 (fallback=3) [LIVE_OK] hits=12680/12680
+  GarageController.isActive -> idx=7 (fallback=7) [LIVE_OK] hits=12677/12677
+  HudCargoSlotsUiController.isEnabled -> idx=0 (fallback=0) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiController.isHideMode -> idx=1 (fallback=1) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiController.view -> idx=4 (fallback=4) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiController.cargoTypesDescStorage -> idx=7 (fallback=7) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiView.truckSlots -> idx=1 (fallback=1) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiView.isOnFadeOut -> idx=3 (fallback=3) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiView.cargoSlotPool -> idx=4 (fallback=4) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiView.trailerHasSlots -> idx=5 (fallback=5) [LIVE_OK] hits=2025/2025
+  HudCargoSlotsUiView.truckHasSlots -> idx=6 (fallback=6) [LIVE_OK] hits=2025/2025
+  HudControllersManagerMr.controllers -> idx=5 (fallback=5) [LIVE_OK] hits=2032/2032
+  HudStateIngame.hudControllersManager -> idx=4 (fallback=4) [LIVE_OK] hits=2032/2032
+  HudStateIngame.isEnabled -> idx=5 (fallback=5) [LIVE_OK] hits=8956/8956
+  HudStateManagerMr.currentState -> idx=2 (fallback=2) [LIVE_OK] hits=14876/14876
+  HudStateManagerMr.statesStack -> idx=4 (fallback=4) [LIVE_OK] hits=12680/12680
+  HudTruckStateIndicationController.view -> idx=7 (fallback=7) [LIVE_OK] hits=6/6
+  HudTruckStateIndicationUiView.isDamageMarkersVisible -> idx=16 (fallback=16) [LIVE_OK] hits=6/6
+  HudTruckStateIndicationUiView.warningMarkers -> idx=22 (fallback=22) [LIVE_OK] hits=6/6
+  HudTruckStatsData.truckActualInfo -> idx=3 (fallback=3) [LIVE_OK] hits=6384/6384
+  HudTruckStatsUiController.prevTruckInfo -> idx=10 (fallback=10) [LIVE_OK] hits=6384/6384
+  HudTruckStatsUiController.data -> idx=16 (fallback=16) [LIVE_OK] hits=6384/6384
+  IngameMarkersProvider.objStorage -> idx=10 (fallback=10) [LIVE_OK] hits=3099/3099
+  IngameMarkersProvider.currTrailer -> idx=14 (fallback=14) [LIVE_OK] hits=3089/3089
+  IngameMarkersProvider.markers -> idx=18 (fallback=18) [LIVE_OK] hits=3089/3089
+  IngameMarkersProvider.currStageIdx -> idx=19 (fallback=19) [LIVE_OK] hits=3089/3089
+  IngameMarkersProvider.currObjId -> idx=20 (fallback=20) [LIVE_OK] hits=3089/3089
+  IngameMenuController.isShown -> idx=5 (fallback=5) [LIVE_OK] hits=12680/12680
+  LevelStatesController.garageCtrl -> idx=2 (fallback=2) [LIVE_OK] hits=12677/12677
+  LevelStatesController.truckAddonManager -> idx=11 (fallback=11) [LIVE_OK] hits=6/6
+  LoadingCargoManager.cargoStorageById -> idx=0 (fallback=0) [LIVE_OK] hits=930/930
+  ModelsPhaseBuildingManager.currentObjModelStateIdByTag -> idx=4 (fallback=4) [LIVE_OK] hits=3089/3089
+  MrCinematicManager.isInProcess -> idx=11 (fallback=11) [LIVE_OK] hits=12680/12680
+  MrLevelLoadManager.loadingScreen -> idx=17 (fallback=17) [LIVE_OK] hits=6/6
+  MrLevelLoadManager.stopLoadingScreenTask -> idx=19 (fallback=19) [LIVE_OK] hits=6/6
+  MrLevelLoadManager.isInProcess -> idx=21 (fallback=21) [LIVE_OK] hits=12680/12680
+  MrLevelLoadManager.isMainMenuRequested -> idx=24 (fallback=24) [LIVE_OK] hits=12680/12680
+  MrLevelLoadManager.isMainMenuLoaded -> idx=25 (fallback=25) [LIVE_OK] hits=12680/12680
+  ObjectiveStatusStorage.objStatus -> idx=40 (fallback=40) [LIVE_OK] hits=3126/3126
+  ObjectiveStatusStorage.objFinished -> idx=41 (fallback=41) [LIVE_OK] hits=3126/3126
+  ObjectiveStatusStorage.discoveredObj -> idx=45 (fallback=45) [LIVE_OK] hits=3126/3126
+  ObjectiveStatusStorage.trackedObjectiveCtrl -> idx=49 (fallback=49) [LIVE_OK] hits=3141/3141
+  ObjectiveStatusStorage.currentLevel -> idx=69 (fallback=69) [LIVE_OK] hits=3126/3126
+  ObjectiveTruckResolver.truckSpawnLevel -> idx=5 (fallback=5) [LIVE_OK] hits=3089/3089
+  SaveObject.lastLoadedLevel -> idx=5 (fallback=5) [LIVE_OK] hits=3245/3245
+  SaveObject.gameTime -> idx=7 (fallback=7) [LIVE_OK] hits=3245/3245
+  SaveObject.metricSystem -> idx=13 (fallback=13) [LIVE_OK] hits=3245/3245
+  SaveObject.objectiveStates -> idx=17 (fallback=17) [LIVE_OK] hits=3245/3245
+  SaveObject.finishedObjs -> idx=18 (fallback=18) [LIVE_OK] hits=3245/3245
+  SaveObject.discoveredObjectives -> idx=20 (fallback=20) [LIVE_OK] hits=3245/3245
+  SaveObject.trackedObjective -> idx=21 (fallback=21) [LIVE_OK] hits=3245/3245
+  SaveObject.watchPointsData -> idx=25 (fallback=25) [LIVE_OK] hits=3245/3245
+  SaveObject.upgradesGiverData -> idx=26 (fallback=26) [LIVE_OK] hits=3245/3245
+  SaveObject.cargoLoadingCounts -> idx=29 (fallback=29) [LIVE_OK] hits=3245/3245
+  SaveObject.waypoints -> idx=31 (fallback=31) [LIVE_OK] hits=3245/3245
+  SaveSystem.saveCheckInterval -> idx=0 (fallback=0) [LIVE_OK] hits=3277/3277
+  SaveSystem.saves -> idx=6 (fallback=6) [LIVE_OK] hits=3277/3277
+  SaveSystem.currentSaveNum -> idx=10 (fallback=10) [LIVE_OK] hits=3277/3277
+  SaveSystem.emptySave -> idx=28 (fallback=28) [LIVE_OK] hits=3277/3277
+  TrackedObjectivesController.isEnabled -> idx=1 (fallback=1) [LIVE_OK] hits=3222/3222
+  TrackedObjectivesController.mng -> idx=2 (fallback=2) [LIVE_OK] hits=3222/3222
+  TrackedObjectivesController.trackedObjective -> idx=3 (fallback=3) [LIVE_OK] hits=6348/6348
+  TrailerStatController.currentTrailerName -> idx=4 (fallback=4) [LIVE_OK] hits=3089/3089
+  TruckAddonsManager.truckAddonsByCategories -> idx=11 (fallback=11) [LIVE_OK] hits=6/6
+  TruckAddonsManager.truckAddonsOriginals -> idx=12 (fallback=12) [LIVE_OK] hits=6/6
+  TruckAddonsManager.addonsGameData -> idx=14 (fallback=14) [LIVE_OK] hits=6/6
+  TruckAddonsManager.trucksGameData -> idx=15 (fallback=15) [LIVE_OK] hits=6/6
+  TruckAddonsManager.uiDescs -> idx=16 (fallback=16) [LIVE_OK] hits=6/6
+  TruckAddonsManager.trailersCache -> idx=21 (fallback=21) [LIVE_OK] hits=6/6
+  TruckAddonsManager.cargoesCache -> idx=22 (fallback=22) [LIVE_OK] hits=6/6
+  TruckAddonsManager.cargosByType -> idx=33 (fallback=33) [LIVE_OK] hits=6/6
+  TruckAddonsManager.worldId -> idx=37 (fallback=37) [LIVE_OK] hits=6/6
+  TruckCollisionController.levelSpawnedCargoById -> idx=30 (fallback=30) [LIVE_OK] hits=2189/2189
+  TruckEffectsController.truckHandler -> idx=32 (fallback=32) [LIVE_OK] hits=6384/6384
+  TruckEffectsHandler.subscribedTrucks -> idx=27 (fallback=27) [LIVE_OK] hits=6384/6384
+  TruckEffectsHandler.subscribedTruckSounds -> idx=28 (fallback=28) [LIVE_OK] hits=6384/6384
+  TruckEffectsHandler.currentTruck -> idx=29 (fallback=29) [LIVE_OK] hits=6384/6384
+  TruckInfoPanelValueViewData.value -> idx=0 (fallback=0) [LIVE_OK] hits=12768/12768
+  TruckInfoPanelValueViewData.min -> idx=1 (fallback=1) [LIVE_OK] hits=12768/12768
+  TruckInfoPanelValueViewData.max -> idx=2 (fallback=2) [LIVE_OK] hits=12768/12768
+  TruckInfoPanelViewData.truckName -> idx=0 (fallback=0) [LIVE_OK] hits=12/12
+  TruckInfoPanelViewData.integrity -> idx=17 (fallback=17) [LIVE_OK] hits=12768/12768
+  TruckInputController.winchController -> idx=66 (fallback=66) [LIVE_OK] hits=6/6
+  TruckInputController.ingameMenuController -> idx=70 (fallback=70) [LIVE_OK] hits=12680/12680
+  TruckInputController.cachedTruckInputState -> idx=71 (fallback=71) [LIVE_OK] hits=6384/6384
+  TruckInputController.isEngineWorking -> idx=73 (fallback=73) [LIVE_OK] hits=6384/6384
+  TruckInputController.isDriving -> idx=74 (fallback=74) [LIVE_OK] hits=6/6
+  TruckInputController.isMoving -> idx=77 (fallback=77) [LIVE_OK] hits=6/6
+  TruckInputController.isCustomAddonControlMode -> idx=100 (fallback=100) [LIVE_OK] hits=6384/6384
+  TruckInputController.isFastAddonControlMode -> idx=101 (fallback=101) [LIVE_OK] hits=6/6
+  TruckInputState.handBrake -> idx=3 (fallback=3) [LIVE_OK] hits=367/367
+  TruckInputState.isCraneMode -> idx=5 (fallback=5) [LIVE_OK] hits=367/367
+  TruckInputState.isAdvancedMode -> idx=6 (fallback=6) [LIVE_OK] hits=367/367
+  TrucksManager.curTruck -> idx=9 (fallback=9) [LIVE_OK] hits=6384/6384
+  TrucksManager.truckInputController -> idx=10 (fallback=10) [LIVE_OK] hits=19064/19064
+  UiModOrLegacyImageHolder.imageName -> idx=1 (fallback=1) [LIVE_OK] hits=2025/2025
+  WinchController.isWinchPulling -> idx=12 (fallback=12) [LIVE_OK] hits=6/6
+  WinchController.isWinchPushing -> idx=13 (fallback=13) [LIVE_OK] hits=6/6
+  WinchController.isWinchRotating -> idx=14 (fallback=14) [LIVE_OK] hits=6/6

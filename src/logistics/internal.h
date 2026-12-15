@@ -297,9 +297,13 @@ struct LogisticsBuildContext {
           extraClearedMask(inExtraClearedMask),
           levelClearedMask(inLevelClearedMask),
           out(inOut),
-          routeMode(inPlanner ? inPlanner->routeMode : SanitizeRouteMode(inCfg.routeMode)) {}
+          routeMode(inPlanner ? inPlanner->routeMode : SanitizeRouteMode(inCfg.routeMode)),
+          haulScope(std::clamp(inPlanner ? inPlanner->haulScope : inCfg.haulScope, 0, 2)),
+          bulkHubOverrideZoneId(inPlanner ? inPlanner->bulkHubOverrideZoneId : std::string{}) {}
 
     RouteMode routeMode = RouteMode::Mission;
+    int haulScope = 0;  // 0 = Open + Future Stages, 1 = Open Missions Only, 2 = Include Locked Pre-Stage
+    std::string bulkHubOverrideZoneId;
     std::string bulkHubZoneId;
     std::string bulkHubZoneName;
     bool bulkHubIsTrailer = false;

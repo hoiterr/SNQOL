@@ -449,6 +449,36 @@ void TestSplitHudCargoSlotCapacity() {
     std::cout << "[PASS] SplitHudCargoSlotCapacity & InferTrailerSlotsFromName\n";
 }
 
+void TestNativeCapabilitiesDegradation() {
+    PatchFallbackAddresses a;
+    assert(!a.Capabilities().HasAny());
+    assert(a.Capabilities().Count() == 0);
+
+    // Partial patch survival: only TRUCK_CONTROL + hkpRigidBody recovered (no SSL pool yet)
+    a.truckControlSlotRva = 0x1000;
+    a.truckControlVtableRva = 0x2000;
+    a.rigidBodyVtableRva = 0x3000;
+    a.UpdateValidated();
+    assert(!a.validated);  // Full validation still needs sslPool
+    const NativeCapabilities c1 = a.Capabilities();
+    assert(c1.HasAny());
+    assert(c1.truck && !c1.level && !c1.minimap && !c1.cargo && !c1.sslPool);
+    assert(c1.Count() == 1);
+
+    // Add GAME_LOGIC + g_sslStringPool -> validated becomes true and count==3
+    a.gameLogicSlotRva = 0x1010;
+    a.gameLogicVtableRva = 0x2010;
+    a.sslStringPoolSlotRva = 0x1020;
+    a.sslStringPoolPtr = 0x7FF00010000ULL;
+    a.UpdateValidated();
+    assert(a.validated);
+    const NativeCapabilities c2 = a.Capabilities();
+    assert(c2.truck && c2.level && c2.sslPool && !c2.minimap && !c2.cargo);
+    assert(c2.Count() == 3);
+
+    std::cout << "[PASS] NativeCapabilities per-subsystem graceful degradation\n";
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +487,7 @@ int main() {
     TestShouldAutoHideHudMatrix();
     TestNormalizeTruckIntegrity();
     TestSplitHudCargoSlotCapacity();
+    TestNativeCapabilitiesDegradation();
     std::cout << "ALL Phase 4A game resolver tests PASSED!\n";
     return 0;
 }

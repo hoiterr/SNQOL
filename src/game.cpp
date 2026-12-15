@@ -81,6 +81,7 @@ struct ActiveNativeAddrs {
     uintptr_t truckCargoesRva = 0;
     uintptr_t truckCargoesVtableRva = 0;
     uintptr_t sslStringPoolRva = 0;
+    NativeCapabilities caps{};
 };
 
 struct PatchFallbackRuntime {
@@ -118,21 +119,35 @@ ActiveNativeAddrs GetActiveNativeAddrs() {
         out.truckCargoesRva = kTruckCargoesRva;
         out.truckCargoesVtableRva = kTruckCargoesVtableRva;
         out.sslStringPoolRva = kSslStringPoolDefaultRva;
+        out.caps = NativeCapabilities{true, true, true, true, true};
         return out;
     }
     out.exactBuild = false;
-    out.ready = g_patchRuntime.addrs.validated;
+    out.caps = g_patchRuntime.addrs.Capabilities();
+    // Graceful per-capability degradation: expose whichever subsystems independently validated
+    // instead of blacking out the entire overlay when a patch shifts one unrelated class.
+    out.ready = out.caps.HasAny();
     if (!out.ready) return out;
-    out.truckControlRva = g_patchRuntime.addrs.truckControlSlotRva;
-    out.truckControlVtableRva = g_patchRuntime.addrs.truckControlVtableRva;
-    out.rigidBodyVtableRva = g_patchRuntime.addrs.rigidBodyVtableRva;
-    out.gameLogicRva = g_patchRuntime.addrs.gameLogicSlotRva;
-    out.gameLogicVtableRva = g_patchRuntime.addrs.gameLogicVtableRva;
-    out.minimapNavRva = g_patchRuntime.addrs.minimapNavSlotRva;
-    out.minimapNavVtableRva = g_patchRuntime.addrs.minimapNavVtableRva;
-    out.truckCargoesRva = g_patchRuntime.addrs.truckCargoesSlotRva;
-    out.truckCargoesVtableRva = g_patchRuntime.addrs.truckCargoesVtableRva;
-    out.sslStringPoolRva = g_patchRuntime.addrs.sslStringPoolSlotRva;
+    if (out.caps.truck) {
+        out.truckControlRva = g_patchRuntime.addrs.truckControlSlotRva;
+        out.truckControlVtableRva = g_patchRuntime.addrs.truckControlVtableRva;
+        out.rigidBodyVtableRva = g_patchRuntime.addrs.rigidBodyVtableRva;
+    }
+    if (out.caps.level) {
+        out.gameLogicRva = g_patchRuntime.addrs.gameLogicSlotRva;
+        out.gameLogicVtableRva = g_patchRuntime.addrs.gameLogicVtableRva;
+    }
+    if (out.caps.minimap) {
+        out.minimapNavRva = g_patchRuntime.addrs.minimapNavSlotRva;
+        out.minimapNavVtableRva = g_patchRuntime.addrs.minimapNavVtableRva;
+    }
+    if (out.caps.cargo) {
+        out.truckCargoesRva = g_patchRuntime.addrs.truckCargoesSlotRva;
+        out.truckCargoesVtableRva = g_patchRuntime.addrs.truckCargoesVtableRva;
+    }
+    if (out.caps.sslPool) {
+        out.sslStringPoolRva = g_patchRuntime.addrs.sslStringPoolSlotRva;
+    }
     return out;
 }
 
@@ -2979,21 +2994,110 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         }
     }
 
+    struct RawHudSlotInfo {
+        uintptr_t ptr = 0;
+        bool inTruckArr = false;
+        bool isPlaceholder = true;
+        float width = 0.0f;
+        int units = 1;
+        int shift = -1;
+        std::string icon;
+        std::string resolvedId;
+    };
+    std::vector<RawHudSlotInfo> rawSlots;
+    rawSlots.reserve(slotPtrs.size());
+    int idxHolderImage = SslFields::kImageHolderImageName.fallbackIdx;
+    bool resolvedHolderField = false;
+    for (uintptr_t slotPtr : slotPtrs) {
+        RawHudSlotInfo info;
+        info.ptr = slotPtr;
+        info.inTruckArr = truckSlotSet.count(slotPtr) > 0;
+        ReadFieldFloat(slotPtr, idxSlotWidth, info.width, 0.0f);
+        info.units =
+            (info.width >= 18.0f) ? std::max(1, static_cast<int>(std::lround(info.width / 36.0f))) : 1;
+        ReadFieldInt(slotPtr, idxSlotShift, info.shift, -1);
+
+        uintptr_t holder = 0;
+        if (ReadFieldObj(slotPtr, idxSlotHolder, holder)) {
+            if (!resolvedHolderField) {
+                SslObjHeader hh;
+                if (ReadSslObjHeader(poolBase, holder, hh)) {
+                    idxHolderImage =
+                        ResolveSslFieldIdx(hh.classInfo, SslFields::kImageHolderImageName);
+                    resolvedHolderField = true;
+                }
+            }
+            ReadFieldString(holder, idxHolderImage, info.icon);
+            info.isPlaceholder =
+                info.icon.empty() || info.icon.find("Universal") != std::string::npos ||
+                info.icon.find("Placeholder") != std::string::npos ||
+                info.icon.find("Empty") != std::string::npos ||
+                s_allCargoIcons.find(info.icon) == s_allCargoIcons.end();
+
+            if (!info.isPlaceholder) {
+                if (const auto it = s_iconToCargo.find(info.icon); it != s_iconToCargo.end()) {
+                    info.resolvedId = it->second;
+                } else if (const auto wit = s_iconWidthToCargo.find(
+                               info.icon + "#" + std::to_string(info.units));
+                           wit != s_iconWidthToCargo.end()) {
+                    info.resolvedId = wit->second;
+                }
+                if (info.resolvedId.empty()) {
+                    // Ambiguous container icons (e.g. cargoTypeContainerAlt20) cannot be told
+                    // apart by width: the HUD slot is one visual cell even when the cargo takes
+                    // 2+ slots. Use the active mission's remaining cargo as the tie-breaker.
+                    const auto cit = s_iconCandidates.find(info.icon);
+                    if (cit != s_iconCandidates.end() && !out.active.empty()) {
+                        std::set<std::string> wanted;
+                        for (const ObjectiveState& o : out.active) {
+                            if (!out.tracked.empty() && o.id != out.tracked) continue;
+                            for (const CargoNeed& c : o.cargos) {
+                                if (c.cargo.empty()) continue;
+                                if (c.aim > 0 && c.cur >= c.aim) continue;
+                                wanted.insert(c.cargo);
+                            }
+                        }
+                        if (wanted.empty()) {
+                            for (const ObjectiveState& o : out.active) {
+                                for (const CargoNeed& c : o.cargos) {
+                                    if (!c.cargo.empty() && (c.aim <= 0 || c.cur < c.aim)) {
+                                        wanted.insert(c.cargo);
+                                    }
+                                }
+                            }
+                        }
+                        std::string pick;
+                        int hits = 0;
+                        for (const std::string& cid : cit->second) {
+                            if (!wanted.count(cid)) continue;
+                            pick = cid;
+                            ++hits;
+                        }
+                        if (hits == 1) info.resolvedId = pick;
+                    }
+                }
+                // SnowRunner merges multi-slot oversized cargo (e.g. 5-slot CargoBigDrill) into a
+                // single 36px CargoSlotView tile. Floor the tile's slot contribution by the cargo's
+                // true slot footprint so rig capacity never collapses to 1 slot (the 5/1 bug).
+                if (!info.resolvedId.empty() && strings != nullptr) {
+                    const int trueSlots = strings->CargoSlots(info.resolvedId);
+                    if (trueSlots > info.units) info.units = trueSlots;
+                }
+            }
+        }
+        rawSlots.push_back(std::move(info));
+    }
+
     std::vector<int> perSlotUnits;
     std::vector<int> perSlotShifts;
     std::vector<bool> perSlotInArr;
-    perSlotUnits.reserve(slotPtrs.size());
-    perSlotShifts.reserve(slotPtrs.size());
-    perSlotInArr.reserve(slotPtrs.size());
-    for (uintptr_t slotPtr : slotPtrs) {
-        float w = 0.0f;
-        ReadFieldFloat(slotPtr, idxSlotWidth, w, 0.0f);
-        const int u = (w >= 18.0f) ? std::max(1, static_cast<int>(std::lround(w / 36.0f))) : 1;
-        int sh = -1;
-        ReadFieldInt(slotPtr, idxSlotShift, sh, -1);
-        perSlotUnits.push_back(u);
-        perSlotShifts.push_back(sh);
-        perSlotInArr.push_back(truckSlotSet.count(slotPtr) > 0);
+    perSlotUnits.reserve(rawSlots.size());
+    perSlotShifts.reserve(rawSlots.size());
+    perSlotInArr.reserve(rawSlots.size());
+    for (const RawHudSlotInfo& info : rawSlots) {
+        perSlotUnits.push_back(info.units);
+        perSlotShifts.push_back(info.shift);
+        perSlotInArr.push_back(info.inTruckArr);
     }
 
     int cachedSoloBedCap = 0;
@@ -3022,88 +3126,21 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     size_t resolvedSlots = 0;
     size_t unresolvedOccupied = 0;
     int occupiedSlotWidthUnits = 0;
-    int idxHolderImage = SslFields::kImageHolderImageName.fallbackIdx;
-    bool resolvedHolderField = false;
-    for (size_t si = 0; si < slotPtrs.size(); ++si) {
-        const uintptr_t slotPtr = slotPtrs[si];
-        uintptr_t holder = 0;
-        if (!ReadFieldObj(slotPtr, idxSlotHolder, holder)) continue;
-        if (!resolvedHolderField) {
-            SslObjHeader hh;
-            if (ReadSslObjHeader(poolBase, holder, hh)) {
-                idxHolderImage =
-                    ResolveSslFieldIdx(hh.classInfo, SslFields::kImageHolderImageName);
-                resolvedHolderField = true;
-            }
-        }
-        std::string icon;
-        ReadFieldString(holder, idxHolderImage, icon);
-        float width = 0.0f;
-        ReadFieldFloat(slotPtr, idxSlotWidth, width, 0.0f);
-        const int slotUnits = perSlotUnits[si];
-        const int cargoShift = perSlotShifts[si];
-        const bool isPlaceholder =
-            icon.empty() || icon.find("Universal") != std::string::npos ||
-            icon.find("Placeholder") != std::string::npos ||
-            icon.find("Empty") != std::string::npos ||
-            s_allCargoIcons.find(icon) == s_allCargoIcons.end();
-
-        std::string resolvedId;
-        if (!isPlaceholder) {
+    for (const RawHudSlotInfo& info : rawSlots) {
+        if (!info.isPlaceholder) {
             ++occupiedSlots;
-            occupiedSlotWidthUnits += slotUnits;
-            if (const auto it = s_iconToCargo.find(icon); it != s_iconToCargo.end()) {
-                resolvedId = it->second;
-            } else if (const auto wit = s_iconWidthToCargo.find(
-                           icon + "#" + std::to_string(slotUnits));
-                       wit != s_iconWidthToCargo.end()) {
-                resolvedId = wit->second;
-            }
-            if (resolvedId.empty()) {
-                // Ambiguous container icons (e.g. cargoTypeContainerAlt20) cannot be told
-                // apart by width: the HUD slot is one visual cell even when the cargo takes
-                // 2+ slots. Use the active mission's remaining cargo as the tie-breaker.
-                const auto cit = s_iconCandidates.find(icon);
-                if (cit != s_iconCandidates.end() && !out.active.empty()) {
-                    std::set<std::string> wanted;
-                    for (const ObjectiveState& o : out.active) {
-                        if (!out.tracked.empty() && o.id != out.tracked) continue;
-                        for (const CargoNeed& c : o.cargos) {
-                            if (c.cargo.empty()) continue;
-                            if (c.aim > 0 && c.cur >= c.aim) continue;
-                            wanted.insert(c.cargo);
-                        }
-                    }
-                    if (wanted.empty()) {
-                        for (const ObjectiveState& o : out.active) {
-                            for (const CargoNeed& c : o.cargos) {
-                                if (!c.cargo.empty() && (c.aim <= 0 || c.cur < c.aim)) {
-                                    wanted.insert(c.cargo);
-                                }
-                            }
-                        }
-                    }
-                    std::string pick;
-                    int hits = 0;
-                    for (const std::string& cid : cit->second) {
-                        if (!wanted.count(cid)) continue;
-                        pick = cid;
-                        ++hits;
-                    }
-                    if (hits == 1) resolvedId = pick;
-                }
-            }
-            if (!resolvedId.empty()) {
-                ++packed[resolvedId];
+            occupiedSlotWidthUnits += info.units;
+            if (!info.resolvedId.empty()) {
+                ++packed[info.resolvedId];
                 ++resolvedSlots;
             } else {
                 ++unresolvedOccupied;
             }
         }
         if (slotDiagOut && slotDiagOut->size() < 32) {
-            slotDiagOut->push_back(HudSlotDiagEntry{
-                truckSlotSet.count(slotPtr) > 0, isPlaceholder, width, slotUnits, cargoShift, icon,
-                resolvedId});
+            slotDiagOut->push_back(HudSlotDiagEntry{info.inTruckArr, info.isPlaceholder, info.width,
+                                                    info.units, info.shift, info.icon,
+                                                    info.resolvedId});
         }
     }
     out.packedSlotWidth = occupiedSlotWidthUnits;
@@ -5167,6 +5204,10 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
         fresh.path = "live://slot" + std::to_string(slotIndex);
 
         uintptr_t fallbackObjStatesDict = 0;
+        int coherenceIdxLastLevel = -1;
+        int coherenceIdxTracked = -1;
+        std::string preSaveLevel;
+        std::string preSaveTracked;
         if (saveValid) {
             SslObjHeader soh;
             const uintptr_t saveCls =
@@ -5186,13 +5227,17 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 ResolveSslFieldIdx(saveCls, SslFields::kSaveObjCargoLoadingCounts);
             const int idxWaypoints = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjWaypoints);
 
+            coherenceIdxLastLevel = idxLastLevel;
+            coherenceIdxTracked = idxTracked;
             ReadFieldString(saveObj, idxLastLevel, fresh.lastLevel);
+            preSaveLevel = fresh.lastLevel;
             ReadFieldFloat(saveObj, idxGameTime, fresh.gameTime, -1.0f);
             int metricEnum = 0;
             if (ReadFieldInt(saveObj, idxMetric, metricEnum, 0)) {
                 fresh.metricSystem = (metricEnum == 0);  // MetricSystems::SI == 0
             }
             ReadFieldString(saveObj, idxTracked, fresh.tracked);
+            preSaveTracked = fresh.tracked;
             ReadFieldObj(saveObj, idxObjStates, fallbackObjStatesDict);
 
             // finishedObjs: array<string>
@@ -5590,6 +5635,30 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 fresh.trackedZones = o.zones;
                 fresh.trackedProgress = o.progress;
                 break;
+            }
+        }
+
+        // Pre/post snapshot coherence check: verify SaveObject level & tracked objective did not
+        // mutate mid-traversal (e.g. map transition or quest switch during slow SSL reads).
+        fresh.snapshotCoherent = true;
+        if (saveValid && saveObj != 0 && coherenceIdxLastLevel >= 0) {
+            std::string postLevel;
+            std::string postTracked;
+            const bool lvlOk = ReadFieldString(saveObj, coherenceIdxLastLevel, postLevel);
+            const bool trkOk = (coherenceIdxTracked < 0) ||
+                               ReadFieldString(saveObj, coherenceIdxTracked, postTracked);
+            if (!lvlOk || !trkOk || postLevel != preSaveLevel ||
+                (coherenceIdxTracked >= 0 && postTracked != preSaveTracked)) {
+                fresh.snapshotCoherent = false;
+                static auto s_lastTearLog = std::chrono::steady_clock::time_point{};
+                if ((now - s_lastTearLog) >= std::chrono::seconds(5)) {
+                    s_lastTearLog = now;
+                    Log("live-save: snapshot transition detected mid-read (lvl %s->%s trk %s->%s)",
+                        preSaveLevel.c_str(), postLevel.c_str(), preSaveTracked.c_str(),
+                        postTracked.c_str());
+                }
+                // Discard torn map transitions rather than pushing mixed-level quests/cargo.
+                if (lvlOk && postLevel != preSaveLevel) return false;
             }
         }
 

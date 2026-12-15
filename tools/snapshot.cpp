@@ -570,9 +570,9 @@ int main(int argc, char** argv) {
         }
         std::cout << "[PASS] Plan lock freezes route, suppresses scanning, tracks step progress\n";
 
-        // Ledger capacity: a tight truck warns about overpack without reordering the plan;
-        // when overpack is disallowed the remaining demand is counted in runs. An attached
-        // trailer suppresses the warning until its own capacity is measured.
+        // Ledger capacity: physical overpackSlots only counts cargo actually exceeding rig capacity
+        // (never uncarried multi-run contract demand); when overpack is disallowed, remaining demand
+        // is counted in runs. An attached trailer suppresses the warning until measured.
         {
             SaveState capSave = pedroSave;
             capSave.cargoCapacityValid = true;
@@ -584,8 +584,7 @@ int main(int argc, char** argv) {
             assert(strictPlan.tracked.capacityKnown);
             assert(strictPlan.tracked.capacitySlots == 1);
             assert(strictPlan.tracked.totalRemainingSlots > 1);
-            assert(strictPlan.tracked.overpackSlots ==
-                   strictPlan.tracked.totalRemainingSlots - 1);
+            assert(strictPlan.tracked.overpackSlots == 0);
             assert(strictPlan.tracked.runCount == strictPlan.tracked.totalRemainingSlots);
 
             RoutePlannerState overOk;
@@ -593,7 +592,19 @@ int main(int argc, char** argv) {
             const MapLogistics overPlan =
                 BuildMapLogistics(pedro, gs, capSave, cfg, strings, alaskaSiblings, &overOk);
             assert(overPlan.tracked.runCount == 1);
-            assert(overPlan.tracked.overpackSlots > 0);
+            assert(overPlan.tracked.overpackSlots == 0);
+
+            // Physically carrying 3 loose slots on a 1-slot bed reports +2 physical overload.
+            SaveState overloadedSave = capSave;
+            overloadedSave.cargoTelemetryValid = true;
+            overloadedSave.carriedCargos["CargoWoodenPlanks"] =
+                CarriedCargo{"CargoWoodenPlanks", 0, 3, 1.0f};
+            overloadedSave.totalLooseUnits = 3;
+            overloadedSave.totalCarriedUnits = 3;
+            const MapLogistics overloadedPlan =
+                BuildMapLogistics(pedro, gs, overloadedSave, cfg, strings, alaskaSiblings, &overOk);
+            assert(overloadedPlan.tracked.occupiedSlots == 3);
+            assert(overloadedPlan.tracked.overpackSlots == 2);
 
             SaveState trailerSave = capSave;
             trailerSave.trailerAttached = true;
@@ -1707,7 +1718,7 @@ int main(int argc, char** argv) {
     // the player at the layout centre (bezel pads included), rotate like the camera, and scale to a
     // zoom the runtime may legally pick (adaptive band in Cruising, exact in Regional/Full-Map).
     auto verifyMapUVs = [&](ImDrawData* dd, const LevelInfo& lv, const GameState& sceneGs,
-                            const Config& sceneCfg) {
+                            const SaveState& sceneSave, const Config& sceneCfg) {
         const int zoomStep = std::clamp(sceneCfg.minimapZoomStep, 0, 2);
         const bool isRegional = (zoomStep == 1);
         const bool isFullMap = (zoomStep == 2);
@@ -1724,10 +1735,19 @@ int main(int argc, char** argv) {
         const float topMargin = std::max(sceneCfg.minimapMargin, sceneCfg.topClearance * uiScaleY);
         const float bottomMargin =
             std::max(sceneCfg.minimapMargin, sceneCfg.bottomClearance * uiScaleY);
+        const bool hasNativeObjective = !sceneSave.tracked.empty();
+        const float nativeObjKeepoutY =
+            (!onLeft && hasNativeObjective) ? (174.0f * uiScaleY) : 0.0f;
+        const float topPlateH =
+            (onBottom && !useCircle && (sceneCfg.showMinimapHud || sceneCfg.showInstruments))
+                ? (36.0f * uiScaleY + (sceneCfg.showPositionCoords ? 18.0f * uiScaleY : 0.0f))
+                : 0.0f;
+        const float effectiveTopFloor = std::max(topMargin, nativeObjKeepoutY) + topPlateH;
         const float rawCy = onBottom ? (io.DisplaySize.y - half - bottomMargin)
-                                     : (half + topMargin);
-        const float minCy = half + topMargin + (onBottom ? 62.0f : 0.0f);
-        const float maxCy = std::max(minCy, io.DisplaySize.y - half - 22.0f);
+                                     : (half + std::max(topMargin, nativeObjKeepoutY));
+        const float minCy =
+            half + std::max(effectiveTopFloor, topMargin + (onBottom ? 62.0f * uiScaleY : 0.0f));
+        const float maxCy = std::max(minCy, io.DisplaySize.y - half - 22.0f * uiScaleY);
         const float leftBezelPad = (useCircle && sceneCfg.showInstruments)
                                        ? std::max(sceneCfg.minimapMargin, 96.0f * uiScaleY)
                                        : sceneCfg.minimapMargin;
@@ -1860,7 +1880,7 @@ int main(int argc, char** argv) {
                     nullptr, nullptr, vehicles, nullptr, 0, 0, kAtlasTexId);
         ImGui::Render();
         ImDrawData* dd = ImGui::GetDrawData();
-        if (checkUvs) verifyMapUVs(dd, lv, sceneGs, sceneCfg);
+        if (checkUvs) verifyMapUVs(dd, lv, sceneGs, sceneSave, sceneCfg);
 
         ImageRGBA fb = bgImg;
         std::unordered_map<ImTextureID, const ImageRGBA*> texMap{{kFontTexId, &fontTex},
@@ -1996,7 +2016,7 @@ int main(int argc, char** argv) {
     cfgWvRot.zoomMeters = 180.0f;
     ImageRGBA fbWvRot = renderScene(gsWv, pedroSave, cfgWvRot, whiteValley, whiteValleyMap, wvSibs,
                                     snowBg, "", false, true);
-    CropSave(fbWvRot, 1540, 0, 1920, 440, artDir / "wv_fixed_rotating.png");
+    CropSave(fbWvRot, 1540, 0, 1920, 540, artDir / "wv_fixed_rotating.png");
 
     Config cfgWvNorth = cfg;
     cfgWvNorth.minimapCorner = 0;
@@ -2004,21 +2024,23 @@ int main(int argc, char** argv) {
     cfgWvNorth.zoomMeters = 260.0f;
     ImageRGBA fbWvNorth = renderScene(gsWv, pedroSave, cfgWvNorth, whiteValley, whiteValleyMap,
                                       wvSibs, snowBg, "", false, true);
-    CropSave(fbWvNorth, 1540, 0, 1920, 440, artDir / "wv_fixed_northup.png");
+    CropSave(fbWvNorth, 1540, 0, 1920, 540, artDir / "wv_fixed_northup.png");
 
     // Framebuffer pixel sanity checks on White Valley North-up:
-    // center = (1742, 188), half = 160, mpp = 260/160 = 1.625 m/px.
+    // Top-right corner with tracked objective keeps out below y=174:
+    // center = (1742, 334), half = 160, mpp = 260/160 = 1.625 m/px.
     auto fbPixel = [&](const ImageRGBA& im, int px, int py) {
         const size_t idx = (static_cast<size_t>(py) * im.w + px) * 4;
         return std::tuple<int, int, int>{im.pixels[idx], im.pixels[idx + 1], im.pixels[idx + 2]};
     };
+    const int wvCy = 160 + 174;
     const int lakeX = 1742;
-    const int lakeY = 188 - static_cast<int>(210.0f / (260.0f / 160.0f));  // y=59, north in lake
+    const int lakeY = wvCy - static_cast<int>(210.0f / (260.0f / 160.0f));  // north in lake
     auto [lr, lg, lb] = fbPixel(fbWvNorth, lakeX, lakeY);
     assert(lr < 45 && lg < 60 && lb < 70);
 
     const int runwayX = 1742 - 50;  // west of centered scale-bar pill
-    const int runwayY = 188 + static_cast<int>(220.0f / (260.0f / 160.0f));  // y=323, south runway
+    const int runwayY = wvCy + static_cast<int>(220.0f / (260.0f / 160.0f));  // south runway
     auto [rr, rg, rb] = fbPixel(fbWvNorth, runwayX, runwayY);
     assert(rr < 110 && rg < 110 && rb < 110);
     std::cout << "[PASS] White Valley rotating & north-up UV + landmark pixel checks\n";

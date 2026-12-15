@@ -24,6 +24,8 @@ void SyncPlannerLevelAndCompletion(RoutePlannerState* planner, const LevelInfo* 
     if (planner->levelId != level->id) {
         planner->levelId = level->id;
         planner->selectedKeys.clear();
+        planner->excludedKeys.clear();
+        planner->bulkHubOverrideZoneId.clear();
         planner->visitedPickupKeys.clear();
         planner->dwellKey.clear();
         planner->dwellSeconds = 0.0f;
@@ -39,6 +41,16 @@ void SyncPlannerLevelAndCompletion(RoutePlannerState* planner, const LevelInfo* 
             ++it;
         }
     }
+    for (auto it = planner->excludedKeys.begin(); it != planner->excludedKeys.end();) {
+        const size_t nl = it->find('\n');
+        const std::string qid = (nl == std::string::npos) ? *it : it->substr(0, nl);
+        if (!qid.empty() && save.HasFinishedQuest(qid)) {
+            it = planner->excludedKeys.erase(it);
+            ++planner->revision;
+        } else {
+            ++it;
+        }
+    }
 }
 
 void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi,
@@ -46,6 +58,11 @@ void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi
     if (!feedback) return;
     feedback->quickWinKeys.clear();
     feedback->quickWinTitles.clear();
+    feedback->routeAllocKeys.clear();
+    feedback->routeAllocTitles.clear();
+    feedback->routeAllocSelected.clear();
+    feedback->bulkHubIds.clear();
+    feedback->bulkHubNames.clear();
     feedback->activePickupKey.clear();
     feedback->activePickupZone.clear();
     feedback->bridgeFirstKey.clear();
@@ -54,6 +71,19 @@ void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi
     for (const TripSuggestion& qw : logi.quickWins) {
         feedback->quickWinKeys.push_back(qw.key);
         feedback->quickWinTitles.push_back(qw.questTitle);
+    }
+    for (const BulkHubOption& hub : logi.bulkHubOptions) {
+        feedback->bulkHubIds.push_back(hub.zoneId);
+        feedback->bulkHubNames.push_back(hub.zoneName);
+    }
+    if (logi.loadPlan.valid) {
+        for (const LoadPlanItem& li : logi.loadPlan.items) {
+            for (const LoadPlanAllocation& alloc : li.allocations) {
+                feedback->routeAllocKeys.push_back(alloc.tripKey);
+                feedback->routeAllocTitles.push_back(alloc.questTitle + " (" + li.cargoName + ")");
+                feedback->routeAllocSelected.push_back(alloc.selected);
+            }
+        }
     }
     if (logi.route.active && logi.route.activeStopIndex >= 0 &&
         logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size())) {

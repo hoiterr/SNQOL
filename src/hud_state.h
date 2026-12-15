@@ -1072,14 +1072,19 @@ struct CargoLossDetector {
     static constexpr float kWorldCrateMatchRadius = 145.0f;
     static constexpr float kAutoDismissDistMeters = 260.0f;
     static constexpr float kAutoDismissAgeSec = 90.0f;
+    static constexpr float kLooseCarryQualifySec = 4.0f;
+    static constexpr float kLooseCloseLoadMeters = 6.5f;
+    static constexpr float kLooseCloseLoadMaxKmh = 12.0f;
 
     bool primed = false;
     int lastSlot = -2;
     std::string lastLevelId;
     bool hasLastPos = false;
     Vec3 lastPos{};
-    std::unordered_map<std::string, int> lastCarriedTotals;  // cargoId -> packed + loose
+    std::unordered_map<std::string, int> lastCarriedTotals;  // cargoId -> qualified packed + loose
     std::unordered_map<std::string, int> curCarriedScratch;  // reused across frames (0 malloc)
+    std::unordered_map<std::string, float> looseDwellSec;    // continuous time loose crate stayed near truck
+    std::unordered_map<std::string, bool> looseQualified;    // true once loose crate proved to be riding on rig
     int lastTotalDeliveredCur = 0;
     DroppedCargoAlert alert;
 
@@ -1095,12 +1100,51 @@ struct CargoLossDetector {
         return sum;
     }
 
-    static void FillCarriedSnapshot(const SaveState& save,
-                                    std::unordered_map<std::string, int>& out) {
+    void FillQualifiedCarriedSnapshot(const SaveState& save, float speedKmh, float dtSec,
+                                      std::unordered_map<std::string, int>& out) {
         out.clear();
+        const float spd = std::isfinite(speedKmh) ? std::max(0.0f, speedKmh) : 0.0f;
         for (const auto& [cid, cc] : save.carriedCargos) {
-            const int tot = std::max(0, cc.packedCount) + std::max(0, cc.looseCount);
+            const int packed = std::max(0, cc.packedCount);
+            const int loose = std::max(0, cc.looseCount);
+            int qualifiedLoose = 0;
+            if (loose > 0) {
+                float& dwell = looseDwellSec[cid];
+                dwell += dtSec;
+                bool& qual = looseQualified[cid];
+                // Loose cargo is proven to be riding on the truck if:
+                //  - We already have packed cargo of this type (or previously qualified it), OR
+                //  - It is right on/next to the bed (<= 6.5m) while slow/loading (< 12 km/h), OR
+                //  - It stayed continuously within detection radius for >= 4.0s (not a roadside pass-by).
+                if (packed > 0 ||
+                    (cc.minDistMeters <= kLooseCloseLoadMeters && spd < kLooseCloseLoadMaxKmh) ||
+                    dwell >= kLooseCarryQualifySec) {
+                    qual = true;
+                }
+                if (qual) qualifiedLoose = loose;
+            } else {
+                looseDwellSec.erase(cid);
+                if (packed == 0) {
+                    looseQualified.erase(cid);
+                } else {
+                    // Packed cargo stays qualified if it unpacks/tips off the bed on the next tick.
+                    looseQualified[cid] = true;
+                }
+            }
+            const int tot = packed + qualifiedLoose;
             if (tot > 0) out[cid] = tot;
+        }
+        // Prune dwell entries for cargos no longer present near the truck.
+        for (auto it = looseDwellSec.begin(); it != looseDwellSec.end();) {
+            const auto cit = save.carriedCargos.find(it->first);
+            if (cit == save.carriedCargos.end() || cit->second.looseCount <= 0) {
+                if (cit == save.carriedCargos.end() || cit->second.packedCount <= 0) {
+                    looseQualified.erase(it->first);
+                }
+                it = looseDwellSec.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -1127,7 +1171,6 @@ struct CargoLossDetector {
             return;
         }
 
-        FillCarriedSnapshot(save, curCarriedScratch);
         const int curDelivered = SumDeliveredProgress(save);
 
         if (!primed || curLevelId != lastLevelId || save.slotIndex != lastSlot) {
@@ -1136,11 +1179,16 @@ struct CargoLossDetector {
             lastSlot = save.slotIndex;
             lastPos = gs.position;
             hasLastPos = true;
+            looseDwellSec.clear();
+            looseQualified.clear();
+            FillQualifiedCarriedSnapshot(save, gs.speedKmh, safeDt, curCarriedScratch);
             lastCarriedTotals = curCarriedScratch;
             lastTotalDeliveredCur = curDelivered;
             alert = DroppedCargoAlert{};
             return;
         }
+
+        FillQualifiedCarriedSnapshot(save, gs.speedKmh, safeDt, curCarriedScratch);
 
         const float jumpDist =
             hasLastPos ? std::hypot(gs.position.x - lastPos.x, gs.position.z - lastPos.z) : 0.0f;
@@ -1149,6 +1197,8 @@ struct CargoLossDetector {
 
         if (teleported) {
             alert = DroppedCargoAlert{};
+            looseDwellSec.clear();
+            looseQualified.clear();
         } else if (!nearDropoffZone && !deliveredIncreased) {
             std::string lostId;
             int lostDelta = 0;

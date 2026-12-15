@@ -10,13 +10,17 @@ namespace logistics_detail {
 
 void PopulateRigCapacitySummary(TrackedJobSummary& tracked, const SaveState& save,
                                 const StringTable& strings, bool allowOverpack) {
+    int packedSlots = 0;
     if (save.cargoTelemetryValid) {
         int occ = 0;
         for (const auto& [cid, cc] : save.carriedCargos) {
             const int tot = cc.total();
             if (tot <= 0) continue;
             const int sl = strings.CargoSlots(cid);
-            if (sl > 0) occ += tot * sl;
+            if (sl > 0) {
+                occ += tot * sl;
+                if (cc.packedCount > 0) packedSlots += cc.packedCount * sl;
+            }
         }
         tracked.occupiedSlots = occ;
     } else {
@@ -26,18 +30,27 @@ void PopulateRigCapacitySummary(TrackedJobSummary& tracked, const SaveState& sav
         save.cargoTelemetryRead && !save.cargoTelemetryValid && save.packedSlotWidth > 0;
     tracked.truckCapacitySlots = save.truckCargoCapacity;
     tracked.trailerCapacitySlots = save.trailerCargoCapacity;
-    tracked.capacitySlots =
+    int capSlots =
         save.cargoCapacityValid ? (save.truckCargoCapacity + save.trailerCargoCapacity) : 0;
+    // Physically packed cargo cannot exceed the rig's actual packed bed/trailer slot capacity;
+    // guards against merged oversized HUD slot tiles (e.g. 5-slot Oil Rig Drill reported as 1 tile).
+    // Only apply when cargoCapacityValid is already true so unmeasured rigs stay capacityKnown=false.
+    if (save.cargoCapacityValid && packedSlots > 0 && capSlots < packedSlots) {
+        capSlots = packedSlots;
+    }
+    tracked.capacitySlots = capSlots;
     const bool pendingTrailerCap =
         save.trailerAttached && save.trailerCargoCapacity <= 0 && !save.cargoTelemetryRead;
     tracked.capacityKnown = tracked.capacitySlots > 0 && !pendingTrailerCap;
     tracked.trailerAttached = save.trailerAttached;
     const int needSlots = tracked.occupiedSlots + tracked.totalRemainingSlots;
-    if (tracked.capacityKnown && needSlots > 0) {
-        tracked.overpackSlots = std::max(0, needSlots - tracked.capacitySlots);
+    if (tracked.capacityKnown) {
+        // Strictly physical overload currently riding on the rig beyond its packed capacity.
+        tracked.overpackSlots = std::max(0, tracked.occupiedSlots - tracked.capacitySlots);
         tracked.runCount =
-            allowOverpack ? 1
-                          : (needSlots + tracked.capacitySlots - 1) / tracked.capacitySlots;
+            (allowOverpack || needSlots <= 0)
+                ? 1
+                : std::max(1, (needSlots + tracked.capacitySlots - 1) / tracked.capacitySlots);
     } else {
         tracked.overpackSlots = 0;
         tracked.runCount = 1;

@@ -1,0 +1,92 @@
+SnowRunner QoL diagnostic bundle
+Collected: 2026-12-16T00:07:12+02:00
+Source: /home/mike/.steam/steam/steamapps/common/SnowRunner/Sources/Bin
+Latest log modified: 2026-12-16 00:05:03.033505180 +0200
+Latest session starts at VXNQRQoL.log line: 11151
+
+MANIFEST.txt	250 bytes	2026-12-16 00:07:12.8155851900
+VXNQRQoL-capture.png	6311051 bytes	2026-12-16 00:07:12.8133303880
+VXNQRQoL-probe.txt	23013 bytes	2026-12-16 00:07:12.8123767250
+VXNQRQoL-proxy.log	2914 bytes	2026-12-16 00:07:12.8123178160
+VXNQRQoL.log	1153449 bytes	2026-12-16 00:07:12.8118998580
+latest-session.log	29730 bytes	2026-12-16 00:07:12.8153303860
+
+Latest-session notable lines:
+12:[23:47:37.018] live-save: attached (SaveSystem=000000002F08AF20 slot=0 SaveObject=000000001D0239D0 TrackedCtrl=0000000000000000 ObjStorage=0000000000000000 GameSession=0000000000000000 active=80 finished=141 tracked=US_01_04_FIND_LOST_TRUCK_TSK)
+13:[23:47:37.019] mission[live slot 0]: tracked=US_01_04_FIND_LOST_TRUCK_TSK map=level_us_01_04_new zones=1 finished=141 carried=0(loose=0) [-] progress=Dropped Car not delivered
+14:[23:47:43.467] live-save: gameplay controller attached (TrackedCtrl=000000006C7F08D0 ObjStorage=000000006C7F0290 active=80 finished=141 tracked=(none))
+15:[23:47:43.467] mission[live slot 0]: tracked=(none) map=- zones=0 finished=141 carried=0(loose=0) [-] progress=-
+16:[23:47:46.446] mission[live slot 0]: tracked=US_01_04_FIND_LOST_TRUCK_TSK map=level_us_01_04_new zones=1 finished=141 carried=0(loose=0) [-] progress=Dropped Car not delivered
+19:[23:47:52.357] live-save: world cargo=7 nearby=2 on-truck=0 loose=2
+21:[23:47:52.357] live-save: GameSession attached (GameSession=000000006E0718F0 NetEntityMgr=0000000000000000 carried=2 loose=2)
+22:[23:47:52.357] mission[live slot 0]: tracked=US_01_04_FIND_LOST_TRUCK_TSK map=level_us_01_04_new zones=1 finished=141 carried=2(loose=2) [CargoWoodenPlanks:0p+2l] progress=Dropped Car not delivered
+24:[23:47:56.010] capture: S:\steamapps\common\SnowRunner\Sources\Bin\VXNQRQoL-capture.png (1920x1080)
+25:[23:48:07.347] route: mode=BulkHauling
+27:[23:48:12.050] route: mode=BulkHauling
+28:[23:49:03.216] mission[live slot 0]: tracked=US_01_04_FIND_LOST_TRUCK_TSK map=level_us_01_04_new zones=1 finished=141 carried=0(loose=0) [-] progress=Dropped Car not delivered
+30:[23:49:07.447] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+33:[23:49:07.727] capture: S:\steamapps\common\SnowRunner\Sources\Bin\VXNQRQoL-capture.png (1920x1080)
+34:[23:49:07.810] live-save: world cargo=11 nearby=2 on-truck=0 loose=2
+36:[23:49:07.810] live-save: GameSession attached (GameSession=000000006E0718F0 NetEntityMgr=0000000000000000 carried=2 loose=2)
+37:[23:49:07.810] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=2(loose=2) [CargoMetalPlanks:0p+1l,CargoWoodenPlanks:0p+1l] progress=Medium Logs 0/3, Long Logs 0/2
+62:[23:50:02.786] route: mode=BulkHauling
+64:[23:50:06.713] route: mode=BulkHauling
+83:[23:51:24.048] live-save: world cargo=11 nearby=0 on-truck=0 loose=0
+84:[23:51:24.048] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+122:[23:52:48.299] dump: base=0000000140000000 tc=000000006DB79250 vehicle=00000000B95E5A30 rb=000000002321B910 addon=00000000B95DB7A0
+123:[23:52:48.299] dump: pos=-20.134 90.544 616.874 rot=-0.031 0.412 -0.024 -0.910
+144:[23:52:48.307] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_04_MED_LOGS_2_OBJ)
+160:[23:54:16.092] dump: base=0000000140000000 tc=000000006DB79250 vehicle=00000000D4677700 rb=0000000028D7EFD0 addon=0000000077C72EC0
+161:[23:54:16.092] dump: pos=519.520 115.929 894.721 rot=0.000 -0.023 -0.004 1.000
+182:[23:54:16.100] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_04_MED_LOGS_2_OBJ)
+195:[23:59:44.180] live-save: world cargo=11 nearby=1 on-truck=0 loose=1
+196:[23:59:44.180] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoConcreteSlab:0p+1l] progress=Medium Logs 0/3, Long Logs 0/2
+197:[23:59:46.190] live-save: world cargo=11 nearby=0 on-truck=0 loose=0
+198:[23:59:46.190] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+199:[00:00:20.189] live-save: world cargo=12 nearby=1 on-truck=0 loose=1
+200:[00:00:20.189] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=Medium Logs 0/3, Long Logs 0/2
+201:[00:00:37.933] live-save: world cargo=12 nearby=0 on-truck=0 loose=0
+202:[00:00:37.934] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+203:[00:00:38.576] live-save: world cargo=12 nearby=1 on-truck=0 loose=1
+204:[00:00:38.576] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=Medium Logs 0/3, Long Logs 0/2
+205:[00:00:39.863] live-save: world cargo=12 nearby=0 on-truck=0 loose=0
+206:[00:00:39.864] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+207:[00:00:40.869] live-save: world cargo=12 nearby=1 on-truck=0 loose=1
+208:[00:00:40.870] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=Medium Logs 0/3, Long Logs 0/2
+209:[00:00:50.859] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=Drilling Equipment 0/3
+210:[00:00:51.140] mission[live slot 0]: tracked=(none) map=- zones=0 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=-
+215:[00:01:24.356] route: mode=BulkHauling
+216:[00:01:28.111] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=1(loose=1) [CargoBigDrill:0p+1l] progress=Drilling Equipment 0/3
+222:[00:01:43.311] dump: base=0000000140000000 tc=000000006DB79250 vehicle=0000000075F23FA0 rb=0000000022E2B730 addon=00000000777EFF60
+223:[00:01:43.311] dump: pos=813.782 116.022 783.010 rot=-0.016 -0.505 -0.017 0.863
+244:[00:01:43.320] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_03_LOST_CARGO_TSK)
+245:[00:01:43.902] capture: S:\steamapps\common\SnowRunner\Sources\Bin\VXNQRQoL-capture.png (1920x1080)
+264:[00:03:28.341] live-save: world cargo=11 nearby=0 on-truck=0 loose=0
+266:[00:03:28.341] live-save: hud packed [CargoBigDrill:1]
+267:[00:03:28.341] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=1(loose=0) [CargoBigDrill:1p+0l] progress=Drilling Equipment 0/3
+268:[00:03:30.881] live-save: on-truck cargo [CargoBigDrill:2]
+269:[00:04:11.505] live-save: world cargo=11 nearby=1 on-truck=1 loose=1
+270:[00:04:11.505] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=2(loose=1) [CargoBigDrill:1p+0l,CargoConcreteSlab:0p+1l] progress=Drilling Equipment 0/3
+271:[00:04:13.516] live-save: world cargo=11 nearby=0 on-truck=1 loose=0
+272:[00:04:13.516] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=1(loose=0) [CargoBigDrill:1p+0l] progress=Drilling Equipment 0/3
+275:[00:04:28.161] dump: base=0000000140000000 tc=000000006DB79250 vehicle=0000000075F23FA0 rb=0000000022E2B730 addon=00000000777EFF60
+276:[00:04:28.161] dump: pos=447.071 115.068 782.326 rot=0.013 -0.999 -0.023 0.045
+296:[00:04:28.165] live-save: hud packed [CargoBigDrill:1]
+298:[00:04:28.170] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_03_LOST_CARGO_TSK)
+299:[00:04:28.580] dump: base=0000000140000000 tc=000000006DB79250 vehicle=0000000075F23FA0 rb=0000000022E2B730 addon=00000000777EFF60
+300:[00:04:28.580] dump: pos=442.864 114.584 782.197 rot=0.042 -0.999 0.000 0.014
+320:[00:04:28.583] live-save: hud packed [CargoBigDrill:1]
+322:[00:04:28.589] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_03_LOST_CARGO_TSK)
+323:[00:04:29.482] capture: S:\steamapps\common\SnowRunner\Sources\Bin\VXNQRQoL-capture.png (1920x1080)
+330:[00:05:01.036] dump: base=0000000140000000 tc=000000006DB79250 vehicle=0000000075F23FA0 rb=0000000022E2B730 addon=00000000777EFF60
+331:[00:05:01.036] dump: pos=206.561 90.971 700.747 rot=-0.013 -0.895 0.006 -0.446
+351:[00:05:01.040] live-save: hud packed [CargoBigDrill:1]
+353:[00:05:01.045] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_03_LOST_CARGO_TSK)
+
+SHA-256:
+0e4ee8734cdd01aecb1aa9487bf2a54f3b3e94125f594f04e9b1041771754b84  MANIFEST.txt
+5aba3a9770ee774017a2c436c7a7d41e3711cc84141530035a2b90a982281951  VXNQRQoL-capture.png
+3da4503e818ada49ac7fa1c5d9af3f4015acea6da58486c203a264c1eb9df899  VXNQRQoL-probe.txt
+4cb1f130a2ab950a6d6842673304cf5124bae3c130a1b9aa62fa2c37a8c92e01  VXNQRQoL-proxy.log
+abb9a8411f9daafa4a240787be41834daf460cd0ac99af80fdf936444207aa3b  VXNQRQoL.log
+0036f5d15b7f3e0030460cd8cf5df2f78cb40412bdf388ed2c0ba6835d93b2b1  latest-session.log

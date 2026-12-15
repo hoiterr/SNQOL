@@ -124,12 +124,14 @@ bool ConfigsEqual(const Config& a, const Config& b) {
            a.hotkeyToggleSettings == b.hotkeyToggleSettings &&
            a.hotkeyBundleBridge == b.hotkeyBundleBridge &&
            a.routeMode == b.routeMode &&
+           a.haulScope == b.haulScope &&
            a.hotkeyCycleRouteMode == b.hotkeyCycleRouteMode;
 }
 
 void TestSchemaIntegrity() {
     const auto& fields = GetConfigFields();
-    CHECK(fields.size() == 88);
+    CHECK(fields.size() == 89);
+    CHECK(Config{}.hotkeyCycleRouteMode == 'K');
 
     std::set<std::string> seenKeys;
     size_t catTotal = 0;
@@ -275,10 +277,11 @@ void TestIniRoundTripParity() {
     mutated.hotkeyToggleSettings = 0x7E;  // F15
     mutated.hotkeyBundleBridge = 'N';
     mutated.routeMode = 1;
+    mutated.haulScope = 2;
     mutated.hotkeyCycleRouteMode = 'H';
 
-    // Confirm every single one of the 88 fields differs from default.
-    CHECK(CountTotalModifiedFields(mutated) == 88);
+    // Confirm every single one of the 89 fields differs from default.
+    CHECK(CountTotalModifiedFields(mutated) == 89);
 
     const std::string iniText = SerializeConfigIniText(mutated);
     const Config parsed = ParseConfigIniText(iniText);
@@ -290,7 +293,7 @@ void TestIniRoundTripParity() {
     CHECK(ConfigsEqual(def, defParsed));
     CHECK(CountTotalModifiedFields(defParsed) == 0);
 
-    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 88 defaults.
+    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 89 defaults.
     std::ifstream exFile("VXNQRQoL.ini.example", std::ios::binary);
     if (exFile.is_open()) {
         const std::string exText((std::istreambuf_iterator<char>(exFile)),
@@ -306,7 +309,7 @@ void TestIniRoundTripParity() {
                 ++matchedKeys;
             }
         }
-        CHECK(matchedKeys == 88);
+        CHECK(matchedKeys == 89);
     }
 }
 
@@ -712,10 +715,42 @@ void TestBoardKeySwallowPredicates() {
     CHECK(ShouldSwallowBoardChar('f', true, kBoardTabMissions, false, false, false));
     CHECK(!ShouldSwallowBoardKey(true, '1', true, kBoardTabMissions, false, false, false));
 
+    // Tab 0 (Route & Cargo Builder): swallow Up/Down/Left/Right/Enter/Space/H/S, pass W/A/D
+    CHECK(ShouldSwallowBoardKey(true, 0x26, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x28, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x25, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x27, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x0D, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x20, true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 'H', true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 'S', true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardChar('h', true, kBoardTabCargoGrid, false, false, false));
+    CHECK(ShouldSwallowBoardChar('s', true, kBoardTabCargoGrid, false, false, false));
+    CHECK(!ShouldSwallowBoardKey(true, 'W', true, kBoardTabCargoGrid, false, false, false));
+
     // Hotkey capture mode: swallow bindable keys (including 'W') and Esc
     CHECK(ShouldSwallowBoardKey(true, 'W', true, kBoardTabSettings, true, false, false));
     CHECK(ShouldSwallowBoardKey(true, 0x1B, true, kBoardTabSettings, true, false, false));
     CHECK(ShouldSwallowBoardChar('w', true, kBoardTabSettings, true, false, false));
+
+    // Alt+<route key> chord swallowing (prevents Alt+M/Alt+K from opening game Map or leaking)
+    CHECK(ShouldSwallowAltRouteKey(true, 'K', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, 'M', true, false, 'M', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, '1', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, '4', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, 'A', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, 'L', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, 'C', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteKey(true, 'B', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteChar('k', true, false, 'K', 'B'));
+    CHECK(ShouldSwallowAltRouteChar('a', true, false, 'K', 'B'));
+    // Key-up, non-Alt, Ctrl+Alt, Alt+Tab, Alt+F4, and unbound Alt+M (when K is bound) pass through
+    CHECK(!ShouldSwallowAltRouteKey(false, 'K', true, false, 'K', 'B'));
+    CHECK(!ShouldSwallowAltRouteKey(true, 'K', false, false, 'K', 'B'));
+    CHECK(!ShouldSwallowAltRouteKey(true, 'K', true, true, 'K', 'B'));
+    CHECK(!ShouldSwallowAltRouteKey(true, 0x09, true, false, 'K', 'B'));  // Alt+Tab
+    CHECK(!ShouldSwallowAltRouteKey(true, 0x73, true, false, 'K', 'B'));  // Alt+F4
+    CHECK(!ShouldSwallowAltRouteKey(true, 'M', true, false, 'K', 'B'));   // M now free for game!
 }
 
 }  // namespace

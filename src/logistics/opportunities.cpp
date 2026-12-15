@@ -1004,8 +1004,11 @@ void EmitQuestNonCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
             const bool isQuickSmall =
                 (tourMeters <= 550.0f && tour.size() <= 2 && !qd.hasMoreStages);
 
-            if (tourMeters <= 1250.0f || (ncOnRoute && tourMeters <= 1600.0f) ||
-                bonus.clearsDetour || bonus.unlocksTrackedCargo) {
+            const bool isSelectedVisit =
+                ctx.planner != nullptr && ctx.planner->selectedKeys.count(q.id + "\n") != 0;
+            if (isSelectedVisit || tourMeters <= 1250.0f ||
+                (ncOnRoute && tourMeters <= 1600.0f) || bonus.clearsDetour ||
+                bonus.unlocksTrackedCargo) {
                 int score = 0;
                 if (isQuickSmall) score += 5800;
                 if (backhaul) score += 2600;
@@ -1093,7 +1096,9 @@ void EmitQuestNonCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
             const auto [repOnRouteRaw, repDet] = EvalRouteProximity(ctx, rx, rz);
             const bool repOnRoute = (repOnRouteRaw || backhaul) && totalDist <= 1100.0f;
             const bool isQuickSmall = (totalDist <= 650.0f && !qd.hasMoreStages);
-            if (totalDist <= 1350.0f || repOnRoute || bonus.clearsDetour ||
+            const bool isSelectedRepair =
+                ctx.planner != nullptr && ctx.planner->selectedKeys.count(q.id + "\n") != 0;
+            if (isSelectedRepair || totalDist <= 1350.0f || repOnRoute || bonus.clearsDetour ||
                 bonus.unlocksTrackedCargo) {
                 int score = 0;
                 if (isQuickSmall) score += 5200;
@@ -1151,7 +1156,9 @@ void EmitQuestNonCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         const float gdist =
             Dist2D(taskGiverZone->x - ctx.gs.position.x, taskGiverZone->z - ctx.gs.position.z);
         const auto [gOnRoute, gDet] = EvalRouteProximity(ctx, taskGiverZone->x, taskGiverZone->z);
-        if (gdist <= 180.0f || (gOnRoute && gdist <= 260.0f)) {
+        const bool isSelectedAccept =
+            ctx.planner != nullptr && ctx.planner->selectedKeys.count(q.id + "\n") != 0;
+        if (isSelectedAccept || gdist <= 180.0f || (gOnRoute && gdist <= 260.0f)) {
             TripSuggestion ts;
             ts.questId = q.id;
             ts.questTitle = qTitle;
@@ -2229,25 +2236,33 @@ void BuildCargoDemandManifest(LogisticsBuildContext& ctx) {
 void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
     // Collapse every shortfall into the single best loading stop: aggregate ALL shortfall
     // cargos across EVERY non-craft warehouse that physically stocks them (so multi-cargo
-    // hubs never omit co-stocked items), prioritizing tracked & current-stage jobs over
-    // future-stage filler before breaking ties by total units and nearest distance.
+    // hubs never omit co-stocked items), respecting haulScope, refining top hub candidates
+    // with Tier-2 road distance, surfacing top-3 BulkHubOptions, and attaching exact
+    // mission-by-mission LoadPlanAllocation receipts ("why am I loading X crates?").
     struct BulkZoneItem {
         const CargoDemandRow* row = nullptr;
         int stock = -1;
+        int scopedShortfall = 0;
+        int openShortfall = 0;
+        int futureShortfall = 0;
     };
     struct BulkZoneCandidate {
         const Zone* zone = nullptr;
         std::string zoneName;
         float dist = 1e30f;
+        float roadDist = 1e30f;
         int trackedUnits = 0;
         int nowUnits = 0;
         int totalUnits = 0;
         int nowSlots = 0;
+        int futureSlots = 0;
         int totalSlots = 0;
         std::vector<BulkZoneItem> items;
         std::unordered_set<std::string> seenCargos;
     };
+
     const bool isHaulingMode = (ctx.routeMode == RouteMode::Hauling);
+    const int scope = std::clamp(ctx.haulScope, 0, 2);  // 0=Open+Future, 1=Open Only, 2=Incl. Locked
     const bool manualBudget = (ctx.planner != nullptr) && ctx.planner->slotBudgetManual;
     const int budget =
         (ctx.out.tracked.capacityKnown && ctx.out.tracked.capacitySlots > 0 && !manualBudget)
@@ -2257,13 +2272,117 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
     const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
     const int freeCap = (cap > 0) ? std::max(0, cap - ctx.out.tracked.occupiedSlots) : 0;
 
+    // 1. Collect mission-by-mission delivery allocations on this level for receipt generation
+    //    and exact haulScope demand filtering.
+    std::unordered_map<std::string, std::vector<LoadPlanAllocation>> rawAllocsByCargo;
+    std::unordered_map<std::string, int> scopedDemandByCargo;
+    std::unordered_map<std::string, int> openDemandByCargo;
+    {
+        std::set<std::string> seenQ;
+        for (const Quest& q : ctx.level.quests) {
+            if (!seenQ.insert(q.id).second) continue;
+            if (ctx.save.HasFinishedQuest(q.id)) continue;
+            if (q.kind == "contest") continue;
+
+            const bool isTracked = ctx.save.IsTrackedQuest(q.id);
+            const auto aIt = ctx.activeById.find(q.id);
+            const ObjectiveState* activeObj = (aIt != ctx.activeById.end()) ? aIt->second : nullptr;
+            const bool isAct = (activeObj != nullptr);
+            const bool blocked = !isAct && QuestBlocked(q, ctx.save);
+            if (!isAct && !blocked && !ctx.cfg.showUnacceptedQuests && q.kind != "contract") {
+                continue;
+            }
+            const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
+
+            auto pushAlloc = [&](const std::string& cid, const std::string& zid, int count,
+                                 const std::string& stageLbl, bool isPreStage, bool isLocked) {
+                if (cid.empty() || count <= 0) return;
+                const Zone* dz = ctx.level.FindZone(zid);
+                LoadPlanAllocation a;
+                a.questId = q.id;
+                a.questTitle = qTitle;
+                a.dropoffZoneId = zid;
+                a.dropoffZoneName = dz ? ctx.strings.ZoneName(*dz) : PrettifyName(zid);
+                a.stageLabel = stageLbl;
+                a.tripKey = q.id + "\n" + cid;
+                a.count = count;
+                const int spu = ctx.strings.CargoSlots(cid);
+                a.slots = (spu < 0) ? 0 : (count * std::max(1, spu));
+                a.isTracked = isTracked;
+                a.isPreStage = isPreStage;
+                a.isLocked = isLocked;
+                rawAllocsByCargo[cid].push_back(std::move(a));
+                scopedDemandByCargo[cid] += count;
+                if (!isPreStage && !isLocked) openDemandByCargo[cid] += count;
+            };
+
+            if (blocked) {
+                // Locked quests only enter Hauling demand when scope == 2 (Include Locked),
+                // or in Mission mode (where CargoDemandRow::futureStageNeeded includes them).
+                if (isHaulingMode && scope < 2) continue;
+                if (!isHaulingMode && scope == 1) continue;
+                for (size_t si = 0; si < q.stages.size(); ++si) {
+                    for (const StageDelivery& sd : q.stages[si].deliveries) {
+                        if (!sd.map.empty() && sd.map != ctx.level.id) continue;
+                        pushAlloc(sd.cargo, sd.zone, sd.count, "Locked", true, true);
+                    }
+                }
+                continue;
+            }
+
+            // Open current stage
+            int curIdx = 0;
+            if (isAct) {
+                curIdx = std::max(0, MatchStage(q, activeObj->zones, activeObj));
+                std::set<int> seenActIds;
+                for (const CargoNeed& cn : activeObj->cargos) {
+                    if (!cn.map.empty() && cn.map != ctx.level.id) continue;
+                    if (cn.actionId > 0 && !seenActIds.insert(cn.actionId).second) continue;
+                    const int rem = std::max(0, cn.aim - cn.cur);
+                    if (rem <= 0) continue;
+                    pushAlloc(cn.cargo, cn.zone, rem, isTracked ? "Tracked" : "Open", false, false);
+                }
+            } else if (!q.stages.empty()) {
+                for (const StageDelivery& sd : q.stages[0].deliveries) {
+                    if (!sd.map.empty() && sd.map != ctx.level.id) continue;
+                    pushAlloc(sd.cargo, sd.zone, sd.count, "Open", false, false);
+                }
+            }
+
+            // Future stages on this map (scope 0 = Open+Future, scope 2 = Incl. Locked)
+            if (scope != 1) {
+                for (size_t si = static_cast<size_t>(curIdx) + 1; si < q.stages.size(); ++si) {
+                    const std::string stgLbl = "Stg " + std::to_string(si + 1);
+                    for (const StageDelivery& sd : q.stages[si].deliveries) {
+                        if (!sd.map.empty() && sd.map != ctx.level.id) continue;
+                        pushAlloc(sd.cargo, sd.zone, sd.count, stgLbl, true, false);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Aggregate shortfalls across every physical non-craft warehouse on this map.
     std::unordered_map<std::string, BulkZoneCandidate> byZone;
     for (const CargoDemandRow& row : ctx.out.cargoDemand) {
-        if (row.shortfall <= 0) continue;
+        const int trackedShort = std::max(0, row.trackedNeeded - row.onTruck);
+        const int openNeedRaw = (openDemandByCargo.count(row.cargoId) != 0)
+                                    ? openDemandByCargo[row.cargoId]
+                                    : row.totalNeeded;
+        const int nowShort = std::max(0, openNeedRaw - row.onTruck);
+        int scopedShort = row.shortfall;
+        if (scope == 1) {
+            scopedShort = nowShort;
+        } else if (isHaulingMode) {
+            const auto sdIt = scopedDemandByCargo.find(row.cargoId);
+            const int totScoped = (sdIt != scopedDemandByCargo.end()) ? sdIt->second : 0;
+            scopedShort = std::max(0, totScoped - row.onTruck);
+        }
+        if (scopedShort <= 0) continue;
+        const int futureShort = std::max(0, scopedShort - nowShort);
+
         const auto ait = ctx.sources.all.find(row.cargoId);
         if (ait == ctx.sources.all.end() || ait->second.empty()) continue;
-        const int trackedShort = std::max(0, row.trackedNeeded - row.onTruck);
-        const int nowShort = std::max(0, row.totalNeeded - row.onTruck);
         const int perSlot = (row.slots < 0) ? 0 : std::max(1, row.slots);
         for (const LocalSource& src : ait->second) {
             if (src.isCraft || !src.zone || src.stock == 0) continue;
@@ -2272,8 +2391,10 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
                 cand.zone = src.zone;
                 cand.zoneName = src.zoneDisplayName;
                 cand.dist = src.dist;
+                cand.roadDist = src.dist;
             } else {
                 cand.dist = std::min(cand.dist, src.dist);
+                cand.roadDist = cand.dist;
             }
             if (!cand.seenCargos.insert(row.cargoId).second) continue;
             auto capTake = [&](int need) {
@@ -2281,90 +2402,139 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
             };
             const int takeTracked = capTake(trackedShort);
             const int takeNow = capTake(nowShort);
-            const int takeAll = capTake(row.shortfall);
+            const int takeAll = capTake(scopedShort);
+            const int takeFuture = std::max(0, takeAll - takeNow);
             cand.trackedUnits += takeTracked;
             cand.nowUnits += takeNow;
             cand.totalUnits += takeAll;
             if (perSlot > 0) {
                 cand.nowSlots += takeNow * perSlot;
+                cand.futureSlots += takeFuture * perSlot;
                 cand.totalSlots += takeAll * perSlot;
             }
-            cand.items.push_back(BulkZoneItem{&row, src.stock});
+            cand.items.push_back(
+                BulkZoneItem{&row, src.stock, scopedShort, nowShort, futureShort});
         }
     }
 
-    const BulkZoneCandidate* best = nullptr;
-    for (const auto& [_, cand] : byZone) {
-        if (cand.items.empty() || cand.totalUnits <= 0) continue;
-        if (!best) {
-            best = &cand;
-            continue;
-        }
+    std::vector<BulkZoneCandidate*> ranked;
+    ranked.reserve(byZone.size());
+    for (auto& [_, cand] : byZone) {
+        if (cand.items.empty() || cand.totalUnits <= 0 || !cand.zone) continue;
+        ranked.push_back(&cand);
+    }
+    if (ranked.empty()) return;
+
+    auto compareHubs = [&](const BulkZoneCandidate* a, const BulkZoneCandidate* b,
+                           bool useRoadDist) -> bool {
+        const float da = useRoadDist ? a->roadDist : a->dist;
+        const float db = useRoadDist ? b->roadDist : b->dist;
         if (isHaulingMode) {
-            // Bulk Hauling mode: maximize flatbed slots loadable in ONE stop up to rig capacity,
-            // breaking ties by total hub slot richness, immediate open demand, cargo variety, and proximity.
-            const int candFill = (freeCap > 0) ? std::min(freeCap, cand.totalSlots) : cand.totalSlots;
-            const int bestFill = (freeCap > 0) ? std::min(freeCap, best->totalSlots) : best->totalSlots;
-            if (candFill != bestFill) {
-                if (candFill > bestFill) best = &cand;
-                continue;
+            const int aFill = (freeCap > 0) ? std::min(freeCap, a->totalSlots) : a->totalSlots;
+            const int bFill = (freeCap > 0) ? std::min(freeCap, b->totalSlots) : b->totalSlots;
+            if (aFill != bFill) return aFill > bFill;
+            if (a->totalSlots != b->totalSlots) return a->totalSlots > b->totalSlots;
+            if (a->nowSlots != b->nowSlots) return a->nowSlots > b->nowSlots;
+            if (a->items.size() != b->items.size()) return a->items.size() > b->items.size();
+            return da < db;
+        }
+        const bool aTracked = a->trackedUnits > 0;
+        const bool bTracked = b->trackedUnits > 0;
+        if (aTracked != bTracked) return aTracked;
+        if (aTracked && a->trackedUnits != b->trackedUnits) return a->trackedUnits > b->trackedUnits;
+        const bool aNow = a->nowUnits > 0;
+        const bool bNow = b->nowUnits > 0;
+        if (aNow != bNow) return aNow;
+        if (a->nowUnits != b->nowUnits) return a->nowUnits > b->nowUnits;
+        if (a->totalUnits != b->totalUnits) return a->totalUnits > b->totalUnits;
+        return da < db;
+    };
+
+    // Rough sort by Euclidean distance, then refine top 8 hubs (plus any override hub) with
+    // real Tier-2 road distance so cross-river / broken-bridge hubs rank accurately.
+    std::sort(ranked.begin(), ranked.end(),
+              [&](const BulkZoneCandidate* a, const BulkZoneCandidate* b) {
+                  return compareHubs(a, b, false);
+              });
+    if (ctx.haveRoadGrid && ctx.routeCache && ctx.gs.valid) {
+        const size_t roadLimit = std::min<size_t>(ranked.size(), 8);
+        for (size_t i = 0; i < roadLimit; ++i) {
+            BulkZoneCandidate* c = ranked[i];
+            const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
+                *ctx.level.roadGrid, ctx.gs.position.x, ctx.gs.position.z, c->zone->x, c->zone->z,
+                ctx.levelClearedMask, true, false);
+            if (rp.valid && rp.roadMeters > 0.0f) c->roadDist = rp.roadMeters;
+        }
+        if (!ctx.bulkHubOverrideZoneId.empty()) {
+            if (auto oit = byZone.find(ctx.bulkHubOverrideZoneId);
+                oit != byZone.end() && oit->second.zone != nullptr) {
+                const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
+                    *ctx.level.roadGrid, ctx.gs.position.x, ctx.gs.position.z,
+                    oit->second.zone->x, oit->second.zone->z, ctx.levelClearedMask, true, false);
+                if (rp.valid && rp.roadMeters > 0.0f) oit->second.roadDist = rp.roadMeters;
             }
-            if (cand.totalSlots != best->totalSlots) {
-                if (cand.totalSlots > best->totalSlots) best = &cand;
-                continue;
+        }
+        std::sort(ranked.begin(), ranked.end(),
+                  [&](const BulkZoneCandidate* a, const BulkZoneCandidate* b) {
+                      return compareHubs(a, b, true);
+                  });
+    }
+
+    const BulkZoneCandidate* best = ranked.front();
+    bool usedOverride = false;
+    if (!ctx.bulkHubOverrideZoneId.empty()) {
+        for (const BulkZoneCandidate* c : ranked) {
+            if (c->zone && c->zone->name == ctx.bulkHubOverrideZoneId) {
+                best = c;
+                usedOverride = true;
+                break;
             }
-            if (cand.nowSlots != best->nowSlots) {
-                if (cand.nowSlots > best->nowSlots) best = &cand;
-                continue;
-            }
-            if (cand.items.size() != best->items.size()) {
-                if (cand.items.size() > best->items.size()) best = &cand;
-                continue;
-            }
-            if (cand.dist < best->dist) best = &cand;
-            continue;
         }
-        const bool candHasTracked = cand.trackedUnits > 0;
-        const bool bestHasTracked = best->trackedUnits > 0;
-        if (candHasTracked != bestHasTracked) {
-            if (candHasTracked) best = &cand;
-            continue;
-        }
-        if (candHasTracked && cand.trackedUnits != best->trackedUnits) {
-            if (cand.trackedUnits > best->trackedUnits) best = &cand;
-            continue;
-        }
-        const bool candHasNow = cand.nowUnits > 0;
-        const bool bestHasNow = best->nowUnits > 0;
-        if (candHasNow != bestHasNow) {
-            if (candHasNow) best = &cand;
-            continue;
-        }
-        if (cand.nowUnits != best->nowUnits) {
-            if (cand.nowUnits > best->nowUnits) best = &cand;
-            continue;
-        }
-        if (cand.totalUnits != best->totalUnits) {
-            if (cand.totalUnits > best->totalUnits) best = &cand;
-            continue;
-        }
-        if (cand.dist < best->dist) best = &cand;
     }
     if (best == nullptr || best->zone == nullptr || best->items.empty()) return;
+
+    // 3. Populate top-3 BulkHubOptions for F12 Route Builder hub switching.
+    ctx.out.bulkHubOptions.clear();
+    auto pushHubOpt = [&](const BulkZoneCandidate* c, bool active, bool ovr) {
+        BulkHubOption opt;
+        opt.zoneId = c->zone->name;
+        opt.zoneName = c->zoneName;
+        opt.roadMeters = c->roadDist;
+        opt.fillableSlots = (freeCap > 0) ? std::min(freeCap, c->totalSlots) : c->totalSlots;
+        opt.totalDemandSlots = c->totalSlots;
+        opt.openSlots = c->nowSlots;
+        opt.futureSlots = c->futureSlots;
+        opt.cargoTypes = static_cast<int>(c->items.size());
+        opt.isActive = active;
+        opt.isOverride = ovr;
+        ctx.out.bulkHubOptions.push_back(std::move(opt));
+    };
+    const size_t maxOpts = std::min<size_t>(ranked.size(), 3);
+    bool activeInTop = false;
+    for (size_t i = 0; i < maxOpts; ++i) {
+        const bool isAct = (ranked[i] == best);
+        if (isAct) activeInTop = true;
+        pushHubOpt(ranked[i], isAct, isAct && usedOverride);
+    }
+    if (!activeInTop) {
+        if (ctx.out.bulkHubOptions.size() >= 3) ctx.out.bulkHubOptions.pop_back();
+        pushHubOpt(best, true, usedOverride);
+    }
 
     ctx.out.loadPlan.valid = true;
     ctx.out.loadPlan.zoneId = best->zone->name;
     ctx.out.loadPlan.zoneName = best->zoneName;
     ctx.out.loadPlan.zoneX = best->zone->x;
     ctx.out.loadPlan.zoneZ = best->zone->z;
-    ctx.out.loadPlan.dist = best->dist;
+    ctx.out.loadPlan.dist = best->roadDist;
     ctx.bulkHubZoneId = best->zone->name;
     ctx.bulkHubZoneName = best->zoneName;
     ctx.out.loadPlan.slotBudget = budget;
     ctx.out.loadPlan.overpack = overpack;
     for (const BulkZoneItem& bzi : best->items) {
         const CargoDemandRow* r = bzi.row;
-        const int take = (bzi.stock > 0) ? std::min(r->shortfall, bzi.stock) : r->shortfall;
+        const int take =
+            (bzi.stock > 0) ? std::min(bzi.scopedShortfall, bzi.stock) : bzi.scopedShortfall;
         if (take <= 0) continue;
         if (r->slots < 0) {
             ctx.out.loadPlan.hasLogs = true;
@@ -2425,14 +2595,29 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
     }
 
     int remainingSlots = cap > 0 ? std::max(0, cap - ctx.out.tracked.occupiedSlots) : -1;
-    for (const BulkZoneItem& bzi : best->items) {
+    // Order items so open-stage demand claims rig slots before future-stage pre-staging filler.
+    std::vector<BulkZoneItem> orderedItems = best->items;
+    std::sort(orderedItems.begin(), orderedItems.end(),
+              [](const BulkZoneItem& a, const BulkZoneItem& b) {
+                  const bool aOpen = a.openShortfall > 0;
+                  const bool bOpen = b.openShortfall > 0;
+                  if (aOpen != bOpen) return aOpen;
+                  if (a.row->trackedNeeded != b.row->trackedNeeded) {
+                      return a.row->trackedNeeded > b.row->trackedNeeded;
+                  }
+                  if (a.openShortfall != b.openShortfall) return a.openShortfall > b.openShortfall;
+                  return a.scopedShortfall > b.scopedShortfall;
+              });
+
+    for (const BulkZoneItem& bzi : orderedItems) {
         const CargoDemandRow* r = bzi.row;
         LoadPlanItem it;
         it.cargoId = r->cargoId;
         it.cargoName = r->cargoName;
         it.stock = bzi.stock;
         it.slotsPerUnit = r->slots;
-        it.take = (bzi.stock > 0) ? std::min(r->shortfall, bzi.stock) : r->shortfall;
+        it.take =
+            (bzi.stock > 0) ? std::min(bzi.scopedShortfall, bzi.stock) : bzi.scopedShortfall;
         const bool isLog = (r->slots < 0);
         const int perUnit = isLog ? 0 : std::max(1, r->slots);
         if (!isLog && remainingSlots >= 0) {
@@ -2440,8 +2625,51 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
             if (it.take <= 0) continue;
             remainingSlots -= it.take * perUnit;
         }
-        it.forLater = (r->totalNeeded == 0 && r->futureStageNeeded > 0);
+        it.forLater = (bzi.openShortfall == 0 && bzi.futureShortfall > 0);
         if (it.take <= 0) continue;
+
+        // Attach exact mission-by-mission "Why This Load?" allocation receipt.
+        if (auto alIt = rawAllocsByCargo.find(r->cargoId); alIt != rawAllocsByCargo.end()) {
+            std::vector<LoadPlanAllocation> cands = alIt->second;
+            for (LoadPlanAllocation& a : cands) {
+                const Zone* dz = ctx.level.FindZone(a.dropoffZoneId);
+                if (dz) {
+                    a.roadMeters = Dist2D(dz->x - best->zone->x, dz->z - best->zone->z);
+                }
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const LoadPlanAllocation& a, const LoadPlanAllocation& b) {
+                          if (a.isTracked != b.isTracked) return a.isTracked;
+                          if (a.isPreStage != b.isPreStage) return !a.isPreStage;
+                          if (a.isLocked != b.isLocked) return !a.isLocked;
+                          if (std::fabs(a.roadMeters - b.roadMeters) > 5.0f) {
+                              return a.roadMeters < b.roadMeters;
+                          }
+                          return a.questTitle < b.questTitle;
+                      });
+            int remAlloc = it.take;
+            int roadRefined = 0;
+            for (LoadPlanAllocation& a : cands) {
+                if (remAlloc <= 0) break;
+                if (a.dropoffZoneId == best->zone->name) continue;
+                const int useCnt = std::min(remAlloc, a.count);
+                if (useCnt <= 0) continue;
+                if (ctx.haveRoadGrid && ctx.routeCache && roadRefined < 4) {
+                    if (const Zone* dz = ctx.level.FindZone(a.dropoffZoneId)) {
+                        const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
+                            *ctx.level.roadGrid, best->zone->x, best->zone->z, dz->x, dz->z,
+                            ctx.levelClearedMask, true, true);
+                        if (rp.valid && rp.roadMeters > 0.0f) a.roadMeters = rp.roadMeters;
+                        ++roadRefined;
+                    }
+                }
+                a.count = useCnt;
+                a.slots = isLog ? 0 : (useCnt * perUnit);
+                remAlloc -= useCnt;
+                it.allocations.push_back(std::move(a));
+            }
+        }
+
         ctx.out.loadPlan.units += it.take;
         if (isLog) {
             ctx.out.loadPlan.hasLogs = true;
@@ -2492,6 +2720,11 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
 
     ctx.postUnloadCandidates = tripCandidates;
     std::erase_if(tripCandidates, [&](const TripSuggestion& ts) {
+        // Never discard a job the player explicitly pinned into their route!
+        if (ctx.planner != nullptr) {
+            const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
+            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0) return false;
+        }
         if (ts.cargoId.empty() || !ctx.carriedCargoIds.count(ts.cargoId)) return true;
         return ts.hasPickup && !ts.isOnboardTopUp;
     });
@@ -2661,8 +2894,12 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
                           std::vector<TripSuggestion>& tripCandidates) {
     if (ctx.routeMode != RouteMode::Hauling) return;
 
-    // 1. Cargo-only focus: strip non-cargo missions (vehicle recovery, visits, bare accept).
-    std::erase_if(tripCandidates, [](const TripSuggestion& ts) {
+    // 1. Cargo-only focus: strip non-cargo missions unless explicitly pinned by the player.
+    std::erase_if(tripCandidates, [&](const TripSuggestion& ts) {
+        if (ctx.planner != nullptr) {
+            const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
+            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0) return false;
+        }
         return ts.cargoId.empty() || ts.isVehicleRecovery || ts.badge == TripBadgeKind::Accept;
     });
 
@@ -2721,15 +2958,18 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
     }
 
     // 3. Emit future-stage & locked-quest pre-staging candidates stocked at this same Bulk Hub
-    // so the player can load extra crates now and drop them at sites needed in later stages!
+    //    according to haulScope (0 = Open + Future Stages, 1 = Open Only, 2 = Include Locked).
+    const int scope = std::clamp(ctx.haulScope, 0, 2);
     const int rigFree =
         (ctx.bundleBudget > 0) ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 8;
     for (const Quest& q : ctx.level.quests) {
+        if (scope == 1) break;
         if (ctx.save.HasFinishedQuest(q.id)) continue;
         if (q.kind == "contest") continue;
         const auto aIt = ctx.activeById.find(q.id);
         const bool isAct = (aIt != ctx.activeById.end());
         const bool blocked = !isAct && QuestBlocked(q, ctx.save);
+        if (blocked && scope < 2) continue;
         size_t startStage = 0;
         if (!blocked) {
             const int curIdx = isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
@@ -2857,8 +3097,12 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
             const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
             const std::string qckey = ts.questId + "\n" + subKey;
             if (!seenQuestCargo.insert(qckey).second) continue;
-            if (ts.badge == TripBadgeKind::Accept && perQuestCount[ts.questId] > 0) continue;
-            if (perQuestCount[ts.questId] >= 2) continue;
+            const bool isPinned =
+                ctx.planner != nullptr && ctx.planner->selectedKeys.count(qckey) != 0;
+            if (!isPinned && ts.badge == TripBadgeKind::Accept && perQuestCount[ts.questId] > 0) {
+                continue;
+            }
+            if (!isPinned && perQuestCount[ts.questId] >= 2) continue;
             perQuestCount[ts.questId]++;
             ts.key = qckey;
             ctx.uniqueCandidates.push_back(std::move(ts));
@@ -3076,6 +3320,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
             if (autoAdded >= maxBundleLegs) return false;
             if (ctx.activeBundledKeys.count(ts.key)) return false;
+            if (ctx.planner != nullptr && ctx.planner->excludedKeys.count(ts.key) != 0) {
+                return false;
+            }
             if (ts.hasLogs) return false;
             if (haulAutoFill && !ts.fromBulkHub) return false;
             if (haulAutoFill && !ts.cargoId.empty()) {
@@ -3163,6 +3410,19 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         TripSuggestion copy = ts;
         copy.rank = static_cast<int>(ctx.out.quickWins.size()) + 1;
         ctx.out.quickWins.push_back(std::move(copy));
+    }
+
+    // Backfill selected state onto LoadPlanAllocation receipts so F12 Route Builder shows
+    // exact active/excluded checkboxes per destination leg.
+    for (LoadPlanItem& li : ctx.out.loadPlan.items) {
+        for (LoadPlanAllocation& alloc : li.allocations) {
+            const bool excluded =
+                ctx.planner != nullptr && ctx.planner->excludedKeys.count(alloc.tripKey) != 0;
+            alloc.selected =
+                !excluded &&
+                (alloc.isTracked || ctx.activeBundledKeys.count(alloc.tripKey) != 0 ||
+                 (ctx.planner != nullptr && ctx.planner->selectedKeys.count(alloc.tripKey) != 0));
+        }
     }
 }
 

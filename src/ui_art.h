@@ -483,16 +483,21 @@ inline CargoVisualKind ClassifyCargoVisual(const std::string& cargoId,
         key.find("cellulose") != std::string::npos) {
         return CargoVisualKind::Planks;
     }
+    if (key.find("drill") != std::string::npos || key.find("oversized") != std::string::npos ||
+        key.find("oilrig") != std::string::npos || key.find("oil rig") != std::string::npos ||
+        key.find("salvage") != std::string::npos) {
+        if (key.find("container") != std::string::npos) return CargoVisualKind::Container;
+        return CargoVisualKind::Parts;
+    }
     if (key.find("fuel") != std::string::npos || key.find("barrel") != std::string::npos ||
         key.find("oil") != std::string::npos || key.find("cistern") != std::string::npos ||
         key.find("bigbar") != std::string::npos) {
         return CargoVisualKind::Fuel;
     }
     if (key.find("repair") != std::string::npos || key.find("spare") != std::string::npos ||
-        key.find("service") != std::string::npos || key.find("drill") != std::string::npos ||
-        key.find("boiler") != std::string::npos || key.find("chiller") != std::string::npos ||
-        key.find("ba20") != std::string::npos || key.find("minecart") != std::string::npos ||
-        key.find("cable") != std::string::npos) {
+        key.find("service") != std::string::npos || key.find("boiler") != std::string::npos ||
+        key.find("chiller") != std::string::npos || key.find("ba20") != std::string::npos ||
+        key.find("minecart") != std::string::npos || key.find("cable") != std::string::npos) {
         return CargoVisualKind::Parts;
     }
     if (key.find("concrete") != std::string::npos || key.find("slab") != std::string::npos) {

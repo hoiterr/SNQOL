@@ -125,7 +125,7 @@ struct TrackedJobSummary {
     int truckCapacitySlots = 0;    // truck bed slot capacity
     int trailerCapacitySlots = 0;  // attached trailer slot capacity
     int capacitySlots = 0;         // truck + trailer slots known this frame
-    int overpackSlots = 0;         // occupied + remaining demand beyond capacity
+    int overpackSlots = 0;         // physical rig overload (occupiedSlots - capacitySlots)
     int runCount = 1;              // trips needed when overpack is not allowed
     bool capacityKnown = false;
     bool trailerAttached = false;
@@ -244,6 +244,23 @@ struct CargoDemandRow {
 
 // One stop's worth of loading: everything the player should take at a single zone to cover
 // current and future demand, so the HUD answers "what do I pick up now" in one line.
+// One mission leg consuming crates from a LoadPlanItem ("Why am I loading X planks?").
+struct LoadPlanAllocation {
+    std::string questId;
+    std::string questTitle;
+    std::string dropoffZoneId;
+    std::string dropoffZoneName;
+    std::string stageLabel;  // "Open", "Stg 2", "Locked"
+    std::string tripKey;     // matches TripSuggestion::key (questId + "\n" + cargoId)
+    int count = 0;
+    int slots = 0;
+    float roadMeters = 0.0f;
+    bool isTracked = false;
+    bool isPreStage = false;
+    bool isLocked = false;
+    bool selected = false;
+};
+
 struct LoadPlanItem {
     std::string cargoId;
     std::string cargoName;
@@ -251,6 +268,21 @@ struct LoadPlanItem {
     int stock = -1;      // -1 = unlimited
     int slotsPerUnit = 1;
     bool forLater = false;
+    std::vector<LoadPlanAllocation> allocations;
+};
+
+// Ranked candidate warehouse hub for Bulk Hauling mode (top 3 surfaced in F12 Route Builder).
+struct BulkHubOption {
+    std::string zoneId;
+    std::string zoneName;
+    float roadMeters = 0.0f;
+    int fillableSlots = 0;
+    int totalDemandSlots = 0;
+    int openSlots = 0;
+    int futureSlots = 0;
+    int cargoTypes = 0;
+    bool isActive = false;
+    bool isOverride = false;
 };
 
 struct LoadPlan {
@@ -475,7 +507,10 @@ struct RoutePlannerState {
     bool slotBudgetManual = false;             // false = auto-adopt live rig capacity when known
     bool allowOverpack = false;                // Alt+O: bundle past the budget, excess rides loose
     bool locked = false;                       // Alt+L: freeze the plan snapshot
-    RouteMode routeMode = RouteMode::Mission;  // Alt+M: Mission Completion vs Bulk Hauling
+    RouteMode routeMode = RouteMode::Mission;  // Alt+K: Mission Completion vs Bulk Hauling
+    int haulScope = 0;                         // 0 = Open+Future Stages, 1 = Open Only, 2 = Incl. Locked
+    std::string bulkHubOverrideZoneId;         // Optional manual Bulk Hub override picked in F12
+    std::set<std::string> excludedKeys;        // Legs explicitly unchecked in F12 (blocked from autoBundle)
     uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations
 };
 
@@ -498,6 +533,7 @@ struct MapLogistics {
     std::vector<TripSuggestion> quickWins;
     std::vector<CargoDemandRow> cargoDemand;
     LoadPlan loadPlan;
+    std::vector<BulkHubOption> bulkHubOptions;
     int otherReadyJobs = 0;  // other active jobs whose current stage is fully loaded
     std::vector<OpenQuestSummary> allOpenQuests;
     bool hasNearestFuel = false;

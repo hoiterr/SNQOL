@@ -2154,20 +2154,28 @@ void SyncLockedTrackedRowsAndCapacity(
             }
         }
     }
+    int packedSlots = 0;
     if (save.cargoTelemetryValid) {
         int occ = 0;
         for (const auto& [cid, cc] : effectiveLockedCarried) {
             const int tot = cc.total();
             if (tot <= 0) continue;
             const int sl = strings ? strings->CargoSlots(cid) : 0;
-            if (sl > 0) occ += tot * sl;
+            if (sl > 0) {
+                occ += tot * sl;
+                if (cc.packedCount > 0) packedSlots += cc.packedCount * sl;
+            }
         }
         if (strings != nullptr) logi.tracked.occupiedSlots = occ;
     }
     logi.tracked.truckCapacitySlots = save.truckCargoCapacity;
     logi.tracked.trailerCapacitySlots = save.trailerCargoCapacity;
-    logi.tracked.capacitySlots =
+    int capSlots =
         save.cargoCapacityValid ? (save.truckCargoCapacity + save.trailerCargoCapacity) : 0;
+    if (save.cargoCapacityValid && packedSlots > 0 && capSlots < packedSlots) {
+        capSlots = packedSlots;
+    }
+    logi.tracked.capacitySlots = capSlots;
     const bool pendingTrailerCap =
         save.trailerAttached && save.trailerCargoCapacity <= 0 && !save.cargoTelemetryRead;
     logi.tracked.capacityKnown = logi.tracked.capacitySlots > 0 && !pendingTrailerCap;
@@ -2175,7 +2183,8 @@ void SyncLockedTrackedRowsAndCapacity(
     if (logi.tracked.capacityKnown) {
         const bool allowOver = planner != nullptr && planner->allowOverpack;
         const int needSlots = logi.tracked.occupiedSlots + logi.tracked.totalRemainingSlots;
-        logi.tracked.overpackSlots = std::max(0, needSlots - logi.tracked.capacitySlots);
+        logi.tracked.overpackSlots =
+            std::max(0, logi.tracked.occupiedSlots - logi.tracked.capacitySlots);
         logi.tracked.runCount =
             (allowOver || needSlots <= 0)
                 ? 1

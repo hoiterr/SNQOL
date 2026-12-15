@@ -70,6 +70,7 @@ struct SettingsNavState {
 struct BoardNavState {
     MissionFilter missionFilter = MissionFilter::All;
     int selectedRow = 0;         // row cursor on Cargo Grid / Missions / Fleet / Settings
+    int routeAllocCursor = 0;    // focused allocation leg in F12 Tab 0 "Why This Load?" receipt
     int boardPage = 0;           // current page on paged board tabs
     SettingsNavState settings;
 };
@@ -127,7 +128,13 @@ inline bool ShouldSwallowBoardKey(bool isKeyDown, int vk, bool boardOpen, int bo
         (hotkeyPrevTab > 0 && vk == hotkeyPrevTab) || (hotkeyNextTab > 0 && vk == hotkeyNextTab)) {
         return true;
     }
-    if (boardTab == kBoardTabSettings) {
+    if (boardTab == kBoardTabCargoGrid) {
+        if (vk == 0x25 /*LEFT*/ || vk == 0x26 /*UP*/ || vk == 0x27 /*RIGHT*/ ||
+            vk == 0x28 /*DOWN*/ || vk == 0x0D /*RETURN*/ || vk == 0x20 /*SPACE*/ ||
+            vk == 'H' || vk == 'S') {
+            return true;
+        }
+    } else if (boardTab == kBoardTabSettings) {
         if (vk == 0x25 /*LEFT*/ || vk == 0x26 /*UP*/ || vk == 0x27 /*RIGHT*/ ||
             vk == 0x28 /*DOWN*/ || vk == 0x0D /*RETURN*/ || vk == 0x08 /*BACK*/ ||
             vk == 0x2E /*DELETE*/ || (vk >= '1' && vk <= '6')) {
@@ -147,10 +154,51 @@ inline bool ShouldSwallowBoardChar(uint32_t ch, bool boardOpen, int boardTab, bo
     if (!boardOpen || altHeld || ctrlHeld) return false;
     if (capturingHotkey) return true;
     if (ch == 0x1B || ch == 0x09 || ch == '[' || ch == ']' || ch == '/') return true;
-    if (boardTab == kBoardTabSettings) {
+    if (boardTab == kBoardTabCargoGrid) {
+        if (ch == 0x0D || ch == ' ' || ch == 'h' || ch == 'H' || ch == 's' || ch == 'S') return true;
+    } else if (boardTab == kBoardTabSettings) {
         if (ch == 0x0D || ch == 0x08 || (ch >= '1' && ch <= '6')) return true;
     } else if (boardTab == kBoardTabMissions) {
         if (ch == 'f' || ch == 'F' || ch == 0x08) return true;
     }
+    return false;
+}
+
+// Pure predicate deciding whether a Win32 Alt+<key> key-down event belongs to our route planner
+// hotkeys so SnowRunner never receives the underlying key (e.g. 'M' opening the Map, 'C' changing
+// camera, 'L' toggling headlights) while the game window is focused.
+// Never swallows key-up events, Alt+Tab, Alt+F4, Ctrl+Alt combos, or standalone modifiers.
+inline bool ShouldSwallowAltRouteKey(bool isKeyDown, int vk, bool altHeld, bool ctrlHeld,
+                                     int hotkeyCycleRouteMode = 'K',
+                                     int hotkeyBundleBridge = 'B') noexcept {
+    if (!isKeyDown || !altHeld || ctrlHeld) return false;
+    if (vk == 0x09 /*TAB*/ || vk == 0x73 /*F4*/ || vk == 0x1B /*ESC*/ ||
+        vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0xA0 || vk == 0xA1 || vk == 0xA2 ||
+        vk == 0xA3 || vk == 0xA4 || vk == 0xA5 || vk == 0x5B || vk == 0x5C) {
+        return false;
+    }
+    if ((vk >= '1' && vk <= '4') || vk == 'A' || vk == 'L' || vk == 'O' || vk == 'S' ||
+        vk == 'N' || vk == 'R' || vk == 'C') {
+        return true;
+    }
+    if (hotkeyCycleRouteMode > 0 && vk == hotkeyCycleRouteMode) return true;
+    if (hotkeyBundleBridge > 0 && vk == hotkeyBundleBridge) return true;
+    return false;
+}
+
+// Companion predicate for WM_SYSCHAR / WM_CHAR on our Alt+<key> route chords (also eliminates
+// the Windows default menu-beep on Alt+letter presses!).
+inline bool ShouldSwallowAltRouteChar(uint32_t ch, bool altHeld, bool ctrlHeld,
+                                      int hotkeyCycleRouteMode = 'K',
+                                      int hotkeyBundleBridge = 'B') noexcept {
+    if (!altHeld || ctrlHeld) return false;
+    uint32_t up = ch;
+    if (up >= 'a' && up <= 'z') up -= 32u;
+    if ((up >= '1' && up <= '4') || up == 'A' || up == 'L' || up == 'O' || up == 'S' ||
+        up == 'N' || up == 'R' || up == 'C') {
+        return true;
+    }
+    if (hotkeyCycleRouteMode > 0 && up == static_cast<uint32_t>(hotkeyCycleRouteMode)) return true;
+    if (hotkeyBundleBridge > 0 && up == static_cast<uint32_t>(hotkeyBundleBridge)) return true;
     return false;
 }

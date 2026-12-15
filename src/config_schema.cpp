@@ -422,8 +422,13 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
 
     fields.push_back(MakeEnumField<&Config::routeMode>(
         "RouteMode", {}, C::LogisticsRouting, "Routing Optimization Mode",
-        "Mission Completion optimizes tasks along the road; Bulk Hauling loads max cargo at one hub for multi-drop & future pre-staging (Alt+M).",
+        "Mission Completion optimizes tasks along the road; Bulk Hauling loads max cargo at one hub for multi-drop & future pre-staging (Alt+K).",
         {"Mission Completion", "Bulk Hauling"}));
+
+    fields.push_back(MakeEnumField<&Config::haulScope>(
+        "HaulScope", {}, C::LogisticsRouting, "Bulk Hauling Scope",
+        "Controls which future demands Bulk Hauling loads for: Open + Future Stages, Open Only, or Include Locked Pre-Stage.",
+        {"Open + Future Stages", "Open Missions Only", "Include Locked Pre-Stage"}));
 
     fields.push_back(MakeFloatField<&Config::bridgeFirstDetourMeters>(
         "BridgeFirstDetourMeters", {}, C::LogisticsRouting, "Bridge-First Min Detour",

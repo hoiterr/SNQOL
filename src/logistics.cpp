@@ -678,9 +678,13 @@ uint64_t AsyncLogisticsQueue::ComputeRequestHash(const AsyncLogisticsRequest& re
         HashCombine(h, req.planner.slotBudgetManual ? 1ULL : 0ULL);
         HashCombine(h, static_cast<uint64_t>(req.planner.slotBudget));
         HashCombine(h, static_cast<uint64_t>(req.planner.routeMode));
+        HashCombine(h, static_cast<uint64_t>(req.planner.haulScope));
+        HashString(h, req.planner.bulkHubOverrideZoneId);
         HashCombine(h, req.planner.selectedKeys.size());
+        HashCombine(h, req.planner.excludedKeys.size());
         HashCombine(h, req.planner.visitedPickupKeys.size());
         for (const std::string& k : req.planner.selectedKeys) HashString(h, k);
+        for (const std::string& k : req.planner.excludedKeys) HashString(h, k);
         for (const std::string& k : req.planner.visitedPickupKeys) HashString(h, k);
     }
     HashCombine(h, req.cfg.showUnacceptedQuests ? 1ULL : 0ULL);
@@ -690,6 +694,7 @@ uint64_t AsyncLogisticsQueue::ComputeRequestHash(const AsyncLogisticsRequest& re
     HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.routeCorridorMeters)));
     HashCombine(h, static_cast<uint64_t>(req.cfg.routeSlotBudget));
     HashCombine(h, static_cast<uint64_t>(req.cfg.routeMode));
+    HashCombine(h, static_cast<uint64_t>(req.cfg.haulScope));
     HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.waypointScale * 100.0f)));
     HashCombine(h, req.cfg.smoothHeading ? 1ULL : 0ULL);
     HashCombine(h, static_cast<uint64_t>(std::lround(req.cfg.headingOffsetDeg * 10.0f)));

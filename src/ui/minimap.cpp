@@ -118,9 +118,19 @@ MinimapView ComputeMinimapView(const GameState& gs, const SaveState& save, const
     const float scaledMargin = cfg.minimapMargin * v.uiScale;
     const float topMargin = std::max(scaledMargin, cfg.topClearance * v.uiScale);
     const float bottomMargin = std::max(scaledMargin, cfg.bottomClearance * v.uiScale);
+    const bool hasNativeObjective = logi.tracked.hasTracked || !save.tracked.empty();
+    const float nativeObjKeepoutY =
+        (!v.onLeft && hasNativeObjective) ? (174.0f * (layout.displayH / 1080.0f)) : 0.0f;
+    const float topPlateH =
+        (v.onBottom && !v.useCircle && (cfg.showMinimapHud || cfg.showInstruments))
+            ? (36.0f * v.uiScale + (cfg.showPositionCoords ? 18.0f * v.uiScale : 0.0f))
+            : 0.0f;
+    const float effectiveTopFloor =
+        std::max(topMargin, nativeObjKeepoutY) + topPlateH;
     const float rawCy = v.onBottom ? (layout.displayH - v.half - bottomMargin)
-                                   : (v.half + topMargin);
-    const float minCy = v.half + topMargin + (v.onBottom ? 62.0f * v.uiScale : 0.0f);
+                                   : (v.half + std::max(topMargin, nativeObjKeepoutY));
+    const float minCy =
+        v.half + std::max(effectiveTopFloor, topMargin + (v.onBottom ? 62.0f * v.uiScale : 0.0f));
     const float maxCy = std::max(minCy, layout.displayH - v.half - 22.0f * v.uiScale);
 
     const float leftBezelPad =
@@ -135,7 +145,8 @@ MinimapView ComputeMinimapView(const GameState& gs, const SaveState& save, const
                       std::clamp(rawCy, minCy, maxCy));
     v.pmin = ImVec2(v.center.x - v.half, v.center.y - v.half);
     v.pmax = ImVec2(v.center.x + v.half, v.center.y + v.half);
-    v.outRect = MinimapRect{v.pmin.x - 16.0f * v.uiScale, v.pmin.y - 8.0f * v.uiScale,
+    v.outRect = MinimapRect{v.pmin.x - 16.0f * v.uiScale,
+                            v.pmin.y - std::max(8.0f * v.uiScale, topPlateH),
                             v.pmax.x + 16.0f * v.uiScale, v.pmax.y + 38.0f * v.uiScale, true};
 
     v.hasRouteGuide = logi.route.active && logi.route.activeStopIndex >= 0 &&

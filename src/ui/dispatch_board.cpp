@@ -300,7 +300,7 @@ float DrawBoardHeader(ImDrawList* dl, const BoardMetrics& bm, const LevelInfo& l
     const float titleW = bm.fBold->CalcTextSizeA(bm.szBold, 235.0f * s, 0.0f, mapTitle.c_str()).x;
 
     char tabLabels[5][40];
-    std::snprintf(tabLabels[0], sizeof(tabLabels[0]), "CARGO GRID");
+    std::snprintf(tabLabels[0], sizeof(tabLabels[0]), "ROUTE & CARGO");
     std::snprintf(tabLabels[1], sizeof(tabLabels[1]), "MISSIONS %zu",
                   logi.progression.missions.size());
     std::snprintf(tabLabels[2], sizeof(tabLabels[2]), "FLEET %zu",
@@ -364,17 +364,30 @@ float DrawBoardHeader(ImDrawList* dl, const BoardMetrics& bm, const LevelInfo& l
 }
 
 BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const MapLogistics& logi,
-                                 int boardPage, ImTextureID atlasTex,
+                                 const Config& cfg, int boardPage, ImTextureID atlasTex,
                                  const HudRuntimeState::BoardState* boardState,
+                                 const RoutePlannerState* planner, const BoardNavState* boardNav,
                                  const UiContext& ctx) {
     const UiThemeColors& theme = ctx.theme;
     const float s = bm.uiScale;
     const float y = bm.bodyTopY;
 
+    const bool haulActive =
+        (planner ? planner->routeMode : logi.route.routeMode) == RouteMode::Hauling;
+    const int haulScope =
+        std::clamp(planner ? planner->haulScope : cfg.haulScope, 0, 2);
+    const bool showHubStrip = (logi.bulkHubOptions.size() > 1);
+    const bool bannerHasSub =
+        logi.loadPlan.overCapacity || logi.loadPlan.needsLogTrailer ||
+        (haulActive && logi.onboardHold);
+    const float ctrlStripH = 26.0f * s;
+    const float hubStripH = showHubStrip ? (24.0f * s) : 0.0f;
     const float bannerH =
-        (logi.loadPlan.valid ? (logi.loadPlan.overCapacity ? 54.0f : 38.0f) * s : 0.0f);
-    const float gridH =
-        std::max(80.0f * s, bm.bodyH - bannerH - (bannerH > 0.0f ? 10.0f * s : 0.0f));
+        logi.loadPlan.valid ? ((bannerHasSub ? 54.0f : 38.0f) * s) : 0.0f;
+    const float topBlockH = ctrlStripH + 6.0f * s +
+                            (showHubStrip ? (hubStripH + 6.0f * s) : 0.0f) +
+                            (bannerH > 0.0f ? (bannerH + 8.0f * s) : 0.0f);
+    const float gridH = std::max(80.0f * s, bm.bodyH - topBlockH);
     const float tileH = 74.0f * s;
     const size_t tileRows = std::max<size_t>(2, static_cast<size_t>(gridH / (tileH + 8.0f * s)));
     const size_t leftPerPage = tileRows * 2;
@@ -390,61 +403,133 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
     res.totalPages = std::max(leftPages, rightPages);
     res.curPage = ClampBoardPage(boardPage, res.totalPages);
 
-    const float splitX = bm.pmin.x + bm.bw * 0.58f;
+    const float splitX = bm.pmin.x + bm.bw * 0.56f;
     dl->AddLine(ImVec2(splitX, y), ImVec2(splitX, bm.bodyMaxY), theme.divider, 1.0f);
 
-    // Left: Best Bulk Visual Banner + Cargo Tile Grid
+    // Left: Route Builder Controls + Top-3 Bulk Hub Selector + Load Banner + Cargo Tile Grid
     float ly = y;
     const float lx = bm.pmin.x + bm.pad;
     const float lrx = splitX - 14.0f * s;
-    if (res.curPage == 0 && logi.loadPlan.valid) {
-        const ImVec2 bmin(lx, ly);
-        const ImVec2 bmax(lrx, ly + bannerH);
-        const bool haulActive = (logi.route.routeMode == RouteMode::Hauling);
-        const ImU32 bCol =
-            logi.loadPlan.overCapacity ? theme.warn : (haulActive ? theme.cyan : theme.emerald);
-        DrawChamferedPanel(dl, bmin, bmax, ChamferSpec{3.0f * s, 10.0f * s, 3.0f * s, 6.0f * s},
-                           PanelMaterial::Carbon, 1.0f, bCol, true, 0, atlasTex,
-                           ctx.layout.DisplaySize(), false, true);
+    if (res.curPage == 0) {
+        // 1. Compact Route Builder Control Strip (Mode, Scope, Slot Budget, Lock)
+        const float chipSz = std::max(12.5f * s, bm.bsz - 1.5f * s);
+        float cx = lx;
+        auto drawCtrlChip = [&](const std::string& label, ImU32 accent, bool active) {
+            const ImVec2 ts = bm.fBold->CalcTextSizeA(chipSz, 240.0f * s, 0.0f, label.c_str());
+            const float cw = ts.x + 12.0f * s;
+            if (cx + cw > lrx + 2.0f) return;
+            DrawBadge(dl, bm.fBold, chipSz, ImVec2(cx, ly + 2.0f * s), label.c_str(),
+                      active ? ScaleAlpha(accent, 0.20f) : theme.bgPill,
+                      active ? accent : theme.textSecondary,
+                      active ? ScaleAlpha(accent, 0.72f) : theme.border);
+            cx += cw + 6.0f * s;
+        };
+        const std::string modeKey = "ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode);
+        drawCtrlChip(std::string(haulActive ? "BULK HAUL" : "MISSION FOCUS") + " [" + modeKey + "]",
+                     haulActive ? theme.cyan : theme.amber, true);
+        static constexpr const char* kScopeLabels[3] = {"Open+Future", "Open Only", "Incl. Locked"};
+        drawCtrlChip(std::string("SCOPE: ") + kScopeLabels[haulScope] + " [S]",
+                     haulScope == 2 ? theme.warn : (haulScope == 1 ? theme.emerald : theme.cyan),
+                     haulActive || haulScope != 0);
+        const int budget = planner ? planner->slotBudget : cfg.routeSlotBudget;
+        const std::string budStr = (planner && !planner->slotBudgetManual)
+                                       ? ("Auto " +
+                                          (logi.tracked.capacityKnown
+                                               ? (std::to_string(logi.tracked.capacitySlots) + "s")
+                                               : std::string("rig")))
+                                       : (budget > 0 ? (std::to_string(budget) + "s") : "Unlim");
+        drawCtrlChip("SLOTS: " + budStr, theme.slateBlue, false);
+        const bool locked = (planner && planner->locked) || logi.route.locked;
+        if (locked) drawCtrlChip("LOCKED", theme.warn, true);
+        ly += ctrlStripH + 6.0f * s;
 
-        std::string bulkTitle = (haulActive ? "BULK HAUL HUB @ " : "BEST BULK @ ") +
-                                logi.loadPlan.zoneName + " (" +
-                                FormatDist(logi.loadPlan.dist, bm.metric) + ")";
-        if (logi.loadPlan.slots > 0 || logi.loadPlan.requiredSlots > 0) {
-            const int shown =
-                logi.loadPlan.overCapacity ? logi.loadPlan.requiredSlots : logi.loadPlan.slots;
-            bulkTitle += " · " + std::to_string(shown);
-            if (logi.loadPlan.slotBudget > 0) {
-                bulkTitle += "/" + std::to_string(logi.loadPlan.slotBudget);
+        // 2. Top-3 Bulk Hub Selector Strip (when multiple candidate hubs exist)
+        if (showHubStrip) {
+            float hx = lx;
+            const std::string hHint = "[H] HUB";
+            const ImVec2 hHintSz =
+                bm.fBold->CalcTextSizeA(chipSz, 90.0f * s, 0.0f, hHint.c_str());
+            dl->AddText(bm.fBold, chipSz, ImVec2(hx, ly + 3.0f * s), theme.textMuted,
+                        hHint.c_str());
+            hx += hHintSz.x + 8.0f * s;
+            for (size_t hi = 0; hi < logi.bulkHubOptions.size() && hi < 3; ++hi) {
+                const BulkHubOption& hub = logi.bulkHubOptions[hi];
+                std::string lbl = std::to_string(hi + 1) + ". " +
+                                  Shorten(hub.zoneName, 18) + " " +
+                                  FormatDistCompact(hub.roadMeters, bm.metric) + " · " +
+                                  std::to_string(hub.fillableSlots) + "s";
+                const ImVec2 ts =
+                    bm.fBold->CalcTextSizeA(chipSz, 220.0f * s, 0.0f, lbl.c_str());
+                const float cw = ts.x + 11.0f * s;
+                if (hx + cw > lrx + 2.0f) break;
+                const ImU32 hCol = hub.isActive ? (hub.isOverride ? theme.amber : theme.cyan)
+                                                : theme.textMuted;
+                DrawBadge(dl, bm.fBold, chipSz, ImVec2(hx, ly + 1.0f * s), lbl.c_str(),
+                          hub.isActive ? ScaleAlpha(hCol, 0.18f) : theme.bgRecessed, hCol,
+                          hub.isActive ? ScaleAlpha(hCol, 0.72f) : theme.border);
+                hx += cw + 5.0f * s;
             }
-            bulkTitle += "s";
+            ly += hubStripH + 6.0f * s;
         }
-        dl->AddText(bm.fSmall, bm.szSmall, ImVec2(lx + 12.0f * s, ly + 8.0f * s), bCol,
-                    FitText(bm.fSmall, bm.szSmall, bulkTitle, (lrx - lx) * 0.52f).c_str());
 
-        float ix = lx + (lrx - lx) * 0.54f;
-        for (size_t i = 0; i < logi.loadPlan.items.size() && ix + 58.0f * s < lrx; ++i) {
-            const LoadPlanItem& it = logi.loadPlan.items[i];
-            DrawCargoSprite(dl, ClassifyCargoVisual(it.cargoId, it.cargoName),
-                            ImVec2(ix, ly + 4.0f * s), ImVec2(ix + 28.0f * s, ly + 30.0f * s), 1.0f,
-                            atlasTex);
-            const std::string tag = "x" + std::to_string(it.take);
-            dl->AddText(bm.fSmall, bm.szSmall, ImVec2(ix + 31.0f * s, ly + 8.0f * s),
-                        theme.textPrimary, tag.c_str());
-            ix += 58.0f * s;
-        }
-        if (logi.loadPlan.overCapacity || logi.loadPlan.needsLogTrailer) {
-            std::string warn = logi.loadPlan.overCapacity ? "NEEDS TRAILER" : "NEEDS LOG TRAILER";
-            if (!logi.loadPlan.trailerName.empty()) {
-                warn += " · " + logi.loadPlan.trailerName;
-                if (logi.loadPlan.trailerDist > 0.0f && logi.loadPlan.trailerDist < 1e29f) {
-                    warn += " (" + FormatDist(logi.loadPlan.trailerDist, bm.metric) + ")";
+        // 3. Active Hub Load Plan Banner
+        if (logi.loadPlan.valid) {
+            const ImVec2 bmin(lx, ly);
+            const ImVec2 bmax(lrx, ly + bannerH);
+            const ImU32 bCol = logi.loadPlan.overCapacity
+                                   ? theme.warn
+                                   : (haulActive ? theme.cyan : theme.emerald);
+            DrawChamferedPanel(dl, bmin, bmax, ChamferSpec{3.0f * s, 10.0f * s, 3.0f * s, 6.0f * s},
+                               PanelMaterial::Carbon, 1.0f, bCol, true, 0, atlasTex,
+                               ctx.layout.DisplaySize(), false, true);
+
+            std::string bulkTitle = (haulActive ? "BULK HUB @ " : "BEST BULK @ ") +
+                                    logi.loadPlan.zoneName + " (" +
+                                    FormatDist(logi.loadPlan.dist, bm.metric) + ")";
+            if (logi.loadPlan.slots > 0 || logi.loadPlan.requiredSlots > 0) {
+                const int shown =
+                    logi.loadPlan.overCapacity ? logi.loadPlan.requiredSlots : logi.loadPlan.slots;
+                bulkTitle += " · " + std::to_string(shown);
+                if (logi.loadPlan.slotBudget > 0) {
+                    bulkTitle += "/" + std::to_string(logi.loadPlan.slotBudget);
                 }
+                bulkTitle += "s";
             }
-            dl->AddText(bm.fSmall, bm.bsz, ImVec2(lx + 10.0f * s, ly + 31.0f * s), theme.warn,
-                        FitText(bm.fSmall, bm.bsz, warn, lrx - lx - 20.0f * s).c_str());
+            dl->AddText(bm.fBold, bm.szSmall, ImVec2(lx + 12.0f * s, ly + 8.0f * s), bCol,
+                        FitText(bm.fBold, bm.szSmall, bulkTitle, (lrx - lx) * 0.54f).c_str());
+
+            float ix = lx + (lrx - lx) * 0.56f;
+            for (size_t i = 0; i < logi.loadPlan.items.size() && ix + 56.0f * s < lrx; ++i) {
+                const LoadPlanItem& it = logi.loadPlan.items[i];
+                DrawCargoSprite(dl, ClassifyCargoVisual(it.cargoId, it.cargoName),
+                                ImVec2(ix, ly + 4.0f * s), ImVec2(ix + 28.0f * s, ly + 30.0f * s),
+                                1.0f, atlasTex);
+                const std::string tag = "x" + std::to_string(it.take);
+                dl->AddText(bm.fBold, bm.szSmall, ImVec2(ix + 30.0f * s, ly + 8.0f * s),
+                            theme.textPrimary, tag.c_str());
+                ix += 56.0f * s;
+            }
+            if (haulActive && logi.onboardHold) {
+                dl->AddText(
+                    bm.fSmall, bm.bsz, ImVec2(lx + 12.0f * s, ly + 31.0f * s), theme.amber,
+                    FitText(bm.fSmall, bm.bsz,
+                            "Onboard cargo loaded · deliver current load first -> then load here",
+                            lrx - lx - 22.0f * s)
+                        .c_str());
+            } else if (logi.loadPlan.overCapacity || logi.loadPlan.needsLogTrailer) {
+                std::string warn =
+                    logi.loadPlan.overCapacity ? "NEEDS TRAILER" : "NEEDS LOG TRAILER";
+                if (!logi.loadPlan.trailerName.empty()) {
+                    warn += " · " + logi.loadPlan.trailerName;
+                    if (logi.loadPlan.trailerDist > 0.0f && logi.loadPlan.trailerDist < 1e29f) {
+                        warn += " (" + FormatDist(logi.loadPlan.trailerDist, bm.metric) + ")";
+                    }
+                }
+                dl->AddText(bm.fSmall, bm.bsz, ImVec2(lx + 12.0f * s, ly + 31.0f * s), theme.warn,
+                            FitText(bm.fSmall, bm.bsz, warn, lrx - lx - 22.0f * s).c_str());
+            }
+            ly += bannerH + 8.0f * s;
         }
-        ly += bannerH + 10.0f * s;
     }
 
     if (logi.cargoDemand.empty()) {
@@ -556,10 +641,105 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
         }
     }
 
-    // Right: Open Jobs on Map
+    // Right: "WHY THIS LOAD?" Allocation Receipt (Page 0) + Open Jobs on Map
     float ry = y;
     const float rx0 = splitX + 14.0f * s;
     const float rx1 = bm.pmax.x - bm.pad;
+
+    if (res.curPage == 0 && logi.loadPlan.valid && !logi.loadPlan.items.empty()) {
+        int totalAllocs = 0;
+        for (const LoadPlanItem& li : logi.loadPlan.items) {
+            totalAllocs += static_cast<int>(li.allocations.size());
+        }
+        if (totalAllocs > 0) {
+            const float receiptMaxY =
+                logi.allOpenQuests.empty() ? bm.bodyMaxY : (y + bm.bodyH * 0.56f);
+            const ImU32 recCol = haulActive ? theme.cyan : theme.emerald;
+            dl->AddText(bm.fBold, bm.szSmall, ImVec2(rx0, ry), recCol, "WHY THIS LOAD?");
+            const char* subHint = "Up/Dn · Enter toggle leg";
+            const ImVec2 shSz =
+                bm.fSmall->CalcTextSizeA(bm.bsz, 220.0f * s, 0.0f, subHint);
+            dl->AddText(bm.fSmall, bm.bsz,
+                        ImVec2(rx1 - shSz.x, ry + (bm.szSmall - bm.bsz) * 0.5f), theme.textMuted,
+                        subHint);
+            ry += bm.szSmall + 6.0f * s;
+
+            const int cursor =
+                boardNav ? std::clamp(boardNav->routeAllocCursor, 0, totalAllocs - 1) : -1;
+            int flatIdx = 0;
+            const float allocRowH = bm.bsz + 7.0f * s;
+            const float itemHdrH = bm.szSmall + 4.0f * s;
+            for (const LoadPlanItem& li : logi.loadPlan.items) {
+                if (li.allocations.empty()) continue;
+                if (ry + itemHdrH + allocRowH > receiptMaxY) break;
+
+                DrawCargoSprite(dl, ClassifyCargoVisual(li.cargoId, li.cargoName),
+                                ImVec2(rx0, ry - 1.0f * s),
+                                ImVec2(rx0 + 22.0f * s, ry + bm.szSmall + 2.0f * s), 1.0f,
+                                atlasTex);
+                std::string iHdr = li.cargoName + "  x" + std::to_string(li.take);
+                if (li.slotsPerUnit > 0) {
+                    iHdr += "  [" + std::to_string(li.take * li.slotsPerUnit) + "s]";
+                } else if (li.slotsPerUnit < 0) {
+                    iHdr += "  [LOG]";
+                }
+                dl->AddText(bm.fBold, bm.szSmall, ImVec2(rx0 + 26.0f * s, ry),
+                            li.forLater ? theme.amber : theme.textPrimary,
+                            FitText(bm.fBold, bm.szSmall, iHdr, rx1 - rx0 - 28.0f * s).c_str());
+                ry += itemHdrH;
+
+                for (const LoadPlanAllocation& alloc : li.allocations) {
+                    const bool focused = (flatIdx == cursor);
+                    ++flatIdx;
+                    if (ry + allocRowH > receiptMaxY) break;
+                    if (focused) {
+                        dl->AddRectFilled(ImVec2(rx0 - 4.0f * s, ry - 1.0f * s),
+                                          ImVec2(rx1 + 2.0f * s, ry + allocRowH - 2.0f * s),
+                                          ScaleAlpha(recCol, 0.16f), 2.5f);
+                        dl->AddRectFilled(ImVec2(rx0 - 4.0f * s, ry),
+                                          ImVec2(rx0 - 1.0f * s, ry + allocRowH - 3.0f * s),
+                                          recCol, 1.0f);
+                    }
+                    const char* chk = alloc.selected ? "[x]" : "[ ]";
+                    const ImU32 chkCol = alloc.selected ? theme.emerald : theme.textMuted;
+                    const ImVec2 chkSz =
+                        bm.fBold->CalcTextSizeA(bm.bsz, 48.0f * s, 0.0f, chk);
+                    dl->AddText(bm.fBold, bm.bsz, ImVec2(rx0 + 6.0f * s, ry + 1.0f * s), chkCol,
+                                chk);
+
+                    std::string rightMeta = "x" + std::to_string(alloc.count) + " · " +
+                                            alloc.stageLabel;
+                    if (alloc.roadMeters > 1.0f) {
+                        rightMeta += " · " + FormatDistCompact(alloc.roadMeters, bm.metric);
+                    }
+                    const ImVec2 rmSz =
+                        bm.fSmall->CalcTextSizeA(bm.bsz, 200.0f * s, 0.0f, rightMeta.c_str());
+                    const ImU32 stageCol = alloc.isLocked
+                                               ? theme.warn
+                                               : (alloc.isPreStage ? theme.cyan : theme.textSecondary);
+                    dl->AddText(bm.fSmall, bm.bsz, ImVec2(rx1 - rmSz.x, ry + 1.0f * s), stageCol,
+                                rightMeta.c_str());
+
+                    const float lblX = rx0 + 6.0f * s + chkSz.x + 6.0f * s;
+                    const float lblW = std::max(40.0f * s, rx1 - rmSz.x - lblX - 8.0f * s);
+                    std::string destLbl = alloc.questTitle;
+                    if (!alloc.dropoffZoneName.empty() &&
+                        alloc.dropoffZoneName != alloc.questTitle) {
+                        destLbl += " -> " + alloc.dropoffZoneName;
+                    }
+                    dl->AddText(bm.fSmall, bm.bsz, ImVec2(lblX, ry + 1.0f * s),
+                                focused ? theme.textPrimary
+                                        : (alloc.selected ? theme.textPrimary : theme.textMuted),
+                                FitText(bm.fSmall, bm.bsz, destLbl, lblW).c_str());
+                    ry += allocRowH;
+                }
+                ry += 3.0f * s;
+            }
+            DrawHairline(dl, rx0, rx1, ry, theme);
+            ry += 7.0f * s;
+        }
+    }
+
     char hdr[48];
     std::snprintf(hdr, sizeof(hdr), "OPEN JOBS ON MAP (%zu)", logi.allOpenQuests.size());
     dl->AddText(bm.fSmall, bm.szSmall, ImVec2(rx0, ry), theme.cyan, hdr);
@@ -1023,6 +1203,11 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
                       "Page %d/%d  ·  F Filter  ·  [ ] Tab  ·  PgUp/PgDn  ·  %s / Esc Close",
                       pg.curPage + 1, pg.totalPages,
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
+    } else if (tab == kBoardTabCargoGrid) {
+        std::snprintf(hintBuf, sizeof(hintBuf),
+                      "Up/Dn Leg · Enter Toggle · H Hub · S Scope · Alt+%s Mode · [ ] Tab · %s Close",
+                      FormatVirtualKeyName(cfg.hotkeyCycleRouteMode).c_str(),
+                      FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else {
         std::snprintf(hintBuf, sizeof(hintBuf),
                       "Page %d/%d  ·  [ ] or / Tab  ·  PgUp/PgDn  ·  %s / Esc Close",
@@ -1159,7 +1344,8 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
 
     BoardPageResult pg;
     if (tab == kBoardTabCargoGrid) {
-        pg = DrawCargoGridTab(dl, bm, logi, boardPage, atlasTex, boardState, ctx);
+        pg = DrawCargoGridTab(dl, bm, logi, cfg, boardPage, atlasTex, boardState, planner,
+                              boardNav, ctx);
     } else if (tab == kBoardTabMissions) {
         pg = DrawMissionProgressionTab(dl, bm, save, logi, boardPage, theme, boardNav);
     } else if (tab == kBoardTabFleet) {

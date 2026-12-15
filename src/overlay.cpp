@@ -37,41 +37,71 @@ SafeVtableHook g_resizeBuffersHook(/*autoUninstall=*/false);
 std::atomic<bool> g_overlayActive{false};
 std::atomic<WNDPROC> g_origWndProc{nullptr};
 std::atomic<HWND> g_hookedWnd{nullptr};
+std::atomic<bool> g_swallowGameFocused{false};
 std::atomic<bool> g_swallowBoardOpen{false};
 std::atomic<bool> g_swallowCapturing{false};
 std::atomic<int> g_swallowBoardTab{0};
 std::atomic<int> g_swallowPrevTabVk{0xDB};
 std::atomic<int> g_swallowNextTabVk{0xDD};
+std::atomic<int> g_swallowRouteModeVk{'K'};
+std::atomic<int> g_swallowBundleBridgeVk{'B'};
 ThrottledErrorGuard g_presentErrorGuard(5.0);
 ThrottledErrorGuard g_drawErrorGuard(5.0);
 ThrottledErrorGuard g_resizeErrorGuard(5.0);
 std::mutex g_renderMutex;
 UiFonts g_fonts{};
 
-// Keyboard-only WndProc guard: swallows board-navigation key-down & char messages ONLY while
-// the F1/F12 Dispatch Board is open so Esc/Arrows/Tab/Enter/1-6/F do not leak into SnowRunner.
+// Keyboard-only WndProc guard:
+//  1) Swallows our Alt+<key> route chords whenever the game window is focused so SnowRunner
+//     never opens its Map (M), toggles headlights (L), or switches camera (C) underneath.
+//  2) Swallows Dispatch Board navigation key-down & char messages while F1/F12 is open.
 // Mouse messages and WM_KEYUP always pass straight through untouched.
 LRESULT CALLBACK BoardKeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (g_overlayActive.load(std::memory_order_acquire) &&
-        g_swallowBoardOpen.load(std::memory_order_acquire)) {
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (ShouldSwallowBoardKey(true, static_cast<int>(wParam), true,
-                                      g_swallowBoardTab.load(std::memory_order_relaxed),
-                                      g_swallowCapturing.load(std::memory_order_relaxed), altHeld,
-                                      ctrlHeld, g_swallowPrevTabVk.load(std::memory_order_relaxed),
-                                      g_swallowNextTabVk.load(std::memory_order_relaxed))) {
-                return 0;
+    if (g_overlayActive.load(std::memory_order_acquire)) {
+        if (g_swallowGameFocused.load(std::memory_order_acquire)) {
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                const bool altHeld =
+                    ((GetKeyState(VK_MENU) & 0x8000) != 0) || ((lParam & (1LL << 29)) != 0);
+                const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ShouldSwallowAltRouteKey(
+                        true, static_cast<int>(wParam), altHeld, ctrlHeld,
+                        g_swallowRouteModeVk.load(std::memory_order_relaxed),
+                        g_swallowBundleBridgeVk.load(std::memory_order_relaxed))) {
+                    return 0;
+                }
+            } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
+                const bool altHeld =
+                    ((GetKeyState(VK_MENU) & 0x8000) != 0) || ((lParam & (1LL << 29)) != 0);
+                const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ShouldSwallowAltRouteChar(
+                        static_cast<uint32_t>(wParam), altHeld, ctrlHeld,
+                        g_swallowRouteModeVk.load(std::memory_order_relaxed),
+                        g_swallowBundleBridgeVk.load(std::memory_order_relaxed))) {
+                    return 0;
+                }
             }
-        } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
-            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (ShouldSwallowBoardChar(static_cast<uint32_t>(wParam), true,
-                                       g_swallowBoardTab.load(std::memory_order_relaxed),
-                                       g_swallowCapturing.load(std::memory_order_relaxed), altHeld,
-                                       ctrlHeld)) {
-                return 0;
+        }
+        if (g_swallowBoardOpen.load(std::memory_order_acquire)) {
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ShouldSwallowBoardKey(true, static_cast<int>(wParam), true,
+                                          g_swallowBoardTab.load(std::memory_order_relaxed),
+                                          g_swallowCapturing.load(std::memory_order_relaxed),
+                                          altHeld, ctrlHeld,
+                                          g_swallowPrevTabVk.load(std::memory_order_relaxed),
+                                          g_swallowNextTabVk.load(std::memory_order_relaxed))) {
+                    return 0;
+                }
+            } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
+                const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ShouldSwallowBoardChar(static_cast<uint32_t>(wParam), true,
+                                           g_swallowBoardTab.load(std::memory_order_relaxed),
+                                           g_swallowCapturing.load(std::memory_order_relaxed),
+                                           altHeld, ctrlHeld)) {
+                    return 0;
+                }
             }
         }
     }
@@ -81,6 +111,7 @@ LRESULT CALLBACK BoardKeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 void UninstallBoardWndProcHook() {
+    g_swallowGameFocused.store(false, std::memory_order_release);
     g_swallowBoardOpen.store(false, std::memory_order_release);
     g_swallowCapturing.store(false, std::memory_order_release);
     const HWND hwnd = g_hookedWnd.load(std::memory_order_acquire);
@@ -232,10 +263,13 @@ void SyncBoardKeySwallowState(bool focused) {
     g_swallowBoardTab.store(g_config.boardTab, std::memory_order_relaxed);
     g_swallowPrevTabVk.store(g_config.hotkeyBoardPrevTab, std::memory_order_relaxed);
     g_swallowNextTabVk.store(g_config.hotkeyBoardNextTab, std::memory_order_relaxed);
+    g_swallowRouteModeVk.store(g_config.hotkeyCycleRouteMode, std::memory_order_relaxed);
+    g_swallowBundleBridgeVk.store(g_config.hotkeyBundleBridge, std::memory_order_relaxed);
     g_swallowCapturing.store(
         focused && g_config.showLogisticsBoard && g_boardNav.settings.capturingHotkey,
         std::memory_order_relaxed);
     g_swallowBoardOpen.store(focused && g_config.showLogisticsBoard, std::memory_order_release);
+    g_swallowGameFocused.store(focused, std::memory_order_release);
 }
 
 void HandleHotkeys() {
@@ -252,11 +286,17 @@ void HandleHotkeys() {
     if (!g_routePlannerInit) {
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
         g_routePlanner.routeMode = SanitizeRouteMode(g_config.routeMode);
+        g_routePlanner.haulScope = std::clamp(g_config.haulScope, 0, 2);
         g_routePlannerInit = true;
     } else if (!g_routePlanner.locked) {
         const RouteMode cfgMode = SanitizeRouteMode(g_config.routeMode);
         if (g_routePlanner.routeMode != cfgMode) {
             g_routePlanner.routeMode = cfgMode;
+            ++g_routePlanner.revision;
+        }
+        const int cfgScope = std::clamp(g_config.haulScope, 0, 2);
+        if (g_routePlanner.haulScope != cfgScope) {
+            g_routePlanner.haulScope = cfgScope;
             ++g_routePlanner.revision;
         }
     }
@@ -282,10 +322,12 @@ void HandleHotkeys() {
                     std::replace(logKey.begin(), logKey.end(), '\n', '/');
                     if (g_routePlanner.selectedKeys.count(key)) {
                         g_routePlanner.selectedKeys.erase(key);
+                        g_routePlanner.excludedKeys.insert(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Removed " + title, IM_COL32(190, 200, 214, 255));
                         Log("route: removed suggestion #%d (%s)", i + 1, logKey.c_str());
                     } else {
+                        g_routePlanner.excludedKeys.erase(key);
                         g_routePlanner.selectedKeys.insert(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Added " + title, IM_COL32(46, 213, 125, 255));
@@ -343,12 +385,14 @@ void HandleHotkeys() {
             PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
         } else {
             g_routePlanner.selectedKeys.clear();
+            g_routePlanner.excludedKeys.clear();
+            g_routePlanner.bulkHubOverrideZoneId.clear();
             g_routePlanner.visitedPickupKeys.clear();
             g_routePlanner.dwellKey.clear();
             g_routePlanner.dwellSeconds = 0.0f;
             g_routePlanner.autoBundle = false;
             ++g_routePlanner.revision;
-            PushToast("Route: Cleared bundled stops", IM_COL32(244, 184, 37, 255));
+            PushToast("Route: Cleared bundled stops & overrides", IM_COL32(244, 184, 37, 255));
             Log("route: cleared bundled stops");
         }
     }
@@ -440,10 +484,23 @@ void HandleHotkeys() {
             MarkConfigDirty();
             ++g_routePlanner.revision;
             const bool hauling = (g_routePlanner.routeMode == RouteMode::Hauling);
-            PushToast(hauling ? "Mode: BULK HAULING · 1-stop fill & multi-drop"
-                              : "Mode: MISSION FOCUS · on-route tasks & objectives",
+            std::string modeMsg;
+            if (hauling) {
+                if (g_frameLogi.onboardHold) {
+                    modeMsg = "BULK HAULING ON · deliver onboard cargo first";
+                    if (g_frameLogi.loadPlan.valid && !g_frameLogi.loadPlan.zoneName.empty()) {
+                        modeMsg += " -> load @ " + g_frameLogi.loadPlan.zoneName;
+                    }
+                } else {
+                    modeMsg = "Mode: BULK HAULING · 1-stop fill & multi-drop";
+                }
+            } else {
+                modeMsg = "Mode: MISSION FOCUS · on-route tasks & objectives";
+            }
+            PushToast(modeMsg,
                       hauling ? IM_COL32(96, 210, 248, 255) : IM_COL32(244, 184, 37, 255));
-            Log("route: mode=%s", hauling ? "BulkHauling" : "MissionCompletion");
+            Log("route: mode=%s onboardHold=%d", hauling ? "BulkHauling" : "MissionCompletion",
+                g_frameLogi.onboardHold ? 1 : 0);
         }
     }
     if (Pressed(g_config.hotkeyToggleMinimap)) {
@@ -636,7 +693,96 @@ void HandleHotkeys() {
                     }
                 }
             } else {
-                if (g_config.boardTab == kBoardTabMissions) {
+                if (g_config.boardTab == kBoardTabCargoGrid) {
+                    const int allocCount =
+                        static_cast<int>(g_overlayFeedback.routeAllocKeys.size());
+                    if (allocCount > 0) {
+                        g_boardNav.routeAllocCursor =
+                            std::clamp(g_boardNav.routeAllocCursor, 0, allocCount - 1);
+                        if (Pressed(VK_UP)) {
+                            g_boardNav.routeAllocCursor =
+                                (g_boardNav.routeAllocCursor - 1 + allocCount) % allocCount;
+                        }
+                        if (Pressed(VK_DOWN)) {
+                            g_boardNav.routeAllocCursor =
+                                (g_boardNav.routeAllocCursor + 1) % allocCount;
+                        }
+                        if (Pressed(VK_RETURN) || Pressed(VK_SPACE)) {
+                            if (g_routePlanner.locked) {
+                                PushToast("Plan locked · Alt+L to unlock",
+                                          IM_COL32(244, 184, 37, 255));
+                            } else {
+                                const size_t idx =
+                                    static_cast<size_t>(g_boardNav.routeAllocCursor);
+                                const std::string& key = g_overlayFeedback.routeAllocKeys[idx];
+                                const std::string& title =
+                                    idx < g_overlayFeedback.routeAllocTitles.size()
+                                        ? g_overlayFeedback.routeAllocTitles[idx]
+                                        : key;
+                                const bool curSel =
+                                    idx < g_overlayFeedback.routeAllocSelected.size() &&
+                                    g_overlayFeedback.routeAllocSelected[idx];
+                                if (curSel) {
+                                    g_routePlanner.selectedKeys.erase(key);
+                                    g_routePlanner.excludedKeys.insert(key);
+                                    ++g_routePlanner.revision;
+                                    PushToast("Route Builder: Excluded " + title,
+                                              IM_COL32(190, 200, 214, 255));
+                                } else {
+                                    g_routePlanner.excludedKeys.erase(key);
+                                    g_routePlanner.selectedKeys.insert(key);
+                                    ++g_routePlanner.revision;
+                                    PushToast("Route Builder: Added " + title,
+                                              IM_COL32(46, 213, 125, 255));
+                                }
+                            }
+                        }
+                    }
+                    if (Pressed('H') || Pressed(VK_LEFT) || Pressed(VK_RIGHT)) {
+                        if (g_routePlanner.locked) {
+                            PushToast("Plan locked · Alt+L to unlock",
+                                      IM_COL32(244, 184, 37, 255));
+                        } else if (g_overlayFeedback.bulkHubIds.size() > 1) {
+                            const size_t nHubs = g_overlayFeedback.bulkHubIds.size();
+                            size_t curIdx = 0;
+                            const std::string curId =
+                                !g_routePlanner.bulkHubOverrideZoneId.empty()
+                                    ? g_routePlanner.bulkHubOverrideZoneId
+                                    : g_frameLogi.loadPlan.zoneId;
+                            for (size_t hi = 0; hi < nHubs; ++hi) {
+                                if (g_overlayFeedback.bulkHubIds[hi] == curId) {
+                                    curIdx = hi;
+                                    break;
+                                }
+                            }
+                            const size_t nextIdx = (curIdx + 1) % nHubs;
+                            g_routePlanner.bulkHubOverrideZoneId =
+                                (nextIdx == 0) ? std::string{}
+                                               : g_overlayFeedback.bulkHubIds[nextIdx];
+                            ++g_routePlanner.revision;
+                            PushToast("Bulk Hub: " + g_overlayFeedback.bulkHubNames[nextIdx] +
+                                          (nextIdx == 0 ? " (Auto Best)" : " (Override)"),
+                                      IM_COL32(96, 210, 248, 255));
+                        }
+                    }
+                    if (Pressed('S')) {
+                        if (g_routePlanner.locked) {
+                            PushToast("Plan locked · Alt+L to unlock",
+                                      IM_COL32(244, 184, 37, 255));
+                        } else {
+                            g_config.haulScope = (std::clamp(g_config.haulScope, 0, 2) + 1) % 3;
+                            g_routePlanner.haulScope = g_config.haulScope;
+                            MarkConfigDirty();
+                            ++g_routePlanner.revision;
+                            static constexpr const char* kScopeNames[3] = {
+                                "Open + Future Stages", "Open Missions Only",
+                                "Include Locked Pre-Stage"};
+                            PushToast(std::string("Hauling Scope: ") +
+                                          kScopeNames[g_config.haulScope],
+                                      IM_COL32(96, 210, 248, 255));
+                        }
+                    }
+                } else if (g_config.boardTab == kBoardTabMissions) {
                     if (Pressed('F')) applyBoardAction(BoardKeyAction::CycleFilter);
                     if (Pressed(VK_BACK)) applyBoardAction(BoardKeyAction::Backspace);
                 }
@@ -877,6 +1023,8 @@ void DrawFrame() {
         if (g_routePlanner.levelId != level->id) {
             g_routePlanner.levelId = level->id;
             g_routePlanner.selectedKeys.clear();
+            g_routePlanner.excludedKeys.clear();
+            g_routePlanner.bulkHubOverrideZoneId.clear();
             g_routePlanner.visitedPickupKeys.clear();
             g_routePlanner.dwellKey.clear();
             g_routePlanner.dwellSeconds = 0.0f;
@@ -1415,12 +1563,11 @@ HRESULT WINAPI PresentHook(IDXGISwapChain* swapchain, UINT syncInterval, UINT fl
             g_running.load(std::memory_order_acquire) && EnsureDevice(swapchain)) {
             HandleHotkeys();
             MaybeRebuildFontsForDisplay();
+            // Stop-only DX11 blur: skip full-screen backbuffer downsample/blur passes while
+            // driving (only run when F12 Dispatch Board or Stopped Dispatch Drawer is visible).
             const bool needBlur =
                 g_config.frostedGlass &&
-                (g_config.showLogisticsBoard ||
-                 ((g_config.hudPreset != 3) &&
-                  (g_config.minimapEnabled || g_config.showQuestPanel || g_config.showStatus ||
-                   g_config.showNearbyNeeds)));
+                (g_config.showLogisticsBoard || g_hudState.drawer.drawerAnim > 0.02f);
             g_blurTex = needBlur
                             ? g_hudBlur.CaptureAndBlur(g_device, g_context, g_swapchain)
                             : static_cast<ImTextureID>(0);

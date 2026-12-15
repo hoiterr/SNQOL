@@ -98,6 +98,21 @@ struct UiMetrics {
 // Computes unified resolution-, user-scale-, and ultrawide-aware layout metrics.
 UiMetrics ComputeUiMetrics(ImVec2 displaySize, const Config& cfg) noexcept;
 
+// Unified HUD layout plan reserving native SnowRunner HUD keepouts (top-right tracked
+// objective text and bottom-right handbrake/gearbox cluster) so overlay panels stay clear.
+struct HudLayoutPlan {
+    UiRect minimapRect;
+    UiRect minimapOuterRect;  // Includes speed/map plate (above box for bottom square/full-map)
+    UiRect compassRect;
+    UiRect drawerRect;
+    UiRect nativeTopRightKeepout;
+    UiRect nativeBottomRightKeepout;
+};
+
+HudLayoutPlan ComputeHudLayoutPlan(const UiMetrics& m, const Config& cfg,
+                                   bool hasActiveObjective, int zoomStep = 0,
+                                   bool circular = true, bool showInstruments = true) noexcept;
+
 // Returns true when the ImGui font atlas should be rebuilt because display/HUD scale
 // shifted by more than 12% relative to the scale the atlas was rasterized for.
 bool NeedsFontRebuild(float loadedForScale, float currentScale) noexcept;

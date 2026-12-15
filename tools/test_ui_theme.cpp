@@ -666,6 +666,51 @@ void TestFitTextCache() {
     ImGui::DestroyContext(ctx);
 }
 
+void TestHudLayoutPlanKeepouts() {
+    // 1. Exact VXNQRQoL-capture.png reproduction: 1080p, hudScale=1.05, Bottom-Right Full-Map,
+    //    active tracked objective -> speed plate above full-map must clear native top-right text!
+    {
+        Config cfg{};
+        cfg.hudScale = 1.05f;
+        cfg.minimapCorner = 2;  // Bottom-Right
+        cfg.minimapSize = 320;
+        cfg.bottomClearance = 400.0f;
+        cfg.showMinimapHud = true;
+        const UiMetrics m = ComputeUiMetrics(ImVec2(1920.0f, 1080.0f), cfg);
+        const HudLayoutPlan plan =
+            ComputeHudLayoutPlan(m, cfg, /*hasActiveObjective=*/true, /*zoomStep=*/2,
+                                 /*circular=*/false, /*showInstruments=*/true);
+        CHECK(!plan.nativeTopRightKeepout.Empty());
+        CHECK(!plan.minimapOuterRect.Overlaps(plan.nativeTopRightKeepout));
+        CHECK(plan.minimapOuterRect.minY >= plan.nativeTopRightKeepout.maxY - 0.5f);
+        CHECK(!plan.compassRect.Overlaps(plan.minimapOuterRect));
+    }
+
+    // 2. Top-Right corner with active tracked objective -> minimap starts below native objective.
+    {
+        Config cfg{};
+        cfg.minimapCorner = 0;  // Top-Right
+        const UiMetrics m = ComputeUiMetrics(ImVec2(1920.0f, 1080.0f), cfg);
+        const HudLayoutPlan plan =
+            ComputeHudLayoutPlan(m, cfg, /*hasActiveObjective=*/true, /*zoomStep=*/0,
+                                 /*circular=*/true, /*showInstruments=*/true);
+        CHECK(!plan.minimapOuterRect.Overlaps(plan.nativeTopRightKeepout));
+        CHECK(plan.minimapRect.minY >= plan.nativeTopRightKeepout.maxY - 0.5f);
+    }
+
+    // 3. No active objective -> keepout is empty so top-right minimap can sit at topClearance.
+    {
+        Config cfg{};
+        cfg.minimapCorner = 0;
+        const UiMetrics m = ComputeUiMetrics(ImVec2(1920.0f, 1080.0f), cfg);
+        const HudLayoutPlan plan =
+            ComputeHudLayoutPlan(m, cfg, /*hasActiveObjective=*/false, /*zoomStep=*/0,
+                                 /*circular=*/true, /*showInstruments=*/true);
+        CHECK(plan.nativeTopRightKeepout.Empty());
+        CHECK(plan.minimapRect.minY < 100.0f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -673,6 +718,7 @@ int main() {
     TestPalettesAndContrast();
     TestSemanticMarkerStyles();
     TestFitTextCache();
+    TestHudLayoutPlanKeepouts();
 
     if (g_failures == 0) {
         std::printf("PASS: all ui_theme tests succeeded (0 failures)\n");

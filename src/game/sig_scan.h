@@ -36,6 +36,22 @@ struct RttiVtableResult {
     bool found = false;
 };
 
+struct NativeCapabilities {
+    bool level = false;    // GAME_LOGIC singleton + vtable recovered
+    bool truck = false;    // TRUCK_CONTROL + hkpRigidBody vtable recovered
+    bool minimap = false;  // MINIMAP_NAVIGATION singleton + vtable recovered
+    bool cargo = false;    // TRUCK_CARGOES singleton + vtable recovered
+    bool sslPool = false;  // g_sslStringPool slot + heap validated
+
+    bool HasAny() const noexcept {
+        return level || truck || minimap || cargo || sslPool;
+    }
+    int Count() const noexcept {
+        return (level ? 1 : 0) + (truck ? 1 : 0) + (minimap ? 1 : 0) +
+               (cargo ? 1 : 0) + (sslPool ? 1 : 0);
+    }
+};
+
 struct PatchFallbackAddresses {
     bool peValid = false;
     bool rttiScanned = false;
@@ -67,8 +83,23 @@ struct PatchFallbackAddresses {
     bool HasGameLogic() const noexcept {
         return gameLogicSlotRva != 0 && gameLogicVtableRva != 0;
     }
+    bool HasMinimapNav() const noexcept {
+        return minimapNavSlotRva != 0 && minimapNavVtableRva != 0;
+    }
+    bool HasTruckCargoes() const noexcept {
+        return truckCargoesSlotRva != 0 && truckCargoesVtableRva != 0;
+    }
     bool HasSslStringPool() const noexcept {
         return sslStringPoolSlotRva != 0 && sslStringPoolPtr != 0;
+    }
+    NativeCapabilities Capabilities() const noexcept {
+        NativeCapabilities c{};
+        c.level = HasGameLogic();
+        c.truck = HasTruckControl();
+        c.minimap = HasMinimapNav();
+        c.cargo = HasTruckCargoes();
+        c.sslPool = HasSslStringPool();
+        return c;
     }
     void UpdateValidated() noexcept {
         validated = (HasTruckControl() || HasGameLogic()) && HasSslStringPool();

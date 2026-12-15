@@ -29,6 +29,11 @@ struct CoPilotAdvisoryBundle;
 struct OverlayFeedback {
     std::vector<std::string> quickWinKeys;
     std::vector<std::string> quickWinTitles;
+    std::vector<std::string> routeAllocKeys;
+    std::vector<std::string> routeAllocTitles;
+    std::vector<bool> routeAllocSelected;
+    std::vector<std::string> bulkHubIds;
+    std::vector<std::string> bulkHubNames;
     std::string activePickupKey;
     std::string activePickupZone;
     std::string bridgeFirstKey;

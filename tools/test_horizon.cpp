@@ -8,6 +8,7 @@
 #include "progression.h"
 #include "road_graph.h"
 #include "types.h"
+#include "board_nav.h"
 #include "hud_motion.h"
 #include "ui.h"
 #include "ui_art.h"
@@ -5354,7 +5355,7 @@ int main(int argc, char** argv) {
             zHub.z = 0.0f;
             zHub.types = {"pickup"};
             zHub.typeMask = ComputeZoneTypeMask(zHub.types);
-            zHub.loads = {{"CargoWoodenPlanks", -1}, {"CargoMetalBeams", -1}};
+            zHub.loads = {{"CargoWoodenPlanks", -1}, {"CargoMetalPlanks", -1}};
             Zone zDropA;
             zDropA.name = "SYN_DROP_A";
             zDropA.label = "Bridge Site";
@@ -5383,7 +5384,7 @@ int main(int argc, char** argv) {
             st1.deliveries = {{synLvl.id, zDropA.name, "CargoWoodenPlanks", 2}};
             QuestStage st2;
             st2.zones = {zDropB.name};
-            st2.deliveries = {{synLvl.id, zDropB.name, "CargoMetalBeams", 2}};
+            st2.deliveries = {{synLvl.id, zDropB.name, "CargoMetalPlanks", 2}};
             qTwoStage.stages = {st1, st2};
             synLvl.quests = {qTwoStage};
             synLvl.questIndex[qTwoStage.id] = 0;
@@ -5492,6 +5493,461 @@ int main(int argc, char** argv) {
                       << logiHaul.route.bulkHubName << ", haulPeak=" << logiHaul.route.peakSlots
                       << "s, synPreStagePeak=" << synLogiH.route.peakSlots
                       << "s, PNG=/tmp/audit_mode_mission.png & /tmp/audit_mode_hauling.png)\n";
+        }
+
+        // --- 38. Live-Playtest Fixes: Oil Rig Drill Capacity/Icon, Loose Pass-By Drop Filter,
+        //         Pinned-Job Survival, Bulk Hauling Scopes/Hubs/Receipts & Verification Renders ---
+        {
+            // 38a. CargoBigDrill ("Oil Rig Drill") must NEVER render as Fuel/Oil Barrels!
+            assert(ui_art::ClassifyCargoVisual("CargoBigDrill", "Oil Rig Drill") !=
+                   ui_art::CargoVisualKind::Fuel);
+            assert(ui_art::ClassifyCargoVisual("CargoBigDrill", "Oil Rig Drill") ==
+                   ui_art::CargoVisualKind::Parts);
+            assert(ui_art::ClassifyCargoVisual("CargoFuel", "Fuel") ==
+                   ui_art::CargoVisualKind::Fuel);
+
+            // 38b. 5-slot CargoBigDrill on a 5-slot semi-trailer where HUD reported 1 merged tile:
+            //      capacity floor raises to 5 (5/5, NOT 5/1) and overpackSlots == 0 (NO +16 OVERLOAD)!
+            {
+                LevelInfo drillLvl;
+                drillLvl.id = "level_drill_cap_test";
+                drillLvl.loaded = true;
+                drillLvl.mapX = 1200.0f;
+                drillLvl.mapZ = 1200.0f;
+                Zone zSite;
+                zSite.name = "DRILLING_SITE";
+                zSite.x = 200.0f;
+                zSite.z = 0.0f;
+                zSite.types = {"dropoff"};
+                zSite.typeMask = ComputeZoneTypeMask(zSite.types);
+                drillLvl.zones = {zSite};
+                drillLvl.zoneIndex[zSite.name] = 0;
+
+                Quest qDrill;
+                qDrill.id = "TEST_BIG_DRILL";
+                qDrill.kind = "contract";
+                QuestStage st;
+                st.zones = {zSite.name};
+                st.deliveries = {{drillLvl.id, zSite.name, "CargoBigDrill", 1},
+                                 {drillLvl.id, zSite.name, "CargoWoodenPlanks", 12}};
+                qDrill.stages = {st};
+                drillLvl.quests = {qDrill};
+                drillLvl.questIndex[qDrill.id] = 0;
+
+                SaveState drillSave;
+                drillSave.valid = true;
+                drillSave.revision = 3801;
+                drillSave.lastLevel = drillLvl.id;
+                drillSave.tracked = qDrill.id;
+                drillSave.cargoTelemetryValid = true;
+                drillSave.cargoCapacityValid = true;
+                drillSave.truckCargoCapacity = 0;
+                drillSave.trailerCargoCapacity = 1;  // Simulates single merged 5-slot tile!
+                drillSave.trailerAttached = true;
+                drillSave.carriedCargos["CargoBigDrill"] =
+                    CarriedCargo{"CargoBigDrill", 1, 0, 0.0f};
+                drillSave.totalCarriedUnits = 1;
+
+                GameState drillGs;
+                drillGs.valid = true;
+                drillGs.levelId = drillLvl.id;
+                drillGs.position = {0.0f, 0.0f, 0.0f};
+                drillGs.forward = {1.0f, 0.0f, 0.0f};
+                drillGs.speedKmh = 37.0f;
+
+                Config drillCfg;
+                RoutePlannerState drillPlan;
+                drillPlan.levelId = drillLvl.id;
+                const MapLogistics drillLogi = BuildMapLogistics(
+                    drillLvl, drillGs, drillSave, drillCfg, strings, {}, &drillPlan);
+                assert(drillLogi.tracked.capacityKnown);
+                assert(drillLogi.tracked.occupiedSlots == 5);
+                assert(drillLogi.tracked.capacitySlots >= 5);
+                assert(drillLogi.tracked.overpackSlots == 0);
+            }
+
+            // 38c. CargoLossDetector: driving past roadside loose Concrete Slab at 37 km/h must NOT
+            //      trigger a false "CARGO DROPPED" alert, while a genuine packed spill MUST trigger!
+            {
+                CargoLossDetector det;
+                SaveState sBase;
+                sBase.valid = true;
+                sBase.cargoTelemetryValid = true;
+                sBase.lastLevel = "level_us_01_02";
+                GameState gFast;
+                gFast.valid = true;
+                gFast.levelId = "level_us_01_02";
+                gFast.position = {0.0f, 0.0f, 0.0f};
+                gFast.speedKmh = 37.0f;
+
+                // Approach roadside loose slab (enters 26m radius for 2.0s at 37 km/h, then leaves)
+                det.Update(gFast.levelId, gFast, sBase, strings, false, 0.25f);
+                SaveState sNear = sBase;
+                sNear.carriedCargos["CargoConcreteSlab"] =
+                    CarriedCargo{"CargoConcreteSlab", 0, 1, 14.0f};
+                sNear.totalLooseUnits = 1;
+                sNear.totalCarriedUnits = 1;
+                for (int i = 0; i < 8; ++i) {
+                    gFast.position.x += 2.5f;
+                    det.Update(gFast.levelId, gFast, sNear, strings, false, 0.25f);
+                }
+                gFast.position.x += 30.0f;
+                det.Update(gFast.levelId, gFast, sBase, strings, false, 0.25f);
+                assert(!det.alert.active);  // Roadside pass-by MUST NOT fire CARGO DROPPED!
+
+                // Now test a genuine packed cargo spill: packed CargoWoodenPlanks disappears -> fires!
+                SaveState sPacked = sBase;
+                sPacked.carriedCargos["CargoWoodenPlanks"] =
+                    CarriedCargo{"CargoWoodenPlanks", 2, 0, 0.0f};
+                sPacked.totalCarriedUnits = 2;
+                det.Update(gFast.levelId, gFast, sPacked, strings, false, 0.25f);
+                det.Update(gFast.levelId, gFast, sBase, strings, false, 0.25f);
+                assert(det.alert.active);
+                assert(det.alert.cargoId == "CargoWoodenPlanks");
+            }
+
+            // 38d. Pinned jobs survive untracking a mission AND survive onboardHold;
+            //      HaulScope (0/1/2), Hub Override, Excluded Keys, Top-3 BulkHubOptions,
+            //      and LoadPlanItem::allocations ("Why This Load?") all work accurately!
+            {
+                LevelInfo hLvl;
+                hLvl.id = "level_suite38_haul";
+                hLvl.loaded = true;
+                hLvl.mapX = 2000.0f;
+                hLvl.mapZ = 2000.0f;
+
+                Zone zHubA;
+                zHubA.name = "HUB_NORTH";
+                zHubA.label = "North Lumber Depot";
+                zHubA.x = 120.0f;
+                zHubA.z = 0.0f;
+                zHubA.types = {"pickup"};
+                zHubA.typeMask = ComputeZoneTypeMask(zHubA.types);
+                zHubA.loads = {ZoneCargo{"CargoWoodenPlanks", -1}, ZoneCargo{"CargoMetalPlanks", -1}};
+
+                Zone zHubB;
+                zHubB.name = "HUB_SOUTH";
+                zHubB.label = "South Yard";
+                zHubB.x = 0.0f;
+                zHubB.z = 240.0f;
+                zHubB.types = {"pickup"};
+                zHubB.typeMask = ComputeZoneTypeMask(zHubB.types);
+                zHubB.loads = {ZoneCargo{"CargoWoodenPlanks", -1},
+                               ZoneCargo{"CargoConcreteBlocks", -1}};
+
+                Zone zDrop1;
+                zDrop1.name = "DROP_BRIDGE";
+                zDrop1.label = "River Bridge";
+                zDrop1.x = 320.0f;
+                zDrop1.z = 0.0f;
+                zDrop1.types = {"dropoff"};
+                zDrop1.typeMask = ComputeZoneTypeMask(zDrop1.types);
+
+                Zone zDrop2;
+                zDrop2.name = "DROP_MILL";
+                zDrop2.label = "Old Sawmill";
+                zDrop2.x = 380.0f;
+                zDrop2.z = 80.0f;
+                zDrop2.types = {"dropoff"};
+                zDrop2.typeMask = ComputeZoneTypeMask(zDrop2.types);
+
+                Zone zDrop3;
+                zDrop3.name = "DROP_DEPOT";
+                zDrop3.label = "Supply Depot";
+                zDrop3.x = 460.0f;
+                zDrop3.z = 160.0f;
+                zDrop3.types = {"dropoff"};
+                zDrop3.typeMask = ComputeZoneTypeMask(zDrop3.types);
+
+                hLvl.zones = {zHubA, zHubB, zDrop1, zDrop2, zDrop3};
+                for (size_t i = 0; i < hLvl.zones.size(); ++i) {
+                    hLvl.zoneIndex[hLvl.zones[i].name] = i;
+                }
+
+                // Quest 1 (2 stages: open Planks x2, future Stage 2 Metal Beams x1)
+                Quest q1;
+                q1.id = "Q_BRIDGE_STAGE";
+                q1.name = "Bridge Restoration";
+                q1.kind = "contract";
+                QuestStage q1s1;
+                q1s1.zones = {zDrop1.name};
+                q1s1.deliveries = {{hLvl.id, zDrop1.name, "CargoWoodenPlanks", 2}};
+                QuestStage q1s2;
+                q1s2.zones = {zDrop2.name};
+                q1s2.deliveries = {{hLvl.id, zDrop2.name, "CargoMetalPlanks", 1}};
+                q1.stages = {q1s1, q1s2};
+
+                // Quest 2 (open Planks x2)
+                Quest q2;
+                q2.id = "Q_MILL_REPAIR";
+                q2.name = "Mill Repairs";
+                q2.kind = "task";
+                QuestStage q2s1;
+                q2s1.zones = {zDrop2.name};
+                q2s1.deliveries = {{hLvl.id, zDrop2.name, "CargoWoodenPlanks", 2}};
+                q2.stages = {q2s1};
+
+                // Quest 3 (locked behind Q_UNFINISHED_PREREQ, needs Metal Beams x1 + Concrete Blocks x1)
+                Quest q3;
+                q3.id = "Q_LOCKED_DEPOT";
+                q3.name = "Depot Expansion";
+                q3.kind = "contract";
+                q3.blockers = {"Q_UNFINISHED_PREREQ"};
+                QuestStage q3s1;
+                q3s1.zones = {zDrop3.name};
+                q3s1.deliveries = {{hLvl.id, zDrop3.name, "CargoMetalPlanks", 1},
+                                   {hLvl.id, zDrop3.name, "CargoConcreteBlocks", 1}};
+                q3.stages = {q3s1};
+
+                hLvl.quests = {q1, q2, q3};
+                for (size_t i = 0; i < hLvl.quests.size(); ++i) {
+                    hLvl.questIndex[hLvl.quests[i].id] = i;
+                }
+
+                GameState hGs;
+                hGs.valid = true;
+                hGs.levelId = hLvl.id;
+                hGs.position = {0.0f, 0.0f, 0.0f};
+                hGs.forward = {1.0f, 0.0f, 0.0f};
+                hGs.speedKmh = 0.0f;
+
+                SaveState hSave;
+                hSave.valid = true;
+                hSave.revision = 3802;
+                hSave.lastLevel = hLvl.id;
+                hSave.cargoTelemetryValid = true;
+                hSave.cargoCapacityValid = true;
+                hSave.truckCargoCapacity = 2;
+                hSave.trailerCargoCapacity = 6;
+                hSave.trailerAttached = true;
+
+                Config hCfg;
+                hCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+                hCfg.routeSlotBudget = 8;
+
+                // Scope 0 (Open + Future): picks HUB_NORTH, includes Q1 open + Q2 open + Q1 Stage 2,
+                // skips locked Q3, and populates top-2 BulkHubOptions & LoadPlanItem::allocations!
+                RoutePlannerState plan0;
+                plan0.levelId = hLvl.id;
+                plan0.routeMode = RouteMode::Hauling;
+                plan0.haulScope = 0;
+                plan0.slotBudget = 8;
+                const MapLogistics lg0 =
+                    BuildMapLogistics(hLvl, hGs, hSave, hCfg, strings, {}, &plan0);
+                assert(lg0.bulkHubOptions.size() >= 2);
+                assert(lg0.loadPlan.zoneId == "HUB_NORTH");
+                bool foundPlanksAlloc = false;
+                bool foundFutureAlloc = false;
+                bool foundLockedAlloc = false;
+                for (const LoadPlanItem& it : lg0.loadPlan.items) {
+                    if (it.cargoId == "CargoWoodenPlanks" && it.allocations.size() >= 2) {
+                        foundPlanksAlloc = true;
+                    }
+                    for (const LoadPlanAllocation& al : it.allocations) {
+                        if (al.isPreStage) foundFutureAlloc = true;
+                        if (al.isLocked) foundLockedAlloc = true;
+                    }
+                }
+                assert(foundPlanksAlloc);
+                assert(foundFutureAlloc);
+                assert(!foundLockedAlloc);
+
+                // Scope 1 (Open Only): excludes Q1 future Stage 2!
+                RoutePlannerState plan1 = plan0;
+                plan1.haulScope = 1;
+                const MapLogistics lg1 =
+                    BuildMapLogistics(hLvl, hGs, hSave, hCfg, strings, {}, &plan1);
+                bool sawFutureInScope1 = false;
+                for (const LoadPlanItem& it : lg1.loadPlan.items) {
+                    for (const LoadPlanAllocation& al : it.allocations) {
+                        if (al.isPreStage) sawFutureInScope1 = true;
+                    }
+                }
+                assert(!sawFutureInScope1);
+
+                // Scope 2 (Incl. Locked): includes Q3 locked quest!
+                RoutePlannerState plan2 = plan0;
+                plan2.haulScope = 2;
+                const MapLogistics lg2 =
+                    BuildMapLogistics(hLvl, hGs, hSave, hCfg, strings, {}, &plan2);
+                bool sawLockedInScope2 = false;
+                for (const LoadPlanItem& it : lg2.loadPlan.items) {
+                    for (const LoadPlanAllocation& al : it.allocations) {
+                        if (al.isLocked) sawLockedInScope2 = true;
+                    }
+                }
+                assert(sawLockedInScope2);
+
+                // Hub override: forcing HUB_SOUTH makes HUB_SOUTH the active loadPlan hub!
+                RoutePlannerState planHub = plan0;
+                planHub.bulkHubOverrideZoneId = "HUB_SOUTH";
+                const MapLogistics lgHub =
+                    BuildMapLogistics(hLvl, hGs, hSave, hCfg, strings, {}, &planHub);
+                assert(lgHub.loadPlan.zoneId == "HUB_SOUTH");
+
+                // Excluding Q_MILL_REPAIR removes it from selected quickWins!
+                std::string millKey;
+                for (const TripSuggestion& qw : lg0.quickWins) {
+                    if (qw.questId == "Q_MILL_REPAIR") {
+                        millKey = qw.key;
+                        break;
+                    }
+                }
+                assert(!millKey.empty());
+                RoutePlannerState planEx = plan0;
+                planEx.excludedKeys.insert(millKey);
+                const MapLogistics lgEx =
+                    BuildMapLogistics(hLvl, hGs, hSave, hCfg, strings, {}, &planEx);
+                for (const TripSuggestion& qw : lgEx.quickWins) {
+                    if (qw.key == millKey) assert(!qw.selected);
+                }
+
+                // Pinned-job survival: pin Q_MILL_REPAIR while untracked -> MUST remain selected!
+                RoutePlannerState planPin;
+                planPin.levelId = hLvl.id;
+                planPin.routeMode = RouteMode::Mission;
+                planPin.slotBudget = 8;
+                planPin.selectedKeys.insert(millKey);
+                SaveState untrackedSave = hSave;
+                untrackedSave.tracked.clear();
+                Config mCfg = hCfg;
+                mCfg.routeMode = static_cast<int>(RouteMode::Mission);
+                const MapLogistics lgUntracked = BuildMapLogistics(
+                    hLvl, hGs, untrackedSave, mCfg, strings, {}, &planPin);
+                bool pinSurvived = false;
+                for (const TripSuggestion& qw : lgUntracked.quickWins) {
+                    if (qw.key == millKey && qw.selected) pinSurvived = true;
+                }
+                assert(pinSurvived);
+
+                // 38e. Render 3 verification PNGs:
+                //  (1) /tmp/verify_driving_keepout.png: 1080p Bottom-Right Full-Map + Oil Rig Drill + simulated native top-right text
+                //  (2) /tmp/verify_drawer_hauling.png: Stopped Drawer in Bulk Hauling with destination breakdown + ALT+K
+                //  (3) /tmp/verify_f12_routebuilder.png: F12 Tab 0 ROUTE & CARGO with Hub selector + Why This Load? receipt
+                auto renderVerifyPng = [&](const LevelInfo& lvl, const GameState& g,
+                                           const SaveState& sv, Config& c, const MapLogistics& lg,
+                                           RoutePlannerState& pl, const char* path,
+                                           bool drawNativeTopRightMock,
+                                           BoardNavState* bnav = nullptr) {
+                    HudRuntimeState st;
+                    OverlayFeedback fb;
+                    OverlayFrame rf;
+                    rf.gs = &g;
+                    rf.save = &sv;
+                    rf.cfg = &c;
+                    rf.level = &lvl;
+                    rf.mapTex = kMapId;
+                    rf.strings = &strings;
+                    rf.precomputedLogi = &lg;
+                    rf.fonts = &uiFonts;
+                    rf.planner = &pl;
+                    rf.feedback = &fb;
+                    rf.boardNav = bnav;
+                    rf.state = &st;
+                    ImGuiIO& rio = ImGui::GetIO();
+                    rio.DisplaySize = ImVec2(1920, 1080);
+                    rio.DeltaTime = 0.08f;
+                    for (int f = 0; f < 30; ++f) {
+                        ImGui::NewFrame();
+                        if (f == 29) {
+                            ImDrawList* bg = ImGui::GetBackgroundDrawList();
+                            bg->AddRectFilledMultiColor(
+                                ImVec2(0, 0), ImVec2(1920, 1080), IM_COL32(28, 36, 46, 255),
+                                IM_COL32(22, 28, 38, 255), IM_COL32(42, 48, 52, 255),
+                                IM_COL32(34, 40, 44, 255));
+                            if (drawNativeTopRightMock) {
+                                // Simulate SnowRunner's native top-right objective block (y=36..164)
+                                bg->AddRectFilled(ImVec2(1500, 36), ImVec2(1896, 164),
+                                                  IM_COL32(14, 18, 24, 175), 4.0f);
+                                bg->AddText(uiFonts.bold, 28.0f, ImVec2(1530, 44),
+                                            IM_COL32(238, 198, 62, 255),
+                                            "Instruments Of Development");
+                                bg->AddText(uiFonts.regular, 21.0f, ImVec2(1555, 92),
+                                            IM_COL32(240, 242, 245, 255),
+                                            "Deliver to the Warehouse: [Island Lake]:");
+                                bg->AddText(uiFonts.regular, 21.0f, ImVec2(1660, 128),
+                                            IM_COL32(240, 242, 245, 255),
+                                            "Drilling Equipment x 0/3");
+                            }
+                        }
+                        DrawOverlay(rf);
+                        ImGui::Render();
+                    }
+                    ImageRGBA outImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                    Rasterize(ImGui::GetDrawData(), outImg,
+                              {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                    assert(stbi_write_png(path, outImg.w, outImg.h, 4, outImg.px.data(),
+                                          outImg.w * 4) != 0);
+                };
+
+                // (1) Driving Full-Map Keepout + Oil Rig Drill 5/5 (no overload!)
+                {
+                    Config cDrive;
+                    cDrive.hudScale = 1.05f;
+                    cDrive.minimapCorner = 2;    // Bottom-Right
+                    cDrive.minimapZoomStep = 2;  // Full-Map
+                    cDrive.bottomClearance = 400.0f;
+                    cDrive.showMinimapHud = true;
+                    GameState gDrive = hudGs;
+                    gDrive.speedKmh = 37.0f;
+                    SaveState svDrive = msSave;
+                    svDrive.tracked = "TEST_DRILL";
+                    MapLogistics lgDrive = lg0;
+                    lgDrive.tracked.hasTracked = true;
+                    lgDrive.tracked.title = "Instruments Of Development";
+                    lgDrive.tracked.capacityKnown = true;
+                    lgDrive.tracked.capacitySlots = 5;
+                    lgDrive.tracked.truckCapacitySlots = 0;
+                    lgDrive.tracked.trailerCapacitySlots = 5;
+                    lgDrive.tracked.trailerAttached = true;
+                    lgDrive.tracked.occupiedSlots = 5;
+                    lgDrive.tracked.overpackSlots = 0;
+                    if (!lgDrive.route.stops.empty()) {
+                        lgDrive.route.stops[0].kind = RouteStopKind::Dropoff;
+                        lgDrive.route.stops[0].zoneName = "Drilling Site";
+                        RouteStopItem it;
+                        it.cargoId = "CargoBigDrill";
+                        it.cargoName = "Oil Rig Drill";
+                        it.count = 1;
+                        it.slots = 5;
+                        it.isTracked = true;
+                        lgDrive.route.stops[0].items = {it};
+                    }
+                    renderVerifyPng(pedro, gDrive, svDrive, cDrive, lgDrive, plan0,
+                                    "/tmp/verify_driving_keepout.png", true);
+                }
+
+                // (2) Stopped Drawer in Bulk Hauling mode with destination receipts & ALT+K
+                {
+                    Config cDraw;
+                    cDraw.hudPreset = 0;
+                    cDraw.minimapCorner = 2;
+                    cDraw.routeMode = static_cast<int>(RouteMode::Hauling);
+                    cDraw.drawerTriggerMode = 0;  // Handbrake / Smart Dwell
+                    GameState gStop = hudGs;
+                    gStop.speedKmh = 0.0f;
+                    gStop.truckStateKnown = true;
+                    gStop.handbrakeEngaged = true;
+                    renderVerifyPng(hLvl, gStop, hSave, cDraw, lg0, plan0,
+                                    "/tmp/verify_drawer_hauling.png", false);
+                }
+
+                // (3) F12 Tab 0 ROUTE & CARGO Interactive Route Builder + Why This Load?
+                {
+                    Config cF12;
+                    cF12.showLogisticsBoard = true;
+                    cF12.boardTab = 0;
+                    cF12.routeMode = static_cast<int>(RouteMode::Hauling);
+                    BoardNavState navF12;
+                    navF12.routeAllocCursor = 0;
+                    renderVerifyPng(hLvl, hGs, hSave, cF12, lg0, plan0,
+                                    "/tmp/verify_f12_routebuilder.png", false, &navF12);
+                }
+            }
+
+            std::cout << "[PASS] Suite 38: Live-playtest fixes & Route Builder verified "
+                         "(drill icon/5-slot cap, loose pass-by drop filter, pinned survival, "
+                         "HaulScope 0/1/2, hub override, Why This Load receipts, 3 PNGs)\n";
         }
     }
 
