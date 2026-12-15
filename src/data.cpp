@@ -2,10 +2,9 @@
 #include "data.h"
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 
 #include "json.hpp"
+#include "level_loader.h"
 #include "road_graph.h"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -15,241 +14,14 @@ using json = nlohmann::json;
 
 namespace {
 
-std::string ReadText(const std::wstring& path) {
-    std::ifstream in(Narrow(path).c_str(), std::ios::binary);
-    if (!in.is_open()) return {};
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
+std::string ReadText(const std::wstring& path) { return ReadFileTextUtf8(Narrow(path)); }
 
-const json& EmptyArray() {
-    static const json empty = json::array();
-    return empty;
-}
-
-const json& GetArray(const json& j, const char* key) {
-    const auto it = j.find(key);
-    return (it != j.end() && it->is_array()) ? *it : EmptyArray();
-}
-
-std::string GetString(const json& j, const char* key, std::string fallback = {}) {
-    const auto it = j.find(key);
-    if (it == j.end() || !it->is_string()) return fallback;
-    return it->get<std::string>();
-}
-
-int GetInt(const json& j, const char* key, int fallback = 0) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return fallback;
-    if (it->is_number_integer()) return it->get<int>();
-    if (it->is_number_unsigned()) return static_cast<int>(it->get<unsigned int>());
-    if (it->is_number_float()) return static_cast<int>(it->get<double>());
-    return fallback;
-}
-
-float GetFloat(const json& j, const char* key, float fallback = 0.0f) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return fallback;
-    if (it->is_number()) return static_cast<float>(it->get<double>());
-    return fallback;
-}
-
-std::vector<std::string> Strings(const json& j) {
-    std::vector<std::string> out;
-    if (!j.is_array()) return out;
-    for (const auto& x : j) {
-        if (x.is_string()) out.push_back(x.get<std::string>());
-    }
-    return out;
-}
-
-void ParseLoadsCrafts(const json& j, std::vector<ZoneCargo>& loads,
-                      std::vector<CraftRecipe>& crafts) {
-    for (const auto& ld : GetArray(j, "loads")) {
-        if (!ld.is_object()) continue;
-        ZoneCargo zc;
-        zc.cargo = GetString(ld, "c");
-        zc.count = GetInt(ld, "n", -1);
-        if (!zc.cargo.empty()) loads.push_back(std::move(zc));
-    }
-    for (const auto& cr : GetArray(j, "crafts")) {
-        if (!cr.is_object()) continue;
-        CraftRecipe rec;
-        rec.output = GetString(cr, "out");
-        rec.outCount = GetInt(cr, "n", 1);
-        for (const auto& in : GetArray(cr, "in")) {
-            if (!in.is_object()) continue;
-            ZoneCargo zc;
-            zc.cargo = GetString(in, "c");
-            zc.count = GetInt(in, "n", 1);
-            if (!zc.cargo.empty()) rec.inputs.push_back(std::move(zc));
-        }
-        if (!rec.output.empty()) crafts.push_back(std::move(rec));
-    }
-}
-
-Quest ParseQuest(const json& j) {
-    Quest q;
-    q.id = GetString(j, "id");
-    q.name = GetString(j, "name", q.id);
-    q.kind = GetString(j, "kind");
-    q.giver = GetString(j, "giver");
-    q.employer = GetString(j, "employer");
-    q.region = GetString(j, "region");
-    q.recommendedTruck = GetString(j, "recommendedTruck");
-    q.infraTag = GetString(j, "infra");
-    q.money = GetInt(j, "money", 0);
-    q.exp = GetInt(j, "exp", 0);
-    q.blockers = Strings(GetArray(j, "blockers"));
-    for (const auto& u : GetArray(j, "unlocks")) {
-        if (!u.is_object()) continue;
-        QuestUnlock qu;
-        qu.map = GetString(u, "m");
-        qu.zone = GetString(u, "z");
-        qu.kind = GetString(u, "kind");
-        ParseLoadsCrafts(u, qu.loads, qu.crafts);
-        if (!qu.zone.empty() || !qu.kind.empty()) q.unlocks.push_back(std::move(qu));
-    }
-    for (const auto& s : GetArray(j, "stages")) {
-        if (!s.is_object()) continue;
-        QuestStage st;
-        st.zones = Strings(GetArray(s, "zones"));
-        st.desc = GetString(s, "desc");
-        for (const auto& d : GetArray(s, "deliveries")) {
-            if (!d.is_object()) continue;
-            StageDelivery sd;
-            sd.map = GetString(d, "m");
-            sd.zone = GetString(d, "z");
-            sd.cargo = GetString(d, "c");
-            sd.count = GetInt(d, "n", 1);
-            if (!sd.zone.empty() && !sd.cargo.empty()) st.deliveries.push_back(std::move(sd));
-        }
-        for (const auto& sp : GetArray(s, "spawns")) {
-            if (!sp.is_object()) continue;
-            StageDelivery sd;
-            sd.map = GetString(sp, "m");
-            sd.zone = GetString(sp, "z");
-            sd.cargo = GetString(sp, "c");
-            sd.count = GetInt(sp, "n", 1);
-            if (!sd.zone.empty() && !sd.cargo.empty()) st.spawns.push_back(std::move(sd));
-        }
-        for (const auto& t : GetArray(s, "trucks")) {
-            if (!t.is_object()) continue;
-            StageTruck tr;
-            tr.map = GetString(t, "m");
-            tr.zone = GetString(t, "z");
-            tr.truckId = GetString(t, "t");
-            if (!tr.zone.empty() || !tr.truckId.empty()) st.trucks.push_back(std::move(tr));
-        }
-        for (const auto& rp : GetArray(s, "repairs")) {
-            if (!rp.is_object()) continue;
-            StageTruck tr;
-            tr.map = GetString(rp, "m");
-            tr.zone = GetString(rp, "z");
-            tr.truckId = GetString(rp, "t");
-            if (!tr.zone.empty() || !tr.truckId.empty()) st.repairs.push_back(std::move(tr));
-        }
-        for (const auto& v : GetArray(s, "visits")) {
-            if (!v.is_object()) continue;
-            StageZoneRef ref;
-            ref.map = GetString(v, "m");
-            ref.zone = GetString(v, "z");
-            if (!ref.zone.empty()) st.visits.push_back(std::move(ref));
-        }
-        for (const auto& a : GetArray(s, "actions")) {
-            if (!a.is_object()) continue;
-            StageZoneRef ref;
-            ref.map = GetString(a, "m");
-            ref.zone = GetString(a, "z");
-            if (!ref.zone.empty()) st.actions.push_back(std::move(ref));
-        }
-        q.stages.push_back(std::move(st));
-    }
-    return q;
-}
-
-bool LoadLevelJsonInfo(LevelInfo& self, const std::string& levelId, const std::wstring& dataDir,
-                       bool loadRoadGrid = false) {
-    self = LevelInfo{};
-    self.id = levelId;
-
-    const std::wstring path =
-        PathJoin(PathJoin(dataDir, L"levels"), Widen(levelId) + L".json");
-    const std::string text = ReadText(path);
-    if (text.empty()) {
-        Log("data: missing %s", Narrow(path).c_str());
-        return false;
-    }
-    json j = json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) {
-        Log("data: invalid JSON %s", Narrow(path).c_str());
-        return false;
-    }
-
-    self.region = GetString(j, "region");
-    self.image = GetString(j, "image");
-    self.mapX = GetFloat(j, "mapX", 0.0f);
-    self.mapZ = GetFloat(j, "mapZ", 0.0f);
-    self.mapHeight = GetFloat(j, "mapHeight", 0.0f);
-    if (self.mapX <= 0.0f || self.mapZ <= 0.0f) {
-        Log("data: bad map bounds for %s", levelId.c_str());
-        return false;
-    }
-
-    for (const auto& z : GetArray(j, "zones")) {
-        if (!z.is_object()) continue;
-        Zone zone;
-        zone.name = GetString(z, "n");
-        zone.icon = GetString(z, "icon");
-        zone.label = GetString(z, "label");
-        zone.x = GetFloat(z, "x", 0.0f);
-        zone.z = GetFloat(z, "z", 0.0f);
-        zone.sx = GetFloat(z, "sx", 0.0f);
-        zone.sz = GetFloat(z, "sz", 0.0f);
-        zone.show = GetInt(z, "show", 0);
-        zone.types = Strings(GetArray(z, "types"));
-        zone.typeMask = ComputeZoneTypeMask(zone.types);
-        zone.props = Strings(GetArray(z, "props"));
-        zone.task = GetString(z, "task");
-        zone.contract = GetString(z, "contract");
-        zone.gatewayToMap = GetString(z, "gwTo");
-        zone.gatewayToZone = GetString(z, "gwZone");
-        ParseLoadsCrafts(z, zone.loads, zone.crafts);
-        self.zones.push_back(std::move(zone));
-    }
-
-    for (const auto& q : GetArray(j, "tasks")) {
-        if (q.is_object()) self.quests.push_back(ParseQuest(q));
-    }
-
-    if (!self.region.empty()) {
-        const std::wstring contractsPath =
-            PathJoin(PathJoin(dataDir, L"contracts"), Widen(self.region) + L".json");
-        const std::string contractsText = ReadText(contractsPath);
-        if (!contractsText.empty()) {
-            json cj = json::parse(contractsText, nullptr, false);
-            if (cj.is_array()) {
-                for (const auto& q : cj) {
-                    if (q.is_object()) self.quests.push_back(ParseQuest(q));
-                }
-            } else {
-                Log("data: invalid contracts JSON for %s", self.region.c_str());
-            }
-        }
-    }
-
-    if (loadRoadGrid) {
-        const std::wstring roadPath =
-            PathJoin(PathJoin(dataDir, L"roads"), Widen(levelId) + L".rnav");
-        auto grid = std::make_shared<RoadNavGrid>();
-        if (grid->LoadFromFile(Narrow(roadPath))) {
-            self.roadGrid = std::move(grid);
-        }
-    }
-
-    for (size_t i = 0; i < self.zones.size(); ++i) self.zoneIndex.emplace(self.zones[i].name, i);
-    for (size_t i = 0; i < self.quests.size(); ++i) self.questIndex.emplace(self.quests[i].id, i);
-    self.loaded = true;
-    return true;
+bool LoadLevelJsonInfoLogged(LevelInfo& self, const std::string& levelId,
+                             const std::wstring& dataDir, bool loadRoadGrid = false) {
+    std::string err;
+    const bool ok = LoadLevelJsonInfo(self, levelId, Narrow(dataDir), loadRoadGrid, &err);
+    if (!err.empty()) Log("data: %s", err.c_str());
+    return ok;
 }
 
 ID3D11ShaderResourceView* UploadRgbaTextureSrv(const unsigned char* pixels, int w, int h,
@@ -353,7 +125,7 @@ unsigned char* DecodeMapImageWide(const std::wstring& imagePath, int& w, int& h)
 bool LoadLevel(LevelData& self, const std::string& levelId, const std::wstring& dataDir,
                ID3D11Device* device) {
     self.Unload();
-    if (!LoadLevelJsonInfo(self, levelId, dataDir, true)) {
+    if (!LoadLevelJsonInfoLogged(self, levelId, dataDir, true)) {
         self.Unload();
         return false;
     }
@@ -421,8 +193,11 @@ bool DataManager::Init(const std::wstring& modDir) {
             for (auto it = j["levels"].begin(); it != j["levels"].end(); ++it) {
                 known_.insert(it.key());
                 if (it.value().is_object()) {
-                    const std::string reg = GetString(it.value(), "region");
-                    if (!reg.empty()) levelRegions_[it.key()] = reg;
+                    const auto regIt = it.value().find("region");
+                    if (regIt != it.value().end() && regIt->is_string()) {
+                        const std::string reg = regIt->get<std::string>();
+                        if (!reg.empty()) levelRegions_[it.key()] = reg;
+                    }
                 }
             }
         }
@@ -451,9 +226,11 @@ bool DataManager::Init(const std::wstring& modDir) {
     if (!stringsText.empty() && !strings_.LoadStringsJsonText(stringsText)) {
         Log("data: invalid strings.json");
     }
-    const std::string trucksText = ReadText(PathJoin(PathJoin(dataDir_, L"roads"), L"trucks.json"));
-    if (!trucksText.empty() && !LoadWorldVehiclesJson(trucksText, worldVehicles_)) {
-        Log("data: invalid roads/trucks.json");
+    std::string trucksErr;
+    if (!LoadWorldVehiclesFromDataDir(Narrow(dataDir_), worldVehicles_, &trucksErr)) {
+        if (!trucksErr.empty() && trucksErr.rfind("missing ", 0) != 0) {
+            Log("data: %s", trucksErr.c_str());
+        }
     }
 
     Log("data: %zu known levels, %zu display names, %zu quests, %zu cargos, %zu vehicle maps from "
@@ -555,7 +332,7 @@ void DataManager::LoaderLoop() {
         res.levelId = levelId;
         try {
             auto next = std::make_shared<LevelData>();
-            if (LoadLevelJsonInfo(*next, levelId, dataDir_, true)) {
+            if (LoadLevelJsonInfoLogged(*next, levelId, dataDir_, true)) {
                 if (!next->image.empty()) {
                     const std::wstring imagePath = PathJoin(dataDir_, Widen(next->image));
                     int w = 0, h = 0;
@@ -576,11 +353,8 @@ void DataManager::LoaderLoop() {
                     std::sort(sibIds.begin(), sibIds.end());
                     for (const std::string& sibId : sibIds) {
                         LevelInfo info;
-                        try {
-                            if (LoadLevelJsonInfo(info, sibId, dataDir_)) {
-                                sibs->push_back(std::move(info));
-                            }
-                        } catch (...) {
+                        if (LoadLevelJsonInfoLogged(info, sibId, dataDir_)) {
+                            sibs->push_back(std::move(info));
                         }
                     }
                 }
