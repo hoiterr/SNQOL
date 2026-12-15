@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "common.h"
+#include "config_schema.h"
 
 #include <bcrypt.h>
 
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 
 std::atomic<bool> g_processExiting{false};
@@ -145,185 +147,28 @@ std::filesystem::path ConfigPath(const std::wstring& dir) {
 }  // namespace
 
 Config LoadConfig(const std::wstring& dir) {
-    Config cfg;
     const auto path = ConfigPath(dir);
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
+        Config cfg;
         SaveConfig(dir, cfg);
         return cfg;
     }
 
-    std::string line;
-    while (std::getline(in, line)) {
-        line = Trim(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = Lower(Trim(line.substr(0, eq)));
-        const std::string value = Trim(line.substr(eq + 1));
-
-        if (key == "minimapenabled") cfg.minimapEnabled = ParseBool(value, cfg.minimapEnabled);
-        else if (key == "minimapsize") cfg.minimapSize = std::clamp(ParseInt(value, cfg.minimapSize), 160, 800);
-        else if (key == "zoommeters") cfg.zoomMeters = std::clamp(ParseFloat(value, cfg.zoomMeters), 40.0f, 1200.0f);
-        else if (key == "rotatewithplayer") cfg.rotateWithPlayer = ParseBool(value, cfg.rotateWithPlayer);
-        else if (key == "mirrormapx") cfg.mirrorMapX = ParseBool(value, cfg.mirrorMapX);
-        else if (key == "opacity") cfg.opacity = std::clamp(ParseFloat(value, cfg.opacity), 0.2f, 1.0f);
-        else if (key == "showpickup") cfg.showPickup = ParseBool(value, cfg.showPickup);
-        else if (key == "showdropoff") cfg.showDropoff = ParseBool(value, cfg.showDropoff);
-        else if (key == "showgarage") cfg.showGarage = ParseBool(value, cfg.showGarage);
-        else if (key == "showfuel") cfg.showFuel = ParseBool(value, cfg.showFuel);
-        else if (key == "showtrailer") cfg.showTrailer = ParseBool(value, cfg.showTrailer);
-        else if (key == "showwatchpoint") cfg.showWatchpoint = ParseBool(value, cfg.showWatchpoint);
-        else if (key == "showupgrade") cfg.showUpgrade = ParseBool(value, cfg.showUpgrade);
-        else if (key == "showgateway") cfg.showGateway = ParseBool(value, cfg.showGateway);
-        else if (key == "showtaskgiver") cfg.showTaskGiver = ParseBool(value, cfg.showTaskGiver);
-        else if (key == "showcontractgiver") cfg.showContractGiver = ParseBool(value, cfg.showContractGiver);
-        else if (key == "showquestzones") cfg.showQuestZones = ParseBool(value, cfg.showQuestZones);
-        else if (key == "focustrackedjob") cfg.focusTrackedJob = ParseBool(value, cfg.focusTrackedJob);
-        else if (key == "circularminimap") cfg.circularMinimap = ParseBool(value, cfg.circularMinimap);
-        else if (key == "frostedglass") cfg.frostedGlass = ParseBool(value, cfg.frostedGlass);
-        else if (key == "showminimaphud") cfg.showMinimapHud = ParseBool(value, cfg.showMinimapHud);
-        else if (key == "minimapcorner") cfg.minimapCorner = std::clamp(ParseInt(value, cfg.minimapCorner), 0, 3);
-        else if (key == "minimapmargin") cfg.minimapMargin = std::clamp(ParseFloat(value, cfg.minimapMargin), 0.0f, 400.0f);
-        else if (key == "topclearance") cfg.topClearance = std::clamp(ParseFloat(value, cfg.topClearance), 0.0f, 300.0f);
-        else if (key == "bottomclearance") cfg.bottomClearance = std::clamp(ParseFloat(value, cfg.bottomClearance), 0.0f, 900.0f);
-        else if (key == "showpositioncoords") cfg.showPositionCoords = ParseBool(value, cfg.showPositionCoords);
-        else if (key == "showwaypoints") cfg.showWaypoints = ParseBool(value, cfg.showWaypoints);
-        else if (key == "waypointscale") cfg.waypointScale = std::clamp(ParseFloat(value, cfg.waypointScale), 1.0f, 1000.0f);
-        else if (key == "smoothheading") cfg.smoothHeading = ParseBool(value, cfg.smoothHeading);
-        else if (key == "markerscale") cfg.markerScale = std::clamp(ParseFloat(value, cfg.markerScale), 0.5f, 2.0f);
-        else if (key == "showstatus") cfg.showStatus = ParseBool(value, cfg.showStatus);
-        else if (key == "showquestpanel") cfg.showQuestPanel = ParseBool(value, cfg.showQuestPanel);
-        else if (key == "shownearbyneeds") cfg.showNearbyNeeds = ParseBool(value, cfg.showNearbyNeeds);
-        else if (key == "showlogisticsboard") cfg.showLogisticsBoard = ParseBool(value, cfg.showLogisticsBoard);
-        else if (key == "boardtab") cfg.boardTab = std::clamp(ParseInt(value, cfg.boardTab), 0, 3);
-        else if (key == "showunacceptedquests") cfg.showUnacceptedQuests = ParseBool(value, cfg.showUnacceptedQuests);
-        else if (key == "showminimaplabels") cfg.showMinimapLabels = ParseBool(value, cfg.showMinimapLabels);
-        else if (key == "hidecompletedmarkers") cfg.hideCompletedMarkers = ParseBool(value, cfg.hideCompletedMarkers);
-        else if (key == "showinstruments") cfg.showInstruments = ParseBool(value, cfg.showInstruments);
-        else if (key == "showbreadcrumbs") cfg.showBreadcrumbs = ParseBool(value, cfg.showBreadcrumbs);
-        else if (key == "hudpreset") cfg.hudPreset = std::clamp(ParseInt(value, cfg.hudPreset), 0, 3);
-        else if (key == "minimapzoomstep") cfg.minimapZoomStep = std::clamp(ParseInt(value, cfg.minimapZoomStep), 0, 2);
-        else if (key == "nearbyradiusmeters") cfg.nearbyRadiusMeters = std::clamp(ParseFloat(value, cfg.nearbyRadiusMeters), 100.0f, 3000.0f);
-        else if (key == "routecorridormeters") cfg.routeCorridorMeters = std::clamp(ParseFloat(value, cfg.routeCorridorMeters), 50.0f, 1000.0f);
-        else if (key == "warehousealertmeters") cfg.warehouseAlertMeters = std::clamp(ParseFloat(value, cfg.warehouseAlertMeters), 50.0f, 1000.0f);
-        else if (key == "gatewayalertmeters") cfg.gatewayAlertMeters = std::clamp(ParseFloat(value, cfg.gatewayAlertMeters), 50.0f, 1000.0f);
-        else if (key == "overpackradiusmeters") cfg.overpackRadiusMeters = std::clamp(ParseFloat(value, cfg.overpackRadiusMeters), 8.0f, 80.0f);
-        else if (key == "routeslotbudget") cfg.routeSlotBudget = std::clamp(ParseInt(value, cfg.routeSlotBudget), 0, 16);
-        else if (key == "hotkeytoggleminimap" || key == "hotkeytoggeminimap") cfg.hotkeyToggleMinimap = ParseInt(value, cfg.hotkeyToggleMinimap);
-        else if (key == "hotkeytogglestatus") cfg.hotkeyToggleStatus = ParseInt(value, cfg.hotkeyToggleStatus);
-        else if (key == "hotkeytogglequest") cfg.hotkeyToggleQuest = ParseInt(value, cfg.hotkeyToggleQuest);
-        else if (key == "hotkeytogglenearby") cfg.hotkeyToggleNearby = ParseInt(value, cfg.hotkeyToggleNearby);
-        else if (key == "hotkeytoggleboard") cfg.hotkeyToggleBoard = ParseInt(value, cfg.hotkeyToggleBoard);
-        else if (key == "hotkeyboardprevtab" || key == "hotkey_board_prev_tab") cfg.hotkeyBoardPrevTab = ParseInt(value, cfg.hotkeyBoardPrevTab);
-        else if (key == "hotkeyboardnexttab" || key == "hotkey_board_next_tab") cfg.hotkeyBoardNextTab = ParseInt(value, cfg.hotkeyBoardNextTab);
-        else if (key == "hotkeycyclepreset") cfg.hotkeyCyclePreset = ParseInt(value, cfg.hotkeyCyclePreset);
-        else if (key == "hotkeycyclecorner") cfg.hotkeyCycleCorner = ParseInt(value, cfg.hotkeyCycleCorner);
-        else if (key == "hotkeycyclezoom") cfg.hotkeyCycleZoom = ParseInt(value, cfg.hotkeyCycleZoom);
-        else if (key == "hotkeyreload") cfg.hotkeyReload = ParseInt(value, cfg.hotkeyReload);
-        else if (key == "hotkeyzoomin") cfg.hotkeyZoomIn = ParseInt(value, cfg.hotkeyZoomIn);
-        else if (key == "hotkeyzoomout") cfg.hotkeyZoomOut = ParseInt(value, cfg.hotkeyZoomOut);
-        else if (key == "hotkeydump") cfg.hotkeyDump = ParseInt(value, cfg.hotkeyDump);
-        else if (key == "hotkeytogglerotate") cfg.hotkeyToggleRotate = ParseInt(value, cfg.hotkeyToggleRotate);
-        else if (key == "hotkeytogglehud") cfg.hotkeyToggleHud = ParseInt(value, cfg.hotkeyToggleHud);
-        else if (key == "logpointers") cfg.logPointers = ParseBool(value, cfg.logPointers);
-        else if (key == "captureonstart") cfg.captureOnStart = ParseBool(value, cfg.captureOnStart);
-        else if (key == "hotkeycapture") cfg.hotkeyCapture = ParseInt(value, cfg.hotkeyCapture);
-        else if (key == "datadelayms") cfg.dataDelayMs = std::clamp(ParseInt(value, cfg.dataDelayMs), 0, 60000);
-        else if (key == "winchassistenabled") cfg.winchAssistEnabled = ParseBool(value, cfg.winchAssistEnabled);
-        else if (key == "winchassistholdkey") cfg.winchAssistHoldKey = ParseInt(value, cfg.winchAssistHoldKey);
-        else if (key == "winchquickscan") cfg.winchQuickScan = ParseInt(value, cfg.winchQuickScan);
-        else if (key == "winchassistintervalms") cfg.winchAssistIntervalMs = std::clamp(ParseInt(value, cfg.winchAssistIntervalMs), 100, 5000);
-        else if (key == "mapoffsetx") cfg.mapOffsetX = ParseFloat(value, cfg.mapOffsetX);
-        else if (key == "mapoffsetz") cfg.mapOffsetZ = ParseFloat(value, cfg.mapOffsetZ);
-        else if (key == "headingoffsetdeg") cfg.headingOffsetDeg = ParseFloat(value, cfg.headingOffsetDeg);
-    }
-    return cfg;
+    const std::string iniText((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    return ParseConfigIniText(iniText);
 }
 
 void SaveConfig(const std::wstring& dir, const Config& cfg) {
     const auto path = ConfigPath(dir);
     std::filesystem::path tmpPath = path;
     tmpPath += L".tmp";
-    std::ofstream out(tmpPath, std::ios::out | std::ios::trunc);
+    std::ofstream out(tmpPath, std::ios::out | std::ios::trunc | std::ios::binary);
     if (!out.is_open()) return;
-    out << "# VXNQR SnowRunner QoL mod\n"
-        << "# Hotkeys are Windows virtual-key codes (F6=0x75, F7=0x76, F8=0x77, F9=0x78, F10=0x79, F11=0x7A, F12=0x7B).\n"
-        << "MinimapEnabled=" << (cfg.minimapEnabled ? 1 : 0) << '\n'
-        << "MinimapSize=" << cfg.minimapSize << '\n'
-        << "ZoomMeters=" << cfg.zoomMeters << '\n'
-        << "RotateWithPlayer=" << (cfg.rotateWithPlayer ? 1 : 0) << '\n'
-        << "MirrorMapX=" << (cfg.mirrorMapX ? 1 : 0) << '\n'
-        << "Opacity=" << cfg.opacity << '\n'
-        << "ShowPickup=" << (cfg.showPickup ? 1 : 0) << '\n'
-        << "ShowDropoff=" << (cfg.showDropoff ? 1 : 0) << '\n'
-        << "ShowGarage=" << (cfg.showGarage ? 1 : 0) << '\n'
-        << "ShowFuel=" << (cfg.showFuel ? 1 : 0) << '\n'
-        << "ShowTrailer=" << (cfg.showTrailer ? 1 : 0) << '\n'
-        << "ShowWatchpoint=" << (cfg.showWatchpoint ? 1 : 0) << '\n'
-        << "ShowUpgrade=" << (cfg.showUpgrade ? 1 : 0) << '\n'
-        << "ShowGateway=" << (cfg.showGateway ? 1 : 0) << '\n'
-        << "ShowTaskGiver=" << (cfg.showTaskGiver ? 1 : 0) << '\n'
-        << "ShowContractGiver=" << (cfg.showContractGiver ? 1 : 0) << '\n'
-        << "ShowQuestZones=" << (cfg.showQuestZones ? 1 : 0) << '\n'
-        << "FocusTrackedJob=" << (cfg.focusTrackedJob ? 1 : 0) << '\n'
-        << "CircularMinimap=" << (cfg.circularMinimap ? 1 : 0) << '\n'
-        << "FrostedGlass=" << (cfg.frostedGlass ? 1 : 0) << '\n'
-        << "ShowMinimapHud=" << (cfg.showMinimapHud ? 1 : 0) << '\n'
-        << "MinimapCorner=" << cfg.minimapCorner << '\n'
-        << "MinimapMargin=" << cfg.minimapMargin << '\n'
-        << "TopClearance=" << cfg.topClearance << '\n'
-        << "BottomClearance=" << cfg.bottomClearance << '\n'
-        << "ShowPositionCoords=" << (cfg.showPositionCoords ? 1 : 0) << '\n'
-        << "ShowWaypoints=" << (cfg.showWaypoints ? 1 : 0) << '\n'
-        << "WaypointScale=" << cfg.waypointScale << '\n'
-        << "SmoothHeading=" << (cfg.smoothHeading ? 1 : 0) << '\n'
-        << "MarkerScale=" << cfg.markerScale << '\n'
-        << "ShowStatus=" << (cfg.showStatus ? 1 : 0) << '\n'
-        << "ShowQuestPanel=" << (cfg.showQuestPanel ? 1 : 0) << '\n'
-        << "ShowNearbyNeeds=" << (cfg.showNearbyNeeds ? 1 : 0) << '\n'
-        << "ShowLogisticsBoard=" << (cfg.showLogisticsBoard ? 1 : 0) << '\n'
-        << "BoardTab=" << cfg.boardTab << '\n'
-        << "ShowUnacceptedQuests=" << (cfg.showUnacceptedQuests ? 1 : 0) << '\n'
-        << "ShowMinimapLabels=" << (cfg.showMinimapLabels ? 1 : 0) << '\n'
-        << "HideCompletedMarkers=" << (cfg.hideCompletedMarkers ? 1 : 0) << '\n'
-        << "ShowInstruments=" << (cfg.showInstruments ? 1 : 0) << '\n'
-        << "ShowBreadcrumbs=" << (cfg.showBreadcrumbs ? 1 : 0) << '\n'
-        << "HudPreset=" << cfg.hudPreset << '\n'
-        << "MinimapZoomStep=" << cfg.minimapZoomStep << '\n'
-        << "NearbyRadiusMeters=" << cfg.nearbyRadiusMeters << '\n'
-        << "RouteCorridorMeters=" << cfg.routeCorridorMeters << '\n'
-        << "WarehouseAlertMeters=" << cfg.warehouseAlertMeters << '\n'
-        << "GatewayAlertMeters=" << cfg.gatewayAlertMeters << '\n'
-        << "OverpackRadiusMeters=" << cfg.overpackRadiusMeters << '\n'
-        << "RouteSlotBudget=" << cfg.routeSlotBudget << '\n'
-        << "HotkeyToggleMinimap=" << cfg.hotkeyToggleMinimap << '\n'
-        << "HotkeyToggleStatus=" << cfg.hotkeyToggleStatus << '\n'
-        << "HotkeyToggleQuest=" << cfg.hotkeyToggleQuest << '\n'
-        << "HotkeyToggleNearby=" << cfg.hotkeyToggleNearby << '\n'
-        << "HotkeyToggleBoard=" << cfg.hotkeyToggleBoard << '\n'
-        << "HotkeyBoardPrevTab=" << cfg.hotkeyBoardPrevTab << '\n'
-        << "HotkeyBoardNextTab=" << cfg.hotkeyBoardNextTab << '\n'
-        << "HotkeyCyclePreset=" << cfg.hotkeyCyclePreset << '\n'
-        << "HotkeyCycleCorner=" << cfg.hotkeyCycleCorner << '\n'
-        << "HotkeyCycleZoom=" << cfg.hotkeyCycleZoom << '\n'
-        << "HotkeyReload=" << cfg.hotkeyReload << '\n'
-        << "HotkeyZoomIn=" << cfg.hotkeyZoomIn << '\n'
-        << "HotkeyZoomOut=" << cfg.hotkeyZoomOut << '\n'
-        << "HotkeyDump=" << cfg.hotkeyDump << '\n'
-        << "HotkeyToggleRotate=" << cfg.hotkeyToggleRotate << '\n'
-        << "HotkeyToggleHud=" << cfg.hotkeyToggleHud << '\n'
-        << "LogPointers=" << (cfg.logPointers ? 1 : 0) << '\n'
-        << "CaptureOnStart=" << (cfg.captureOnStart ? 1 : 0) << '\n'
-        << "HotkeyCapture=" << cfg.hotkeyCapture << '\n'
-        << "DataDelayMs=" << cfg.dataDelayMs << '\n'
-        << "WinchAssistEnabled=" << (cfg.winchAssistEnabled ? 1 : 0) << '\n'
-        << "WinchAssistHoldKey=" << cfg.winchAssistHoldKey << '\n'
-        << "WinchQuickScan=" << cfg.winchQuickScan << '\n'
-        << "WinchAssistIntervalMs=" << cfg.winchAssistIntervalMs << '\n'
-        << "MapOffsetX=" << cfg.mapOffsetX << '\n'
-        << "MapOffsetZ=" << cfg.mapOffsetZ << '\n'
-        << "HeadingOffsetDeg=" << cfg.headingOffsetDeg << '\n';
+
+    const std::string serialized = SerializeConfigIniText(cfg);
+    out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
     out.flush();
     const bool writeOk = out.good();
     out.close();

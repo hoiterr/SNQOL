@@ -1,15 +1,57 @@
-# VXNQR SnowRunner QoL
+# VXNQR SnowRunner QoL Configuration
 # Copy to Sources\Bin\VXNQRQoL.ini. Missing keys take the built-in defaults.
-# Hotkeys are Windows virtual-key codes:
-# F2=113, F3=114, F4=115, F5=116, F6=117, F7=118, F8=119, F9=120, F10=121, F11=122, F12=123, Insert=45.
+# Every setting can also be edited live in-game via the keyboard-driven Settings tab (F1 or F12).
+# Hotkeys are Windows virtual-key codes (decimal or 0x hex; 0 = Unbound):
+# F1=112, F2=113, F3=114, F4=115, F5=116, F6=117, F7=118, F8=119, F9=120, F10=121, F11=122, F12=123,
+# Home=36, Insert=45, [=219, ]=221, 0=48, +=187, -=189, B=66, X=88.
 
+# === Layout & Display ===
+# HUD density preset: 0=Full, 1=Focused, 2=Minimal, 3=Hidden (cycle live with F2).
+HudPreset=0
+# Color theme: 0=Industrial Default, 1=Colorblind-Safe, 2=High-Contrast Snow.
+ColorTheme=0
+# User scale multiplier on top of display resolution scale (0.70 .. 1.75).
+HudScale=1
+# Ultrawide safe-zone max aspect ratio (0 = full monitor width, 1.78 = 16:9, 2.39 = 21:9, 3.56 = 32:9).
+HudMaxAspect=2.39
+Opacity=0.92
+FrostedGlass=1
+# Auto-hide driving HUD while game map, garage, pause menu, or photo mode is active.
+AutoHideInMenus=1
+ShowStatus=1
+ShowQuestPanel=1
+ShowNearbyNeeds=1
+ShowInstruments=1
+ShowMinimapHud=1
+ShowPositionCoords=0
+ShowLogisticsBoard=0
+# Dispatch Board tab: 0=Cargo Grid, 1=Missions, 2=Fleet, 3=Legend & Keys, 4=Settings.
+BoardTab=0
+# Minimap corner: 0=Top-Right, 1=Top-Left, 2=Bottom-Right, 3=Bottom-Left.
+MinimapCorner=2
+MinimapMargin=18
+# Minimum top/bottom clearance in pixels (1080p reference, scaled to screen height).
+# BottomClearance=400 places the right-side minimap at middle-bottom above HANDBRAKE & gearbox.
+TopClearance=28
+BottomClearance=400
+
+# === Minimap & Markers ===
 MinimapEnabled=1
 MinimapSize=320
+# Minimap zoom level: 0=Cruising (Auto), 1=Regional (520m), 2=Full-Map Tactical (cycle with 0).
+MinimapZoomStep=0
 ZoomMeters=180
+CircularMinimap=1
 RotateWithPlayer=1
-MirrorMapX=1
-Opacity=0.92
-
+SmoothHeading=1
+MarkerScale=1
+ShowMinimapLabels=1
+ShowBreadcrumbs=1
+ShowWaypoints=1
+# With a tracked job on the current map, dim unrelated service markers while keeping job pins clear.
+FocusTrackedJob=1
+HideCompletedMarkers=1
+ShowQuestZones=1
 ShowPickup=1
 ShowDropoff=1
 ShowGarage=1
@@ -20,91 +62,69 @@ ShowUpgrade=1
 ShowGateway=0
 ShowTaskGiver=1
 ShowContractGiver=1
-ShowQuestZones=1
 
-# With a tracked job on the current map, dim unrelated service markers while
-# keeping active/matching/on-route job pins visible.
-FocusTrackedJob=1
-
-# Minimap & HUD layout.
-CircularMinimap=1
-FrostedGlass=1
-ShowMinimapHud=1
-# Placement: 0=top-right, 1=top-left, 2=bottom-right, 3=bottom-left.
-MinimapCorner=2
-MinimapMargin=18
-# Minimum top/bottom clearance in pixels (1080p reference, scaled to screen height).
-# BottomClearance=400 places the right-side minimap at middle-bottom above HANDBRAKE & gearbox.
-TopClearance=28
-BottomClearance=400
-ShowPositionCoords=1
-ShowWaypoints=1
-# Save waypoints are stored in small units; 100 maps them to metres. Adjust if
-# your waypoint flags do not sit on the map features.
-WaypointScale=100
-SmoothHeading=1
-MarkerScale=1.0
-ShowMinimapLabels=1
-HideCompletedMarkers=1
-
-# HUD Cards, Instruments & Spatial Quest/Cargo Awareness.
-ShowStatus=1
-ShowQuestPanel=1
-ShowNearbyNeeds=1
-ShowLogisticsBoard=0
-# F12 board tab: 0=Cargo Manifest, 1=Mission Progression, 2=World Vehicles.
-BoardTab=0
+# === Logistics & Routing ===
+# Stopped Dispatch Drawer trigger: 0=Handbrake / Smart Dwell, 1=Legacy Speed < 3 km/h, 2=Manual Peek Only.
+DrawerTriggerMode=0
+# Default cargo slot budget for multi-stop bundling (0 = Unlimited, 1..16 = slots).
+RouteSlotBudget=4
+# Minimum detour saved (meters) to surface the Repair-Bridge-First advisor.
+BridgeFirstDetourMeters=400
+# Show terrain surface & mud hazard warnings along the active route.
+ShowRouteHazards=1
 ShowUnacceptedQuests=1
-ShowInstruments=1
-ShowBreadcrumbs=1
-# HUD density preset: 0=Full, 1=Focused, 2=Minimal, 3=Hidden (cycle with F2).
-HudPreset=0
-# Minimap zoom level: 0=Cruising, 1=Regional (520m), 2=Full-Map Tactical (cycle with 0).
-MinimapZoomStep=0
 NearbyRadiusMeters=480
 RouteCorridorMeters=280
 WarehouseAlertMeters=240
 GatewayAlertMeters=260
+# Radius around the truck scanned for packed + loose/overpacked cargo units.
+OverpackRadiusMeters=26
 
-HotkeyToggleMinimap=119
-HotkeyToggleStatus=120
-HotkeyToggleQuest=121
-HotkeyToggleNearby=122
-HotkeyToggleBoard=123
-HotkeyBoardPrevTab=219
-HotkeyBoardNextTab=221
-HotkeyCyclePreset=113
-HotkeyCycleZoom=48
-HotkeyCycleCorner=45
-HotkeyReload=118
-HotkeyZoomIn=187
-HotkeyZoomOut=189
-HotkeyDump=117
-HotkeyCapture=116
-HotkeyToggleRotate=115
-HotkeyToggleHud=114
-
-# Wait this long after the active vehicle resolves before loading the map
-# texture. Loading during the loading-screen -> gameplay transition crashed
-# the game in testing; 5000 ms is the verified-safe default.
-DataDelayMs=5000
-
-# Diagnostic: save the backbuffer (game + overlay) to VXNQRQoL-capture.png.
-# Off by default; F5 also triggers a capture.
-CaptureOnStart=0
-
-# Experimental, off by default. While the hold key is down, send the game's
-# own QuickWinch scan code every interval. The game selects the point at its
-# crosshair; this is not an independent mouse-ray target picker.
-# X = 88, QuickWinch scan code for F = 33 (0x21).
+# === Automation & Assist ===
+# Optional read-only XInput gamepad chords while holding LB (D-Pad Up/Down/Left/Right, Back).
+GamepadChordsEnabled=1
+# Experimental, off by default. While hold key is down, pulses QuickWinch scan code on cooldown.
+# X = 88, QuickWinch DirectInput scan code for F = 33 (0x21).
 WinchAssistEnabled=0
 WinchAssistHoldKey=88
 WinchQuickScan=33
 WinchAssistIntervalMs=700
 
-# Calibration if the map image is offset or the arrow is rotated.
+# === Hotkeys ===
+# F1 opens the Dispatch Board directly to the Settings tab (no Steam screenshot conflict).
+HotkeyToggleSettings=112
+# Note: F12 (123) is also Steam's default screenshot key; rebind here or in Settings (F1) if desired.
+HotkeyToggleBoard=123
+HotkeyBoardPrevTab=219
+HotkeyBoardNextTab=221
+HotkeyCyclePreset=113
+HotkeyDrawerPeek=36
+# Pressed with Alt (Alt+B) to bundle a suggested Repair-Bridge-First quest.
+HotkeyBundleBridge=66
+HotkeyToggleMinimap=119
+HotkeyCycleZoom=48
+HotkeyZoomIn=187
+HotkeyZoomOut=189
+HotkeyToggleRotate=115
+HotkeyCycleCorner=45
+HotkeyToggleHud=114
+HotkeyToggleStatus=120
+HotkeyToggleQuest=121
+HotkeyToggleNearby=122
+HotkeyReload=118
+HotkeyDump=117
+HotkeyCapture=116
+
+# === Calibration & Debug ===
+MirrorMapX=1
+# Save waypoints are stored in small units; 100 maps them to meters.
+WaypointScale=100
+# Calibration if the map image is offset or the player arrow is rotated.
 MapOffsetX=0
 MapOffsetZ=0
 HeadingOffsetDeg=0
-
+# Wait this long after the active vehicle resolves before loading the map texture (5000 ms verified safe).
+DataDelayMs=5000
 LogPointers=1
+# Diagnostic: save backbuffer (game + overlay) to VXNQRQoL-capture.png on startup.
+CaptureOnStart=0
