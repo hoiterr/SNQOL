@@ -429,15 +429,21 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     CarriedSpan packedSpans[kMaxCargoSpans];
     const size_t packedSpanCount = CollectCarriedSpans(save, strings, packedSpans);
 
-    const int bedCap = tj.truckCapacitySlots > 0
-                           ? tj.truckCapacitySlots
-                           : (save.truckCargoCapacity > 0
-                                  ? save.truckCargoCapacity
-                                  : (tj.capacitySlots > 0 && !tj.trailerAttached ? tj.capacitySlots
-                                                                                 : 2));
+    const bool trlOnlyTractor =
+        (save.cargoCapacityValid && tj.truckCapacitySlots == 0 && save.truckCargoCapacity == 0 &&
+         (tj.trailerCapacitySlots > 0 || save.trailerCargoCapacity > 0));
+    const int bedCap = trlOnlyTractor
+                           ? 0
+                           : (tj.truckCapacitySlots > 0
+                                  ? tj.truckCapacitySlots
+                                  : (save.truckCargoCapacity > 0
+                                         ? save.truckCargoCapacity
+                                         : (tj.capacitySlots > 0 && !tj.trailerAttached
+                                                ? tj.capacitySlots
+                                                : 2)));
     const int trlCap =
         tj.trailerCapacitySlots > 0 ? tj.trailerCapacitySlots : save.trailerCargoCapacity;
-    const int shownBed = std::clamp(bedCap, 1, 4);
+    const int shownBed = trlOnlyTractor ? 0 : std::clamp(bedCap, 1, 4);
     const int shownTrl = std::clamp(trlCap, 0, 6);
 
     const float slotW = 28.0f * uiScale;
@@ -570,9 +576,11 @@ void DrawRigCargoBay(ImDrawList* dl, const SaveState& save, const Config& cfg,
     const StackRackAssignment rackAssign =
         AssignSpansToRacksStack(packedSpans, packedSpanCount, shownBed, shownTrl);
 
-    lx = DrawSlotRack(dl, shownBed, lx, midY, slotW, slotH, slotGap, bayAlpha, loadPulseActive,
-                      loadPulseT, packedSpans, rackAssign.bedIndices, rackAssign.bedCount, atlasTex,
-                      ctx);
+    if (shownBed > 0) {
+        lx = DrawSlotRack(dl, shownBed, lx, midY, slotW, slotH, slotGap, bayAlpha, loadPulseActive,
+                          loadPulseT, packedSpans, rackAssign.bedIndices, rackAssign.bedCount,
+                          atlasTex, ctx);
+    }
     if (shownTrl > 0) {
         dl->AddLine(ImVec2(lx, midY), ImVec2(lx + 7.0f * uiScale, midY),
                     ScaleAlpha(theme.textMuted, bayAlpha), 2.0f);

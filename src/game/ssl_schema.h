@@ -5,6 +5,8 @@
 
 #include "types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -172,6 +174,8 @@ inline constexpr SslFieldSpec kGameSessionObjectiveTruckResolver{
 inline constexpr SslFieldSpec kGameSessionTrailerStatCtrl{"GameSession", "trailerStatController",
                                                           nullptr, 37};
 inline constexpr SslFieldSpec kGameSessionHudMngr{"GameSession", "hudMngr", "hudStateManager", 48};
+inline constexpr SslFieldSpec kGameSessionCinematicMngr{"GameSession", "cinematicMngr", nullptr,
+                                                        49};
 inline constexpr SslFieldSpec kGameSessionGameStateMgr{"GameSession", "gameStateManager", nullptr,
                                                        53};
 inline constexpr SslFieldSpec kGameSessionNetEntityMgr{"GameSession", "netEntityManager", nullptr,
@@ -180,6 +184,26 @@ inline constexpr SslFieldSpec kGameSessionLoadingCargoMgr{"GameSession", "loadin
                                                           nullptr, 65};
 inline constexpr SslFieldSpec kGameSessionTruckCollisionCtrl{
     "GameSession", "truckCollisionController", nullptr, 69};
+inline constexpr SslFieldSpec kGameSessionLevelLoadMgr{"GameSession", "levelLoadManager", nullptr,
+                                                       77};
+inline constexpr SslFieldSpec kGameSessionLevelInitReady{
+    "GameSession", "isGameSessionLevelInitReady", nullptr, 81};
+inline constexpr SslFieldSpec kGameSessionMapTransition{
+    "GameSession", "isMapTransitionInProgress", nullptr, 86};
+
+// MrLevelLoadManager (31 fields) & MrCinematicManager (31 fields)
+inline constexpr SslFieldSpec kLevelLoadMgrLoadingScreen{"MrLevelLoadManager", "loadingScreen",
+                                                         nullptr, 17};
+inline constexpr SslFieldSpec kLevelLoadMgrStopTask{"MrLevelLoadManager", "stopLoadingScreenTask",
+                                                    nullptr, 19};
+inline constexpr SslFieldSpec kLevelLoadMgrIsInProcess{"MrLevelLoadManager", "isInProcess", nullptr,
+                                                       21};
+inline constexpr SslFieldSpec kLevelLoadMgrMainMenuReq{"MrLevelLoadManager", "isMainMenuRequested",
+                                                       nullptr, 24};
+inline constexpr SslFieldSpec kLevelLoadMgrMainMenuLoaded{"MrLevelLoadManager", "isMainMenuLoaded",
+                                                          nullptr, 25};
+inline constexpr SslFieldSpec kCinematicMgrIsInProcess{"MrCinematicManager", "isInProcess", nullptr,
+                                                       11};
 
 // HudStateManagerMr (5 fields)
 inline constexpr SslFieldSpec kHudStateMgrCurrentState{"HudStateManagerMr", "currentState", nullptr,
@@ -218,6 +242,7 @@ inline constexpr SslFieldSpec kHudCargoViewTruckHasSlots{"HudCargoSlotsUiView", 
                                                          nullptr, 6};
 inline constexpr SslFieldSpec kCargoSlotPoolTaken{"CargoSlotPool", "takenObjects", nullptr, 4};
 inline constexpr SslFieldSpec kCargoSlotViewWidth{"CargoSlotView", "cargoWidth", nullptr, 1};
+inline constexpr SslFieldSpec kCargoSlotViewShift{"CargoSlotView", "cargoShift", nullptr, 2};
 inline constexpr SslFieldSpec kCargoSlotViewIconHolder{"CargoSlotView", "iconHolder", nullptr, 4};
 inline constexpr SslFieldSpec kImageHolderImageName{"UiModOrLegacyImageHolder", "imageName",
                                                     nullptr, 1};
@@ -240,6 +265,20 @@ inline constexpr SslFieldSpec kTruckInfoPanelValMin{"TruckInfoPanelValueViewData
 inline constexpr SslFieldSpec kTruckInfoPanelValMax{"TruckInfoPanelValueViewData", "max", nullptr,
                                                     2};
 
+// DamageBarController (8) / DamageProgressBarData (2) / HudTruckStateIndicationController (10)
+inline constexpr SslFieldSpec kDamageBarCtrlIsEnabled{"DamageBarController", "isEnabled", nullptr,
+                                                      0};
+inline constexpr SslFieldSpec kDamageBarCtrlData{"DamageBarController", "damageData", nullptr, 5};
+inline constexpr SslFieldSpec kDamageProgCurrent{"DamageProgressBarData", "currentDamage", nullptr,
+                                                 0};
+inline constexpr SslFieldSpec kDamageProgMax{"DamageProgressBarData", "maxDamage", nullptr, 1};
+inline constexpr SslFieldSpec kHudTruckStateCtrlView{"HudTruckStateIndicationController", "view",
+                                                     nullptr, 7};
+inline constexpr SslFieldSpec kHudTruckStateViewDmgVisible{
+    "HudTruckStateIndicationUiView", "isDamageMarkersVisible", nullptr, 16};
+inline constexpr SslFieldSpec kHudTruckStateViewWarnings{"HudTruckStateIndicationUiView",
+                                                         "warningMarkers", nullptr, 22};
+
 // TrucksManager (24 fields)
 inline constexpr SslFieldSpec kTrucksMgrCurTruck{"TrucksManager", "curTruck", nullptr, 9};
 inline constexpr SslFieldSpec kTrucksMgrInputCtrl{"TrucksManager", "truckInputController", nullptr,
@@ -260,6 +299,14 @@ inline constexpr SslFieldSpec kTruckInputCtrlCachedState{"TruckInputController",
                                                          "cachedTruckInputState", nullptr, 71};
 inline constexpr SslFieldSpec kTruckInputCtrlIsEngineWorking{"TruckInputController",
                                                              "isEngineWorking", nullptr, 73};
+inline constexpr SslFieldSpec kTruckInputCtrlIsDriving{"TruckInputController", "isDriving", nullptr,
+                                                       74};
+inline constexpr SslFieldSpec kTruckInputCtrlIsMoving{"TruckInputController", "isMoving", nullptr,
+                                                      77};
+inline constexpr SslFieldSpec kTruckInputCtrlCustomAddonMode{
+    "TruckInputController", "isCustomAddonControlMode", nullptr, 100};
+inline constexpr SslFieldSpec kTruckInputCtrlFastAddonMode{
+    "TruckInputController", "isFastAddonControlMode", nullptr, 101};
 
 // TruckInputState (7 fields)
 inline constexpr SslFieldSpec kTruckInputStateHandBrake{"TruckInputState", "handBrake", nullptr, 3};
@@ -396,11 +443,141 @@ inline constexpr SslFieldSpec kObjStatusCurrentLevel{"ObjectiveStatusStorage", "
 }  // namespace SslFields
 
 // Pure decision helper determining whether the driving HUD should auto-hide while the player is
-// viewing the map, pause menu, garage, shop, cinematic, or photo mode.
+// viewing the map, pause menu, garage, shop, cinematic, loading screen, or photo mode.
 // Fail-safe invariant: returns false whenever cfg.autoHideInMenus is disabled OR gs.uiStateKnown
 // is false (i.e. game UI memory could not be verified), so the HUD never silently vanishes.
 inline bool ShouldAutoHideHud(const Config& cfg, const GameState& gs) noexcept {
     if (!cfg.autoHideInMenus) return false;
     if (!gs.uiStateKnown) return false;
-    return gs.inMapScreen || gs.inMenuOrGarage || gs.inPhotoMode || !gs.hudVisibleInGame;
+    return gs.inMapScreen || gs.inMenuOrGarage || gs.inPhotoMode || gs.inLoadingScreen ||
+           !gs.hudVisibleInGame;
+}
+
+// Pure normalizer for TruckInfoPanelValueViewData (value / min / max).
+// Strictly rejects uninitialized structs (e.g. val=0, min=0, max=0) by returning -1.0f
+// so an unpopulated UI view never triggers false "0% integrity / critical repair" advisories.
+inline float NormalizeTruckIntegrity(float val, float minV, float maxV, bool hasVal, bool hasMin,
+                                     bool hasMax) noexcept {
+    if (!hasVal || !std::isfinite(val)) return -1.0f;
+    if (hasMin && hasMax && std::isfinite(minV) && std::isfinite(maxV) && maxV > minV + 1e-4f) {
+        return std::clamp((val - minV) / (maxV - minV), 0.0f, 1.0f);
+    }
+    if (!hasMin && hasMax && std::isfinite(maxV) && maxV > 1e-4f) {
+        return std::clamp(val / maxV, 0.0f, 1.0f);
+    }
+    return -1.0f;
+}
+
+struct HudCargoSlotSplit {
+    int truckSlots = 0;
+    int trailerSlots = 0;
+};
+
+// Pure helper splitting HudCargoSlotsUiView's combined CargoSlotView list into truck bed slots
+// vs attached trailer slots using live UI flags, pool separation, cargoShift resets, cached solo
+// truck bed capacity, and optional trailer slot hints.
+inline HudCargoSlotSplit SplitHudCargoSlotCapacity(const std::vector<int>& slotUnits,
+                                                   const std::vector<int>& cargoShifts,
+                                                   const std::vector<bool>& inTruckSlotsArr,
+                                                   bool truckHasSlots, bool trailerHasSlots,
+                                                   int cachedSoloBedCap = 0,
+                                                   int trailerHintSlots = 0) noexcept {
+    HudCargoSlotSplit out;
+    const size_t n = slotUnits.size();
+    int total = 0;
+    int arrSum = 0;
+    int poolOnlySum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int u = std::max(1, slotUnits[i]);
+        total += u;
+        if (i < inTruckSlotsArr.size() && inTruckSlotsArr[i]) arrSum += u;
+        else poolOnlySum += u;
+    }
+    if (total <= 0) return out;
+
+    // 1. Trailer-only (tractor with saddle + semitrailer, zero bed slots on truck)
+    if (trailerHasSlots && !truckHasSlots) {
+        out.truckSlots = 0;
+        out.trailerSlots = total;
+        return out;
+    }
+
+    // 2. Truck-only (no trailer slots active)
+    if (!trailerHasSlots) {
+        if (arrSum > 0 && poolOnlySum > 0) {
+            out.truckSlots = arrSum;
+            out.trailerSlots = poolOnlySum;
+        } else {
+            out.truckSlots = total;
+            out.trailerSlots = 0;
+        }
+        return out;
+    }
+
+    // 3. Both truck bed and trailer have slots active
+    if (arrSum > 0 && poolOnlySum > 0) {
+        out.truckSlots = arrSum;
+        out.trailerSlots = poolOnlySum;
+        return out;
+    }
+
+    // 3a. Structural split if CargoSlotView.cargoShift resets between bed and trailer
+    if (cargoShifts.size() == n && n >= 2) {
+        int prefix = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int u = std::max(1, slotUnits[i]);
+            if (i > 0 && cargoShifts[i] >= 0 && cargoShifts[i - 1] >= 0 &&
+                cargoShifts[i] <= cargoShifts[i - 1]) {
+                out.truckSlots = prefix;
+                out.trailerSlots = total - prefix;
+                return out;
+            }
+            prefix += u;
+        }
+    }
+
+    // 3b. Live-observed solo bed capacity for this truck before trailer hitch
+    if (cachedSoloBedCap > 0 && cachedSoloBedCap < total) {
+        out.truckSlots = cachedSoloBedCap;
+        out.trailerSlots = total - cachedSoloBedCap;
+        return out;
+    }
+
+    // 3c. Known trailer slot count hint (e.g. trailer_flatbed_2 -> 2)
+    if (trailerHintSlots > 0 && trailerHintSlots < total) {
+        out.trailerSlots = trailerHintSlots;
+        out.truckSlots = total - trailerHintSlots;
+        return out;
+    }
+
+    // Safe fallback: preserve exact total rig capacity without guessing an unverified split
+    out.truckSlots = total;
+    out.trailerSlots = 0;
+    return out;
+}
+
+// Extracts an explicit slot count hint from standard SnowRunner cargo trailer IDs
+// (e.g. "trailer_flatbed_2" -> 2, "semitrailer_flatbed_5" -> 5, "trailer_ramped_flatbed_4" -> 4).
+// Returns 0 for non-cargo / fuel / service / log / custom trailers.
+inline int InferTrailerSlotsFromName(std::string_view trailerName) noexcept {
+    if (trailerName.empty()) return 0;
+    auto hasSub = [&](std::string_view s) { return trailerName.find(s) != std::string_view::npos; };
+    if (hasSub("fuel") || hasSub("repair") || hasSub("service") || hasSub("maintenance") ||
+        hasSub("scout") || hasSub("log") || hasSub("generator") || hasSub("radar") ||
+        hasSub("water")) {
+        return 0;
+    }
+    if (!hasSub("flatbed") && !hasSub("sideboard") && !hasSub("cargo") && !hasSub("heavy") &&
+        !hasSub("lowboy") && !hasSub("stepdeck") && !hasSub("superheavy")) {
+        return 0;
+    }
+    const size_t us = trailerName.rfind('_');
+    if (us == std::string_view::npos || us + 1 >= trailerName.size()) return 0;
+    int val = 0;
+    for (size_t i = us + 1; i < trailerName.size(); ++i) {
+        const char ch = trailerName[i];
+        if (ch < '0' || ch > '9') return 0;
+        val = val * 10 + (ch - '0');
+    }
+    return (val >= 1 && val <= 8) ? val : 0;
 }

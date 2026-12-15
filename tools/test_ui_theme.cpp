@@ -643,8 +643,8 @@ void TestFitTextCache() {
 
     // Pre-built strings <= 64 bytes must incur ZERO heap allocations even on cache misses & evictions
     std::vector<std::string> stressStrings;
-    stressStrings.reserve(600);
-    for (int i = 0; i < 600; ++i) {
+    stressStrings.reserve(2000);
+    for (int i = 0; i < 2000; ++i) {
         stressStrings.push_back("Stress #" + std::to_string(i) + " · Mission Cargo Leg");
     }
     g_allocCount.store(0, std::memory_order_relaxed);

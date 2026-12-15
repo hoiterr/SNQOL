@@ -368,15 +368,84 @@ void TestShouldAutoHideHudMatrix() {
     // Game HUD disabled (cutscene / hidden UI) -> hide
     gs.hudVisibleInGame = false;
     assert(ShouldAutoHideHud(cfg, gs));
+    gs.hudVisibleInGame = true;
+
+    // Loading screen / map transition -> hide
+    gs.inLoadingScreen = true;
+    assert(ShouldAutoHideHud(cfg, gs));
+    gs.inLoadingScreen = false;
 
     // User disabled autoHideInMenus -> always visible
     cfg.autoHideInMenus = false;
     gs.inMapScreen = true;
     gs.inMenuOrGarage = true;
     gs.inPhotoMode = true;
+    gs.inLoadingScreen = true;
     assert(!ShouldAutoHideHud(cfg, gs));
 
     std::cout << "[PASS] ShouldAutoHideHud fail-safe decision matrix\n";
+}
+
+void TestNormalizeTruckIntegrity() {
+    // Live PC probe case: uninitialized TruckInfoPanelValueViewData (val=0, min=0, max=0)
+    // MUST return < 0 (unknown), NEVER 0.0f (destroyed truck).
+    assert(NormalizeTruckIntegrity(0.0f, 0.0f, 0.0f, true, true, true) < 0.0f);
+    assert(NormalizeTruckIntegrity(0.5f, 0.0f, 0.0f, true, true, true) < 0.0f);
+    assert(NormalizeTruckIntegrity(0.0f, 10.0f, 10.0f, true, true, true) < 0.0f);
+    assert(NormalizeTruckIntegrity(0.0f, 0.0f, 100.0f, false, true, true) < 0.0f);
+
+    // Valid range normalization & clamping
+    const float n75 = NormalizeTruckIntegrity(75.0f, 0.0f, 100.0f, true, true, true);
+    assert(std::fabs(n75 - 0.75f) < 1e-4f);
+    const float n30 = NormalizeTruckIntegrity(50.0f, 20.0f, 120.0f, true, true, true);
+    assert(std::fabs(n30 - 0.30f) < 1e-4f);
+    const float nClampHi = NormalizeTruckIntegrity(150.0f, 0.0f, 100.0f, true, true, true);
+    assert(std::fabs(nClampHi - 1.0f) < 1e-4f);
+    const float nNoMin = NormalizeTruckIntegrity(40.0f, 0.0f, 80.0f, true, false, true);
+    assert(std::fabs(nNoMin - 0.50f) < 1e-4f);
+
+    std::cout << "[PASS] NormalizeTruckIntegrity zero-max guard & range normalization\n";
+}
+
+void TestSplitHudCargoSlotCapacity() {
+    // 1. Solo 2-slot truck (no trailer)
+    {
+        const auto sp = SplitHudCargoSlotCapacity({1, 1}, {0, 1}, {true, true}, true, false, 0, 0);
+        assert(sp.truckSlots == 2 && sp.trailerSlots == 0);
+    }
+    // 2. Tractor + 5-slot semitrailer (truckHasSlots=false, trailerHasSlots=true)
+    {
+        const auto sp = SplitHudCargoSlotCapacity({1, 1, 1, 1, 1}, {0, 1, 2, 3, 4},
+                                                  {true, true, true, true, true}, false, true, 0,
+                                                  0);
+        assert(sp.truckSlots == 0 && sp.trailerSlots == 5);
+    }
+    // 3. 2-slot truck + 2-slot trailer with cargoShift reset [0, 1, 0, 1]
+    {
+        const auto sp = SplitHudCargoSlotCapacity({1, 1, 1, 1}, {0, 1, 0, 1},
+                                                  {true, true, true, true}, true, true, 0, 0);
+        assert(sp.truckSlots == 2 && sp.trailerSlots == 2);
+    }
+    // 4. Live session case: 2-slot derry_savior + 2-slot trailer with monotonic shifts + cached solo cap
+    {
+        const auto sp = SplitHudCargoSlotCapacity({1, 1, 1, 1}, {0, 1, 2, 3},
+                                                  {true, true, true, true}, true, true, 2, 0);
+        assert(sp.truckSlots == 2 && sp.trailerSlots == 2);
+    }
+    // 5. Trailer name hint fallback
+    {
+        assert(InferTrailerSlotsFromName("trailer_flatbed_2") == 2);
+        assert(InferTrailerSlotsFromName("semitrailer_flatbed_5") == 5);
+        assert(InferTrailerSlotsFromName("trailer_ramped_flatbed_4") == 4);
+        assert(InferTrailerSlotsFromName("trailer_fuel_2") == 0);
+        assert(InferTrailerSlotsFromName("trailer_log_carrier_medium") == 0);
+        const auto sp = SplitHudCargoSlotCapacity({1, 1, 1, 1}, {0, 1, 2, 3},
+                                                  {true, true, true, true}, true, true, 0,
+                                                  InferTrailerSlotsFromName("trailer_flatbed_2"));
+        assert(sp.truckSlots == 2 && sp.trailerSlots == 2);
+    }
+
+    std::cout << "[PASS] SplitHudCargoSlotCapacity & InferTrailerSlotsFromName\n";
 }
 
 }  // namespace
@@ -385,6 +454,8 @@ int main() {
     TestSslClassSchemaParsing();
     TestPe64AndMsvcRttiFallback();
     TestShouldAutoHideHudMatrix();
+    TestNormalizeTruckIntegrity();
+    TestSplitHudCargoSlotCapacity();
     std::cout << "ALL Phase 4A game resolver tests PASSED!\n";
     return 0;
 }

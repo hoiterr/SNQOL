@@ -104,3 +104,53 @@ BoardActionResult HandleBoardKeyAction(BoardNavState& nav, Config& cfg, BoardKey
 void DrawSettingsBoardTab(ImDrawList* dl, const ImVec2& bodyMin, const ImVec2& bodyMax,
                           Config& cfg, const BoardNavState& nav, const UiFonts& fonts,
                           float uiScale = 1.0f, ImTextureID atlasTex = 0);
+
+// Pure keyboard-only predicate deciding whether a Win32 key-down event should be swallowed
+// while the F1/F12 Dispatch Board is open so Esc/Arrows/Tab/Enter/1-6/F do not leak into
+// SnowRunner's own menus, camera, or QuickWinch. Never swallows key-up events (preventing
+// stuck game keys), mouse events, standalone modifiers, or Alt/Ctrl shortcuts (e.g. Alt+Tab).
+inline bool ShouldSwallowBoardKey(bool isKeyDown, int vk, bool boardOpen, int boardTab,
+                                  bool capturingHotkey, bool altHeld, bool ctrlHeld,
+                                  int hotkeyPrevTab = 0xDB, int hotkeyNextTab = 0xDD) noexcept {
+    if (!boardOpen || !isKeyDown) return false;
+    if (altHeld || ctrlHeld) return false;
+    // Never swallow standalone modifier or system keys
+    if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0xA0 || vk == 0xA1 || vk == 0xA2 ||
+        vk == 0xA3 || vk == 0xA4 || vk == 0xA5 || vk == 0x5B || vk == 0x5C) {
+        return false;
+    }
+    if (capturingHotkey) {
+        return vk == 0x1B || IsBindableHotkeyVk(vk);
+    }
+    if (vk == 0x1B /*VK_ESCAPE*/ || vk == 0x09 /*VK_TAB*/ || vk == 0x21 /*VK_PRIOR*/ ||
+        vk == 0x22 /*VK_NEXT*/ || vk == 0xBF /*'/'*/ || vk == 0x6F /*VK_DIVIDE*/ ||
+        (hotkeyPrevTab > 0 && vk == hotkeyPrevTab) || (hotkeyNextTab > 0 && vk == hotkeyNextTab)) {
+        return true;
+    }
+    if (boardTab == kBoardTabSettings) {
+        if (vk == 0x25 /*LEFT*/ || vk == 0x26 /*UP*/ || vk == 0x27 /*RIGHT*/ ||
+            vk == 0x28 /*DOWN*/ || vk == 0x0D /*RETURN*/ || vk == 0x08 /*BACK*/ ||
+            vk == 0x2E /*DELETE*/ || (vk >= '1' && vk <= '6')) {
+            return true;
+        }
+    } else if (boardTab == kBoardTabMissions) {
+        if (vk == 'F' || vk == 0x08 /*BACK*/) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Companion predicate for WM_CHAR / WM_SYSCHAR character messages while the board is open.
+inline bool ShouldSwallowBoardChar(uint32_t ch, bool boardOpen, int boardTab, bool capturingHotkey,
+                                   bool altHeld, bool ctrlHeld) noexcept {
+    if (!boardOpen || altHeld || ctrlHeld) return false;
+    if (capturingHotkey) return true;
+    if (ch == 0x1B || ch == 0x09 || ch == '[' || ch == ']' || ch == '/') return true;
+    if (boardTab == kBoardTabSettings) {
+        if (ch == 0x0D || ch == 0x08 || (ch >= '1' && ch <= '6')) return true;
+    } else if (boardTab == kBoardTabMissions) {
+        if (ch == 'f' || ch == 'F' || ch == 0x08) return true;
+    }
+    return false;
+}

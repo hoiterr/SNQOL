@@ -4,6 +4,7 @@
 // stopped_drawer,dispatch_board,toasts}.cpp.
 #include "ui.h"
 #include "copilot_advisors.h"
+#include "game/ssl_schema.h"
 #include "ui/internal.h"
 
 #include <algorithm>
@@ -234,15 +235,13 @@ void DrawOverlay(const OverlayFrame& frame) {
     const bool showQuest = !presetHidden && cfg.hudPreset <= 1 && cfg.showQuestPanel;
     const bool showNearby = !presetHidden && cfg.hudPreset == 0 && cfg.showNearbyNeeds;
 
-    // Context-aware auto-hide in SnowRunner Map / Pause / Garage / Photo Mode / HUD-off screens.
-    const bool autoHiddenByGameUi =
-        cfg.autoHideInMenus && gs.uiStateKnown &&
-        (gs.inMapScreen || gs.inMenuOrGarage || gs.inPhotoMode || !gs.hudVisibleInGame);
+    // Context-aware auto-hide in SnowRunner Map / Pause / Garage / Loading / Photo Mode / HUD-off screens.
+    const bool autoHiddenByGameUi = ShouldAutoHideHud(cfg, gs);
     if (autoHiddenByGameUi && !cfg.showLogisticsBoard) {
         if (feedback) feedback->maxBoardPage = 0;
         state.board.wasOpen = false;
         state.board.openSpring.Snap(0.0f);
-        const bool allowFeedbackUi = !gs.inPhotoMode && gs.hudVisibleInGame;
+        const bool allowFeedbackUi = !gs.inPhotoMode && !gs.inLoadingScreen && gs.hudVisibleInGame;
         UpdateOrDrawToastOnly(dl, toast, cfg, fonts, effBlur, hudAtlasTex, ctx, state, dt,
                               allowFeedbackUi);
         if (allowFeedbackUi) {

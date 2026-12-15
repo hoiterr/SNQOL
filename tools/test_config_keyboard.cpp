@@ -679,6 +679,41 @@ void TestGamepadChordTracker() {
     poller.Shutdown();
 }
 
+void TestBoardKeySwallowPredicates() {
+    // Board closed: never swallow
+    CHECK(!ShouldSwallowBoardKey(true, 0x1B, false, kBoardTabSettings, false, false, false));
+    CHECK(!ShouldSwallowBoardChar(0x1B, false, kBoardTabSettings, false, false, false));
+
+    // Key-up must never be swallowed (prevents stuck keys in SnowRunner)
+    CHECK(!ShouldSwallowBoardKey(false, 0x1B, true, kBoardTabSettings, false, false, false));
+    CHECK(!ShouldSwallowBoardKey(false, 'F', true, kBoardTabMissions, false, false, false));
+
+    // Alt/Ctrl combos (Alt+Tab, Alt+F4, Ctrl+C) & standalone modifiers always pass through
+    CHECK(!ShouldSwallowBoardKey(true, 0x09, true, kBoardTabSettings, false, true, false));
+    CHECK(!ShouldSwallowBoardKey(true, 0x73, true, kBoardTabSettings, true, true, false));
+    CHECK(!ShouldSwallowBoardKey(true, 0x10, true, kBoardTabSettings, true, false, false));
+    CHECK(!ShouldSwallowBoardKey(true, 0x12, true, kBoardTabSettings, true, false, false));
+
+    // Settings tab: swallow Esc/Arrows/Tab/Enter/Back/Del/1..6, pass WASD driving keys
+    CHECK(ShouldSwallowBoardKey(true, 0x1B, true, kBoardTabSettings, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x26, true, kBoardTabSettings, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x0D, true, kBoardTabSettings, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, '3', true, kBoardTabSettings, false, false, false));
+    CHECK(!ShouldSwallowBoardKey(true, 'W', true, kBoardTabSettings, false, false, false));
+    CHECK(ShouldSwallowBoardChar('3', true, kBoardTabSettings, false, false, false));
+    CHECK(!ShouldSwallowBoardChar('w', true, kBoardTabSettings, false, false, false));
+
+    // Missions tab: swallow 'F' filter key & Backspace, pass '1'
+    CHECK(ShouldSwallowBoardKey(true, 'F', true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardChar('f', true, kBoardTabMissions, false, false, false));
+    CHECK(!ShouldSwallowBoardKey(true, '1', true, kBoardTabMissions, false, false, false));
+
+    // Hotkey capture mode: swallow bindable keys (including 'W') and Esc
+    CHECK(ShouldSwallowBoardKey(true, 'W', true, kBoardTabSettings, true, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x1B, true, kBoardTabSettings, true, false, false));
+    CHECK(ShouldSwallowBoardChar('w', true, kBoardTabSettings, true, false, false));
+}
+
 }  // namespace
 
 int main() {
@@ -689,6 +724,7 @@ int main() {
     TestBoardKeyboardNavigation();
     TestSettingsOffscreenImGuiRender();
     TestGamepadChordTracker();
+    TestBoardKeySwallowPredicates();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d/%d checks failed.\n", g_failures, g_checks);

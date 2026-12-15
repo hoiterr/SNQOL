@@ -3,6 +3,7 @@
 #include "blur_dx11.h"
 #include "board_nav.h"
 #include "copilot_advisors.h"
+#include "game/ssl_schema.h"
 #include "gamepad_input.h"
 #include "ui.h"
 #include "ui_theme.h"
@@ -34,11 +35,84 @@ bool g_imguiReady = false;
 SafeVtableHook g_presentHook(/*autoUninstall=*/false);
 SafeVtableHook g_resizeBuffersHook(/*autoUninstall=*/false);
 std::atomic<bool> g_overlayActive{false};
+std::atomic<WNDPROC> g_origWndProc{nullptr};
+std::atomic<HWND> g_hookedWnd{nullptr};
+std::atomic<bool> g_swallowBoardOpen{false};
+std::atomic<bool> g_swallowCapturing{false};
+std::atomic<int> g_swallowBoardTab{0};
+std::atomic<int> g_swallowPrevTabVk{0xDB};
+std::atomic<int> g_swallowNextTabVk{0xDD};
 ThrottledErrorGuard g_presentErrorGuard(5.0);
 ThrottledErrorGuard g_drawErrorGuard(5.0);
 ThrottledErrorGuard g_resizeErrorGuard(5.0);
 std::mutex g_renderMutex;
 UiFonts g_fonts{};
+
+// Keyboard-only WndProc guard: swallows board-navigation key-down & char messages ONLY while
+// the F1/F12 Dispatch Board is open so Esc/Arrows/Tab/Enter/1-6/F do not leak into SnowRunner.
+// Mouse messages and WM_KEYUP always pass straight through untouched.
+LRESULT CALLBACK BoardKeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_overlayActive.load(std::memory_order_acquire) &&
+        g_swallowBoardOpen.load(std::memory_order_acquire)) {
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ShouldSwallowBoardKey(true, static_cast<int>(wParam), true,
+                                      g_swallowBoardTab.load(std::memory_order_relaxed),
+                                      g_swallowCapturing.load(std::memory_order_relaxed), altHeld,
+                                      ctrlHeld, g_swallowPrevTabVk.load(std::memory_order_relaxed),
+                                      g_swallowNextTabVk.load(std::memory_order_relaxed))) {
+                return 0;
+            }
+        } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ShouldSwallowBoardChar(static_cast<uint32_t>(wParam), true,
+                                       g_swallowBoardTab.load(std::memory_order_relaxed),
+                                       g_swallowCapturing.load(std::memory_order_relaxed), altHeld,
+                                       ctrlHeld)) {
+                return 0;
+            }
+        }
+    }
+    const WNDPROC orig = g_origWndProc.load(std::memory_order_acquire);
+    return orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
+                : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void UninstallBoardWndProcHook() {
+    g_swallowBoardOpen.store(false, std::memory_order_release);
+    g_swallowCapturing.store(false, std::memory_order_release);
+    const HWND hwnd = g_hookedWnd.load(std::memory_order_acquire);
+    const WNDPROC orig = g_origWndProc.load(std::memory_order_acquire);
+    if (hwnd && orig) {
+        if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
+            reinterpret_cast<LONG_PTR>(&BoardKeyWndProc)) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+            g_hookedWnd.store(nullptr, std::memory_order_release);
+            g_origWndProc.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
+void InstallBoardWndProcHook(HWND hwnd) {
+    if (!hwnd) return;
+    if (g_hookedWnd.load(std::memory_order_acquire) == hwnd &&
+        g_origWndProc.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    if (g_hookedWnd.load(std::memory_order_acquire) != nullptr) {
+        UninstallBoardWndProcHook();
+    }
+    const LONG_PTR prev =
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BoardKeyWndProc));
+    if (prev != 0 && prev != reinterpret_cast<LONG_PTR>(&BoardKeyWndProc)) {
+        g_origWndProc.store(reinterpret_cast<WNDPROC>(prev), std::memory_order_release);
+        g_hookedWnd.store(hwnd, std::memory_order_release);
+        Log("overlay: installed keyboard-only board WndProc guard on hwnd=%p",
+            reinterpret_cast<void*>(hwnd));
+    }
+}
 
 bool Win32PageProtect(void* addr, size_t size, bool makeWritable, uintptr_t& stateToken) {
     if (!addr || size == 0) return false;
@@ -154,8 +228,23 @@ bool AltPressed(int vk) {
     return pressed;
 }
 
+void SyncBoardKeySwallowState(bool focused) {
+    g_swallowBoardTab.store(g_config.boardTab, std::memory_order_relaxed);
+    g_swallowPrevTabVk.store(g_config.hotkeyBoardPrevTab, std::memory_order_relaxed);
+    g_swallowNextTabVk.store(g_config.hotkeyBoardNextTab, std::memory_order_relaxed);
+    g_swallowCapturing.store(
+        focused && g_config.showLogisticsBoard && g_boardNav.settings.capturingHotkey,
+        std::memory_order_relaxed);
+    g_swallowBoardOpen.store(focused && g_config.showLogisticsBoard, std::memory_order_release);
+}
+
 void HandleHotkeys() {
-    if (!GameFocused()) {
+    const bool focused = GameFocused();
+    struct SwallowSyncGuard {
+        bool focused;
+        ~SwallowSyncGuard() { SyncBoardKeySwallowState(focused); }
+    } syncGuard{focused};
+    if (!focused) {
         std::fill(std::begin(g_keyDown), std::end(g_keyDown), false);
         std::fill(std::begin(g_altKeyDown), std::end(g_altKeyDown), false);
         return;
@@ -732,8 +821,9 @@ void DrawFrame() {
         levelShared.reset();
     }
     const LevelData* level = levelShared.get();
-    if (g_config.captureOnStart && stable && gs.valid && level && level->loaded &&
-        !gs.levelId.empty() && gs.levelId != g_lastCapturedLevel) {
+    if (g_config.captureOnStart && stable && gs.valid && !gs.inLoadingScreen &&
+        !ShouldAutoHideHud(g_config, gs) && level && level->loaded && !gs.levelId.empty() &&
+        gs.levelId != g_lastCapturedLevel) {
         g_capturePending = true;
         g_captureLevel = gs.levelId;
     }
@@ -911,6 +1001,7 @@ void CreateRenderTarget() {
 }
 
 void ShutdownImGui() {
+    UninstallBoardWndProcHook();
     g_logisticsQueue.Stop();
     g_xinputPoller.Shutdown();
     g_hudBlur.Shutdown();
@@ -1021,6 +1112,7 @@ void InitImGui() {
         g_fonts = {};
         return;
     }
+    InstallBoardWndProcHook(g_hwnd);
     g_imguiReady = true;
     Log("overlay: ImGui ready on hwnd=%p device=%p", reinterpret_cast<void*>(g_hwnd),
         reinterpret_cast<void*>(g_device));
@@ -1062,6 +1154,7 @@ bool EnsureDevice(IDXGISwapChain* swapchain) {
     } else {
         device->Release();
         if (hwnd != g_hwnd) {
+            UninstallBoardWndProcHook();
             if (g_imguiReady) {
                 ImGui_ImplWin32_Shutdown();
                 g_hwnd = hwnd;
@@ -1070,6 +1163,8 @@ bool EnsureDevice(IDXGISwapChain* swapchain) {
                     if (ImGui::GetCurrentContext() != nullptr) ImGui::DestroyContext();
                     g_imguiReady = false;
                     g_fonts = {};
+                } else {
+                    InstallBoardWndProcHook(g_hwnd);
                 }
             } else {
                 g_hwnd = hwnd;
@@ -1477,6 +1572,8 @@ void UninstallOverlay() {
 
 void AbandonOverlayHooksOnExit() {
     g_overlayActive.store(false, std::memory_order_release);
+    g_swallowBoardOpen.store(false, std::memory_order_release);
+    g_swallowCapturing.store(false, std::memory_order_release);
     g_presentHook.Abandon();
     g_resizeBuffersHook.Abandon();
 }

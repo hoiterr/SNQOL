@@ -296,11 +296,12 @@ struct GameState {
     std::string levelId;
     std::string error;
 
-    // Live game UI / menu state (for auto-hiding HUD over map/pause/garage/photo screens)
+    // Live game UI / menu state (for auto-hiding HUD over map/pause/garage/photo/loading screens)
     bool uiStateKnown = false;
     bool inMapScreen = false;      // combine::MINIMAP_NAVIGATION != nullptr
     bool inMenuOrGarage = false;   // HudStateManagerMr currentState != HudStateIngame or !isEnabled
     bool inPhotoMode = false;      // ConnectFsmStatePhotoMode active
+    bool inLoadingScreen = false;  // map transition / MrLevelLoadManager.isInProcess / !levelInitReady
     bool hudVisibleInGame = true;  // HudStateIngame[5] isEnabled
     std::string activeHudStateName;
 
