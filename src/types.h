@@ -124,6 +124,19 @@ struct Config {
     float mapOffsetX = 0.0f;
     float mapOffsetZ = 0.0f;
     float headingOffsetDeg = 0.0f;
+
+    // HUD v3 scaling, accessibility, context-awareness & keyboard/gamepad ergonomics
+    float hudScale = 1.0f;                 // user multiplier on top of resolution scale (0.70..1.75)
+    float hudMaxAspect = 2.39f;            // ultrawide safe-zone max aspect (0 = full monitor width)
+    int colorTheme = 0;                    // 0=Industrial Default, 1=Colorblind-Safe, 2=High-Contrast Snow
+    bool autoHideInMenus = true;           // auto-hide driving HUD in map/pause/garage/photo mode
+    int drawerTriggerMode = 0;             // 0=Handbrake/Smart Dwell, 1=Legacy Speed<3km/h, 2=Manual Peek
+    float bridgeFirstDetourMeters = 400.0f;  // min detour saved to surface Bridge-First advisor
+    bool showRouteHazards = true;          // show terrain hazard summary/markers along active route
+    bool gamepadChordsEnabled = true;      // optional XInput LB+D-Pad/Back/Start HUD chords
+    int hotkeyDrawerPeek = 0x24;           // VK_HOME: manual peek/toggle Stopped Dispatch Drawer
+    int hotkeyToggleSettings = 0x70;       // VK_F1: open Dispatch Board directly to Settings tab
+    int hotkeyBundleBridge = 'B';          // Alt+B: bundle suggested Repair-Bridge-First quest
 };
 
 struct ZoneCargo {
@@ -282,6 +295,26 @@ struct GameState {
     bool valid = false;
     std::string levelId;
     std::string error;
+
+    // Live game UI / menu state (for auto-hiding HUD over map/pause/garage/photo screens)
+    bool uiStateKnown = false;
+    bool inMapScreen = false;      // combine::MINIMAP_NAVIGATION != nullptr
+    bool inMenuOrGarage = false;   // HudStateManagerMr currentState != HudStateIngame or !isEnabled
+    bool inPhotoMode = false;      // ConnectFsmStatePhotoMode active
+    bool hudVisibleInGame = true;  // HudStateIngame[5] isEnabled
+    std::string activeHudStateName;
+
+    // Live truck driving & integrity telemetry (TruckState / TruckInputState / TruckInfoPanelViewData)
+    bool truckStateKnown = false;
+    bool handbrakeEngaged = false;  // TruckState[7] wasHandbrake
+    bool engineIgnited = true;      // TruckState[54] isEngineIgnited
+    bool awdEngaged = false;        // TruckState[9] wasAllWheelDrive
+    bool diffLockEngaged = false;   // TruckState[8] wasDifferentialLocked
+    bool isSubmerged = false;       // TruckState[0] isSubmerged
+    bool isSteaming = false;        // TruckState[23] isSteaming
+    bool isCraneMode = false;       // TruckInputState[5] isCraneMode
+    float truckIntegrity = -1.0f;   // 0..1 normalized health (<0 = unknown)
+    bool patchFallbackActive = false;  // true when RTTI/AOB fallback resolved pointers after exe update
 };
 
 // Pure, unit-testable fuel burn & remaining range estimator.
