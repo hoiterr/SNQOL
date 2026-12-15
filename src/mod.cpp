@@ -11,11 +11,10 @@ std::mutex g_saveMutex;
 std::shared_ptr<const SaveState> g_savePtr = std::make_shared<SaveState>();
 DataManager g_data;
 Config g_config;
+ConfigStore g_configStore;
 std::atomic<float> g_overpackRadiusMeters{26.0f};
 std::wstring g_modDir;
 std::atomic<bool> g_running{true};
-
-bool InstallOverlay();
 
 namespace {
 
@@ -206,6 +205,10 @@ uint64_t ComputeSaveFingerprint(const SaveState& s) {
 }
 
 void WorkerThread() {
+    ThrottledErrorGuard errorGuard(5.0);
+    auto logError = [](const std::string& msg) { Log("%s", msg.c_str()); };
+
+    try {
     std::string lastLevel;
     std::string lastTracked;
     std::string lastProgress;
@@ -236,7 +239,10 @@ void WorkerThread() {
         gs = g_game;
     }
 
-    while (g_running.load(std::memory_order_relaxed)) {
+    while (g_running.load(std::memory_order_acquire)) {
+        const bool iterOk = errorGuard.RunGuarded(
+            "WorkerThread",
+            [&]() {
         RefreshGame(gs);
 
         // Resolve live level BEFORE ReadLiveSave so gateway transitions immediately feed the
@@ -424,8 +430,15 @@ void WorkerThread() {
                 stampLevel.empty() ? "-" : stampLevel.c_str(),
                 saveLevel.empty() ? "-" : saveLevel.c_str(), gs.valid ? "valid" : "waiting");
         }
+            },
+            logError);
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(iterOk ? 40 : 250));
+    }
+    } catch (const std::exception& e) {
+        errorGuard.Report("WorkerThread(outer)", e.what() ? e.what() : "(null what)", logError);
+    } catch (...) {
+        errorGuard.Report("WorkerThread(outer)", "unknown non-std exception", logError);
     }
 }
 
@@ -433,37 +446,53 @@ std::mutex g_workerMutex;
 std::thread g_workerThread;
 
 DWORD WINAPI InitThread(LPVOID self) {
-    g_modDir = ModuleDir(static_cast<HMODULE>(self));
-    LogInit(g_modDir);
-    Log("=== VXNQR SnowRunner QoL ===");
-    Log("module dir: %s", Narrow(g_modDir).c_str());
+    try {
+        g_modDir = ModuleDir(static_cast<HMODULE>(self));
+        LogInit(g_modDir);
+        Log("=== VXNQR SnowRunner QoL ===");
+        Log("module dir: %s", Narrow(g_modDir).c_str());
 
-    g_config = LoadConfig(g_modDir);
-    g_overpackRadiusMeters.store(g_config.overpackRadiusMeters, std::memory_order_relaxed);
-    if (!g_data.Init(g_modDir)) {
-        Log("data: no dataset beside the mod; minimap disabled");
-    }
-
-    std::string hash;
-    const bool buildOk = InitGame(hash);
-    {
-        std::lock_guard<std::mutex> lock(g_gameMutex);
-        g_game.buildOk = buildOk;
-        g_game.hash = hash;
-        g_game.error = buildOk ? "" : "build hash mismatch";
-    }
-    Log("build: %s sha256=%s", buildOk ? "match" : "MISMATCH", hash.c_str());
-    if (!buildOk) g_config.showStatus = true;
-
-    if (!InstallOverlay()) {
-        Log("overlay: installation failed; the mod will not draw");
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_workerMutex);
-        if (g_running.load(std::memory_order_relaxed)) {
-            g_workerThread = std::thread(WorkerThread);
+        Config initialCfg = LoadConfig(g_modDir);
+        g_config = initialCfg;
+        ReplaceConfig(initialCfg);
+        if (!g_data.Init(g_modDir)) {
+            Log("data: no dataset beside the mod; minimap disabled");
         }
+
+        std::string hash;
+        const bool buildOk = InitGame(hash);
+        {
+            std::lock_guard<std::mutex> lock(g_gameMutex);
+            g_game.buildOk = buildOk;
+            g_game.hash = hash;
+            g_game.error = buildOk ? "" : "build hash mismatch";
+        }
+        Log("build: %s sha256=%s", buildOk ? "match" : "MISMATCH", hash.c_str());
+        if (!buildOk) {
+            g_config.showStatus = true;
+            UpdateConfig([](Config& cfg) { cfg.showStatus = true; });
+        }
+
+        if (!g_running.load(std::memory_order_acquire)) return 0;
+
+        if (!InstallOverlay()) {
+            Log("overlay: installation failed; the mod will not draw");
+        }
+        if (!g_running.load(std::memory_order_acquire)) {
+            UninstallOverlay();
+            return 0;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_workerMutex);
+            if (g_running.load(std::memory_order_acquire)) {
+                g_workerThread = std::thread(WorkerThread);
+            }
+        }
+    } catch (const std::exception& e) {
+        Log("[safety] InitThread exception: %s", e.what() ? e.what() : "(null what)");
+    } catch (...) {
+        Log("[safety] InitThread exception: unknown non-std exception");
     }
     return 0;
 }
@@ -476,16 +505,22 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         HANDLE thread = CreateThread(nullptr, 0, InitThread, instance, 0, nullptr);
         if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
-        g_running.store(false, std::memory_order_relaxed);
+        g_running.store(false, std::memory_order_release);
         if (reserved != nullptr) {
-            g_processExiting.store(true, std::memory_order_relaxed);
-        }
-        std::lock_guard<std::mutex> lock(g_workerMutex);
-        if (g_workerThread.joinable()) {
-            if (reserved == nullptr) g_workerThread.join();
-            else g_workerThread.detach();
-        }
-        if (reserved == nullptr) {
+            g_processExiting.store(true, std::memory_order_release);
+            AbandonOverlayHooksOnExit();
+            std::unique_lock<std::mutex> lock(g_workerMutex, std::try_to_lock);
+            if (lock.owns_lock() && g_workerThread.joinable()) {
+                g_workerThread.detach();
+            }
+        } else {
+            UninstallOverlay();
+            {
+                std::lock_guard<std::mutex> lock(g_workerMutex);
+                if (g_workerThread.joinable()) {
+                    g_workerThread.join();
+                }
+            }
             g_data.Shutdown();
         }
     }
