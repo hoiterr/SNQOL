@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "game.h"
 
+#include "game/sig_scan.h"
 #include "logistics.h"
 
 #include <algorithm>
@@ -28,6 +29,10 @@ constexpr uintptr_t kTruckControlRva = 0x2A93BF8;
 constexpr uintptr_t kTruckControlVtableRva = 0x2230400;
 constexpr uintptr_t kRigidBodyVtableRva = 0x23CC6A8;
 constexpr uintptr_t kTruckCargoesRva = 0x2A93B78;
+constexpr uintptr_t kTruckCargoesVtableRva = 0x2205540;
+constexpr uintptr_t kMinimapNavRva = 0x2A93BB0;
+constexpr uintptr_t kMinimapNavVtableRva = 0x22042B8;
+constexpr uintptr_t kSslStringPoolDefaultRva = 0x2B38E58;
 
 constexpr int kVehicleRigidBody = 0x5D0;
 constexpr int kVehicleAddon = 0x60;
@@ -48,8 +53,161 @@ constexpr int kAddonFuelMax = 0x5F0;
 // Bay was loaded. Its +0x6B8 holds the map points (393, 323), which matches
 // the dataset for that level.
 constexpr uintptr_t kGameLogicRva = 0x2A62730;
+constexpr uintptr_t kGameLogicVtableRva = 0x2228548;
 constexpr int kGameLogicLevelLen = 0x698;
 constexpr int kGameLogicLevelPtr = 0x6A0;
+
+const MemoryReadFn& GetWin32ReadFn() {
+    static const MemoryReadFn kFn = [](uintptr_t addr, void* dst, size_t len) -> bool {
+        if (!IsValidUserAddr(addr) || dst == nullptr || len == 0) return false;
+        SIZE_T got = 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len,
+                                 &got) == TRUE &&
+               got == len;
+    };
+    return kFn;
+}
+
+struct ActiveNativeAddrs {
+    bool exactBuild = false;
+    bool ready = false;
+    uintptr_t truckControlRva = 0;
+    uintptr_t truckControlVtableRva = 0;
+    uintptr_t rigidBodyVtableRva = 0;
+    uintptr_t gameLogicRva = 0;
+    uintptr_t gameLogicVtableRva = 0;
+    uintptr_t minimapNavRva = 0;
+    uintptr_t minimapNavVtableRva = 0;
+    uintptr_t truckCargoesRva = 0;
+    uintptr_t truckCargoesVtableRva = 0;
+    uintptr_t sslStringPoolRva = 0;
+};
+
+struct PatchFallbackRuntime {
+    std::mutex mu;
+    bool exactBuildMatch = false;
+    bool initCalled = false;
+    uintptr_t scannedBase = 0;
+    PeImageInfo pe;
+    PatchFallbackAddresses addrs;
+    std::chrono::steady_clock::time_point lastScan{};
+    bool loggedActivated = false;
+    bool loggedUnvalidated = false;
+};
+
+PatchFallbackRuntime g_patchRuntime;
+std::atomic<bool> g_exactBuildMatchAtomic{true};
+
+bool IsExactBuildMatch() {
+    return g_exactBuildMatchAtomic.load(std::memory_order_relaxed);
+}
+
+ActiveNativeAddrs GetActiveNativeAddrs() {
+    std::lock_guard<std::mutex> lock(g_patchRuntime.mu);
+    ActiveNativeAddrs out;
+    if (g_patchRuntime.exactBuildMatch || !g_patchRuntime.initCalled) {
+        out.exactBuild = true;
+        out.ready = true;
+        out.truckControlRva = kTruckControlRva;
+        out.truckControlVtableRva = kTruckControlVtableRva;
+        out.rigidBodyVtableRva = kRigidBodyVtableRva;
+        out.gameLogicRva = kGameLogicRva;
+        out.gameLogicVtableRva = kGameLogicVtableRva;
+        out.minimapNavRva = kMinimapNavRva;
+        out.minimapNavVtableRva = kMinimapNavVtableRva;
+        out.truckCargoesRva = kTruckCargoesRva;
+        out.truckCargoesVtableRva = kTruckCargoesVtableRva;
+        out.sslStringPoolRva = kSslStringPoolDefaultRva;
+        return out;
+    }
+    out.exactBuild = false;
+    out.ready = g_patchRuntime.addrs.validated;
+    if (!out.ready) return out;
+    out.truckControlRva = g_patchRuntime.addrs.truckControlSlotRva;
+    out.truckControlVtableRva = g_patchRuntime.addrs.truckControlVtableRva;
+    out.rigidBodyVtableRva = g_patchRuntime.addrs.rigidBodyVtableRva;
+    out.gameLogicRva = g_patchRuntime.addrs.gameLogicSlotRva;
+    out.gameLogicVtableRva = g_patchRuntime.addrs.gameLogicVtableRva;
+    out.minimapNavRva = g_patchRuntime.addrs.minimapNavSlotRva;
+    out.minimapNavVtableRva = g_patchRuntime.addrs.minimapNavVtableRva;
+    out.truckCargoesRva = g_patchRuntime.addrs.truckCargoesSlotRva;
+    out.truckCargoesVtableRva = g_patchRuntime.addrs.truckCargoesVtableRva;
+    out.sslStringPoolRva = g_patchRuntime.addrs.sslStringPoolSlotRva;
+    return out;
+}
+
+// Strict patch-resilient fallback resolver invoked only when SnowRunner.exe SHA-256 mismatches
+// build 26218478. Parses PE64 + MSVC x64 RTTI once, then scans .data throttled until
+// (TRUCK_CONTROL || GAME_LOGIC) && g_sslStringPool validate cleanly.
+bool TryResolvePatchFallback(uintptr_t base) {
+    if (base == 0) return false;
+    std::lock_guard<std::mutex> lock(g_patchRuntime.mu);
+    if (g_patchRuntime.exactBuildMatch) return true;
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool alreadyValid = g_patchRuntime.addrs.validated;
+    const bool missingOptionalSlots =
+        alreadyValid && (g_patchRuntime.addrs.truckControlSlotRva == 0 ||
+                         g_patchRuntime.addrs.gameLogicSlotRva == 0 ||
+                         g_patchRuntime.addrs.minimapNavSlotRva == 0);
+    if (alreadyValid && !missingOptionalSlots) return true;
+
+    const auto interval =
+        alreadyValid ? std::chrono::seconds(5) : std::chrono::seconds(3);
+    if (g_patchRuntime.scannedBase == base && g_patchRuntime.lastScan != std::chrono::steady_clock::time_point{} &&
+        (now - g_patchRuntime.lastScan) < interval) {
+        return alreadyValid;
+    }
+    g_patchRuntime.lastScan = now;
+
+    const MemoryReadFn& reader = GetWin32ReadFn();
+    if (g_patchRuntime.scannedBase != base) {
+        g_patchRuntime.scannedBase = base;
+        g_patchRuntime.pe = PeImageInfo{};
+        g_patchRuntime.addrs = PatchFallbackAddresses{};
+        g_patchRuntime.loggedActivated = false;
+        g_patchRuntime.loggedUnvalidated = false;
+        if (ParsePe64Sections(base, reader, g_patchRuntime.pe)) {
+            g_patchRuntime.addrs.peValid = true;
+            ScanRttiVtables(g_patchRuntime.pe, reader, g_patchRuntime.addrs);
+        } else {
+            g_patchRuntime.addrs.diagnostics.push_back(
+                "sig-scan: PE64 parse failed; staying on disk-save fallback");
+        }
+        for (const std::string& d : g_patchRuntime.addrs.diagnostics) {
+            Log("%s", d.c_str());
+        }
+        g_patchRuntime.addrs.diagnostics.clear();
+    }
+
+    if (g_patchRuntime.pe.valid && g_patchRuntime.addrs.rttiScanned) {
+        const size_t prevDiag = g_patchRuntime.addrs.diagnostics.size();
+        ScanDataSingletonsAndStringPool(g_patchRuntime.pe, reader, g_patchRuntime.addrs);
+        const bool nowValid = g_patchRuntime.addrs.validated;
+        if ((nowValid && !g_patchRuntime.loggedActivated) ||
+            (!nowValid && !g_patchRuntime.loggedUnvalidated)) {
+            for (size_t i = prevDiag; i < g_patchRuntime.addrs.diagnostics.size(); ++i) {
+                Log("%s", g_patchRuntime.addrs.diagnostics[i].c_str());
+            }
+            if (nowValid) {
+                g_patchRuntime.loggedActivated = true;
+                Log("sig-scan: patch fallback ACTIVE (TC=%d GL=%d pool=0x%llX)",
+                    g_patchRuntime.addrs.HasTruckControl() ? 1 : 0,
+                    g_patchRuntime.addrs.HasGameLogic() ? 1 : 0,
+                    static_cast<unsigned long long>(g_patchRuntime.addrs.sslStringPoolSlotRva));
+            } else {
+                g_patchRuntime.loggedUnvalidated = true;
+                Log("sig-scan: fallback not validated yet — degrading cleanly to disk-save fallback");
+            }
+        }
+        if (g_patchRuntime.addrs.diagnostics.size() > 16) {
+            g_patchRuntime.addrs.diagnostics.erase(
+                g_patchRuntime.addrs.diagnostics.begin(),
+                g_patchRuntime.addrs.diagnostics.end() - 16);
+        }
+    }
+    return g_patchRuntime.addrs.validated;
+}
 
 std::wstring ToWindowsPath(std::string p) {
     if (p.empty()) return {};
@@ -358,42 +516,102 @@ bool AddStage(const json& stage, ObjectiveState& o, std::set<std::string>& seen,
 bool InitGame(std::string& hashOut) {
     hashOut.clear();
     wchar_t path[MAX_PATH * 2]{};
-    if (GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path))) == 0) return false;
-    if (!Sha256File(path, hashOut)) return false;
-    return hashOut == kExpectedHash;
+    bool exactMatch = false;
+    if (GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path))) != 0 &&
+        Sha256File(path, hashOut)) {
+        exactMatch = (hashOut == kExpectedHash);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_patchRuntime.mu);
+        g_patchRuntime.initCalled = true;
+        g_patchRuntime.exactBuildMatch = exactMatch;
+    }
+    g_exactBuildMatchAtomic.store(exactMatch, std::memory_order_relaxed);
+    return exactMatch;
 }
 
 void RefreshGame(GameState& gs) {
     gs.initialized = true;
     gs.base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     gs.valid = false;
-    if (!gs.buildOk) {
+
+    auto clearTruckLiveState = [&]() {
+        gs.truckStateKnown = false;
+        gs.handbrakeEngaged = false;
+        gs.engineIgnited = true;
+        gs.awdEngaged = false;
+        gs.diffLockEngaged = false;
+        gs.isSubmerged = false;
+        gs.isSteaming = false;
+        gs.isCraneMode = false;
+        gs.truckIntegrity = -1.0f;
+    };
+
+    if (!IsExactBuildMatch()) {
+        const bool fallbackReady = TryResolvePatchFallback(gs.base);
+        gs.patchFallbackActive = fallbackReady;
+        gs.buildOk = fallbackReady;
+        if (!fallbackReady) {
+            gs.uiStateKnown = false;
+            gs.inMapScreen = false;
+            gs.inMenuOrGarage = false;
+            gs.inPhotoMode = false;
+            gs.hudVisibleInGame = true;
+            gs.activeHudStateName.clear();
+            clearTruckLiveState();
+            gs.error = "build hash mismatch";
+            return;
+        }
+    } else if (!gs.buildOk) {
         gs.error = "build hash mismatch";
         return;
     }
 
+    // Refresh live UI/menu state before any active-vehicle early return so HUD auto-hide
+    // responds immediately in map, pause menu, garage, shop, and photo mode (~12.5 Hz).
+    static thread_local auto s_lastUiPoll =
+        std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s_lastUiPoll >= std::chrono::milliseconds(80)) {
+        s_lastUiPoll = now;
+        ReadGameUiState(gs);
+    }
+
+    const ActiveNativeAddrs addrs = GetActiveNativeAddrs();
+    if (!addrs.ready || addrs.truckControlRva == 0 || addrs.truckControlVtableRva == 0 ||
+        addrs.rigidBodyVtableRva == 0) {
+        clearTruckLiveState();
+        gs.error = "TRUCK_CONTROL RVA unresolved";
+        return;
+    }
+
     uintptr_t tc = 0;
-    if (!ReadAt(gs.base + kTruckControlRva, tc) || tc == 0) {
+    if (!ReadAt(gs.base + addrs.truckControlRva, tc) || tc == 0) {
+        clearTruckLiveState();
         gs.error = "TRUCK_CONTROL not resolvable";
         return;
     }
     uintptr_t vt = 0;
-    if (!ReadAt(tc, vt) || vt != gs.base + kTruckControlVtableRva) {
+    if (!ReadAt(tc, vt) || vt != gs.base + addrs.truckControlVtableRva) {
+        clearTruckLiveState();
         gs.error = "TRUCK_CONTROL vtable mismatch";
         return;
     }
     uintptr_t veh = 0;
     if (!ReadAt(tc + 8, veh) || veh == 0) {
+        clearTruckLiveState();
         gs.error = "active vehicle not resolvable";
         return;
     }
     uintptr_t rb = 0;
     if (!ReadAt(veh + kVehicleRigidBody, rb) || rb == 0) {
+        clearTruckLiveState();
         gs.error = "rigid body not resolvable";
         return;
     }
     uintptr_t rbvt = 0;
-    if (!ReadAt(rb, rbvt) || rbvt != gs.base + kRigidBodyVtableRva) {
+    if (!ReadAt(rb, rbvt) || rbvt != gs.base + addrs.rigidBodyVtableRva) {
+        clearTruckLiveState();
         gs.error = "rigid body vtable mismatch";
         return;
     }
@@ -587,6 +805,14 @@ void RefreshGame(GameState& gs) {
         Log("game: TRUCK_CONTROL=%p vehicle=%p rigid=%p addon=%p", reinterpret_cast<void*>(tc),
             reinterpret_cast<void*>(veh), reinterpret_cast<void*>(rb),
             reinterpret_cast<void*>(addon));
+    }
+
+    // Refresh live truck driving & integrity telemetry at 10 Hz (or immediately on truck switch).
+    static thread_local auto s_lastTruckStatePoll =
+        std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    if (changed || (now - s_lastTruckStatePoll >= std::chrono::milliseconds(100))) {
+        s_lastTruckStatePoll = now;
+        ReadTruckLiveState(gs);
     }
 }
 
@@ -904,7 +1130,6 @@ namespace {
 // checked, cycle-guarded, and resilient to concurrent SSL VM mutations.
 // ============================================================================
 
-constexpr uintptr_t kSslStringPoolRva = 0x2B38E58;
 constexpr uint64_t kSslPtrMask = 0xFF00FFFFFFFFFFFFULL;
 
 constexpr uint8_t kSslTagVoid = 0x00;
@@ -923,10 +1148,6 @@ constexpr int kIngameMarkersProviderNumFields = 22;
 constexpr int kMrNetEntityManagerNumFields = 23;
 constexpr int kNetPhysicsEntityNumFields = 15;
 constexpr int kSpawnedCargoDataNumFields = 10;
-// GameSession[59] = netEntityManager (co-op only), [69] = truckCollisionController.
-constexpr int kGameSessionTruckCollisionCtrlField = 69;
-// TruckCollisionController[30] = levelSpawnedCargoById.
-constexpr int kTruckCollisionLevelCargoField = 30;
 
 bool IsUserPtr(uintptr_t p) {
     return p >= 0x100000ULL && p <= 0x7FFFFFFFFFFFULL && (p & 7ULL) == 0;
@@ -1625,6 +1846,10 @@ struct LiveSslCache {
     uintptr_t saveSystemObj = 0;
     uintptr_t trackedCtrlObj = 0;
     uintptr_t gameSessionObj = 0;
+    SslFieldCache fieldCache;
+    uintptr_t cachedTruckStatePtr = 0;
+    uintptr_t cachedTruckStateForTruck = 0;
+    uintptr_t cachedTruckStatsCtrlPtr = 0;
     std::chrono::steady_clock::time_point lastScan{};
     std::chrono::steady_clock::time_point lastSlowPoll{};
     int cachedSlowSlot = -1;
@@ -1638,31 +1863,55 @@ struct LiveSslCache {
 
 LiveSslCache g_sslCache;
 
+// Caller must hold g_sslCache.mu.
+int ResolveSslFieldIdx(uintptr_t classInfoPtr, const SslFieldSpec& spec) {
+    if (classInfoPtr == 0) return spec.fallbackIdx;
+    return g_sslCache.fieldCache.ResolveField(classInfoPtr, spec, GetWin32ReadFn());
+}
+
+bool MatchesExpectedNumFields(int32_t actual, int expected) {
+    if (IsExactBuildMatch()) return actual == expected;
+    const int minFields = std::max(1, expected - 4);
+    const int maxFields = std::min(SslClassLayout::kMaxFields, expected + 24);
+    return actual >= minFields && actual <= maxFields;
+}
+
+bool ReadNativeSslField(uintptr_t obj, size_t fieldsBaseOff, int fieldIdx, SslVal& out) {
+    if (!IsUserPtr(obj) || fieldIdx < 0 || fieldIdx >= SslClassLayout::kMaxFields) return false;
+    return ReadAt(obj + fieldsBaseOff + static_cast<size_t>(fieldIdx) * 8, out.raw);
+}
+
 bool ValidateSaveSystem(uintptr_t poolBase, uintptr_t obj, int& slotOut, uintptr_t& saveObjOut) {
     slotOut = 0;
     saveObjOut = 0;
     SslObjHeader h;
     if (!ReadSslObjHeader(poolBase, obj, h) || h.className != "SaveSystem" ||
-        h.numFields != kSaveSystemNumFields || h.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(h.numFields, kSaveSystemNumFields) || h.nativeSizeFn != 0) {
         return false;
     }
+    const int idxCheckInterval = ResolveSslFieldIdx(h.classInfo, SslFields::kSaveSystemCheckInterval);
+    const int idxCurSaveNum = ResolveSslFieldIdx(h.classInfo, SslFields::kSaveSystemCurrentSaveNum);
+    const int idxEmptySave = ResolveSslFieldIdx(h.classInfo, SslFields::kSaveSystemEmptySave);
+    const int idxSaves = ResolveSslFieldIdx(h.classInfo, SslFields::kSaveSystemSaves);
+
     float checkInterval = 0.0f;
-    if (!ReadFieldFloat(obj, 0, checkInterval) || checkInterval <= 0.0f || checkInterval > 1000.0f) {
+    if (!ReadFieldFloat(obj, idxCheckInterval, checkInterval) || checkInterval <= 0.0f ||
+        checkInterval > 1000.0f) {
         return false;
     }
     int curSlot = -1;
-    if (!ReadFieldInt(obj, 10, curSlot, -1) || curSlot < 0 || curSlot > 15) return false;
+    if (!ReadFieldInt(obj, idxCurSaveNum, curSlot, -1) || curSlot < 0 || curSlot > 15) return false;
 
     uintptr_t emptySave = 0;
-    if (!ReadFieldObj(obj, 28, emptySave)) return false;
+    if (!ReadFieldObj(obj, idxEmptySave, emptySave)) return false;
     SslObjHeader eh;
     if (!ReadSslObjHeader(poolBase, emptySave, eh) || eh.className != "SaveObject" ||
-        eh.numFields != kSaveObjectNumFields || eh.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(eh.numFields, kSaveObjectNumFields) || eh.nativeSizeFn != 0) {
         return false;
     }
 
     uintptr_t savesArr = 0;
-    if (!ReadFieldObj(obj, 6, savesArr)) return false;
+    if (!ReadFieldObj(obj, idxSaves, savesArr)) return false;
     std::vector<SslVal> saves;
     if (!ReadSslArray(poolBase, savesArr, saves, 16) || saves.empty()) return false;
     if (static_cast<size_t>(curSlot) >= saves.size()) return false;
@@ -1671,7 +1920,7 @@ bool ValidateSaveSystem(uintptr_t poolBase, uintptr_t obj, int& slotOut, uintptr
     const uintptr_t activeSave = saves[static_cast<size_t>(curSlot)].ptr();
     SslObjHeader ah;
     if (!ReadSslObjHeader(poolBase, activeSave, ah) || ah.className != "SaveObject" ||
-        ah.numFields != kSaveObjectNumFields || ah.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(ah.numFields, kSaveObjectNumFields) || ah.nativeSizeFn != 0) {
         return false;
     }
     slotOut = curSlot;
@@ -1684,24 +1933,32 @@ bool ValidateTrackedCtrl(uintptr_t poolBase, uintptr_t obj, uintptr_t& mngOut,
     mngOut = 0;
     SslObjHeader h;
     if (!ReadSslObjHeader(poolBase, obj, h) || h.className != "TrackedObjectivesController" ||
-        h.numFields != kTrackedCtrlNumFields || h.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(h.numFields, kTrackedCtrlNumFields) || h.nativeSizeFn != 0) {
         return false;
     }
+    const int idxEnabled = ResolveSslFieldIdx(h.classInfo, SslFields::kTrackedCtrlIsEnabled);
+    const int idxMng = ResolveSslFieldIdx(h.classInfo, SslFields::kTrackedCtrlMng);
+    const int idxTracked = ResolveSslFieldIdx(h.classInfo, SslFields::kTrackedCtrlTrackedObjective);
+
     bool enabled = false;
-    if (!ReadFieldBool(obj, 1, enabled, false) || (requireEnabled && !enabled)) return false;
+    if (!ReadFieldBool(obj, idxEnabled, enabled, false) || (requireEnabled && !enabled)) {
+        return false;
+    }
     uintptr_t mng = 0;
-    if (!ReadFieldObj(obj, 2, mng)) return false;
+    if (!ReadFieldObj(obj, idxMng, mng)) return false;
     SslObjHeader mh;
     if (!ReadSslObjHeader(poolBase, mng, mh) || mh.className != "ObjectiveStatusStorage" ||
-        mh.numFields != kObjStatusStorageNumFields || mh.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(mh.numFields, kObjStatusStorageNumFields) ||
+        mh.nativeSizeFn != 0) {
         return false;
     }
-    // Bi-directional pointer invariant: ObjectiveStatusStorage[49] (trackedObjectiveCtrl) == obj.
+    // Bi-directional pointer invariant: ObjectiveStatusStorage.trackedObjectiveCtrl == obj.
+    const int idxBackPtr = ResolveSslFieldIdx(mh.classInfo, SslFields::kObjStatusTrackedCtrl);
     uintptr_t backPtr = 0;
-    if (!ReadFieldObj(mng, 49, backPtr) || backPtr != obj) return false;
+    if (!ReadFieldObj(mng, idxBackPtr, backPtr) || backPtr != obj) return false;
 
     SslVal trk;
-    if (!ReadSslField(obj, 3, trk) ||
+    if (!ReadSslField(obj, idxTracked, trk) ||
         (trk.tag() != kSslTagString && trk.tag() != kSslTagVoid)) {
         return false;
     }
@@ -1714,37 +1971,48 @@ bool ValidateGameSession(uintptr_t poolBase, uintptr_t obj, uintptr_t expectedOb
     netMgrOut = 0;
     SslObjHeader h;
     if (!ReadSslObjHeader(poolBase, obj, h) || h.className != "GameSession" ||
-        h.numFields != kGameSessionNumFields || h.nativeSizeFn != 0) {
+        !MatchesExpectedNumFields(h.numFields, kGameSessionNumFields) || h.nativeSizeFn != 0) {
         return false;
     }
 
+    const int idxMarkers = ResolveSslFieldIdx(h.classInfo, SslFields::kGameSessionMarkersProvider);
+    const int idxLevelStates =
+        ResolveSslFieldIdx(h.classInfo, SslFields::kGameSessionLevelStatesCtrl);
+    const int idxTrucksMgr = ResolveSslFieldIdx(h.classInfo, SslFields::kGameSessionTrucksMgr);
+    const int idxNetEntityMgr =
+        ResolveSslFieldIdx(h.classInfo, SslFields::kGameSessionNetEntityMgr);
+
     if (expectedObjStorage != 0) {
         uintptr_t markersProv = 0;
-        if (ReadFieldObj(obj, 22, markersProv)) {
+        if (ReadFieldObj(obj, idxMarkers, markersProv)) {
             SslObjHeader mph;
             if (!ReadSslObjHeader(poolBase, markersProv, mph) ||
                 mph.className != "IngameMarkersProvider" ||
-                mph.numFields != kIngameMarkersProviderNumFields || mph.nativeSizeFn != 0) {
+                !MatchesExpectedNumFields(mph.numFields, kIngameMarkersProviderNumFields) ||
+                mph.nativeSizeFn != 0) {
                 return false;
             }
+            const int idxObjStorage =
+                ResolveSslFieldIdx(mph.classInfo, SslFields::kIngameMarkersObjStorage);
             uintptr_t provStorage = 0;
-            if (ReadFieldObj(markersProv, 10, provStorage) && provStorage != expectedObjStorage) {
+            if (ReadFieldObj(markersProv, idxObjStorage, provStorage) &&
+                provStorage != expectedObjStorage) {
                 return false;
             }
         }
     }
 
     // Reject data blobs that merely contain the GameSession class pointer. A live gameplay
-    // session always has LevelStatesController[8] and TrucksManager[19] objects.
+    // session always has LevelStatesController and TrucksManager objects.
     uintptr_t levelStates = 0;
-    if (!ReadFieldObj(obj, 8, levelStates)) return false;
+    if (!ReadFieldObj(obj, idxLevelStates, levelStates)) return false;
     SslObjHeader lsh;
     if (!ReadSslObjHeader(poolBase, levelStates, lsh) ||
         lsh.className != "LevelStatesController") {
         return false;
     }
     uintptr_t trucksMgr = 0;
-    if (!ReadFieldObj(obj, 19, trucksMgr)) return false;
+    if (!ReadFieldObj(obj, idxTrucksMgr, trucksMgr)) return false;
     SslObjHeader tmh;
     if (!ReadSslObjHeader(poolBase, trucksMgr, tmh) || tmh.className != "TrucksManager") {
         return false;
@@ -1753,13 +2021,16 @@ bool ValidateGameSession(uintptr_t poolBase, uintptr_t obj, uintptr_t expectedOb
     // MrNetEntityManager is a multiplayer-only manager; single-player sessions have no
     // such field. Treat it as optional: GameSession validity must not depend on it.
     uintptr_t netMgr = 0;
-    if (ReadFieldObj(obj, 59, netMgr)) {
+    if (ReadFieldObj(obj, idxNetEntityMgr, netMgr)) {
         SslObjHeader nmh;
         if (ReadSslObjHeader(poolBase, netMgr, nmh) &&
             nmh.className == "MrNetEntityManager" &&
-            nmh.numFields == kMrNetEntityManagerNumFields && nmh.nativeSizeFn == 0) {
+            MatchesExpectedNumFields(nmh.numFields, kMrNetEntityManagerNumFields) &&
+            nmh.nativeSizeFn == 0) {
+            const int idxLoadedCargo =
+                ResolveSslFieldIdx(nmh.classInfo, SslFields::kNetEntityMgrLoadedCargo);
             SslVal cargoDictVal;
-            if (ReadSslField(netMgr, 8, cargoDictVal) &&
+            if (ReadSslField(netMgr, idxLoadedCargo, cargoDictVal) &&
                 (cargoDictVal.tag() == kSslTagObject || cargoDictVal.tag() == kSslTagVoid)) {
                 netMgrOut = netMgr;
             }
@@ -2005,11 +2276,16 @@ bool ReadS3dStringAt(uintptr_t addr, std::string& out) {
     return ReadBytes(ptr, out.data(), len);
 }
 
-void ReadLiveCarriedCargos(uintptr_t base, uintptr_t poolBase, uintptr_t netMgr,
-                           const Vec3& truckPos, float overpackRadiusMeters, SaveState& out,
-                           CargoProbeStats* diag = nullptr) {
+void ReadLiveCarriedCargos(uintptr_t base, uintptr_t rigidBodyVtableRva, uintptr_t poolBase,
+                           uintptr_t netMgr, const Vec3& truckPos, float overpackRadiusMeters,
+                           SaveState& out, CargoProbeStats* diag = nullptr) {
+    SslObjHeader nmh;
+    const int idxLoadedCargo =
+        ReadSslObjHeader(poolBase, netMgr, nmh)
+            ? ResolveSslFieldIdx(nmh.classInfo, SslFields::kNetEntityMgrLoadedCargo)
+            : SslFields::kNetEntityMgrLoadedCargo.fallbackIdx;
     SslVal dictVal;
-    if (!ReadSslField(netMgr, 8, dictVal)) return;
+    if (!ReadSslField(netMgr, idxLoadedCargo, dictVal)) return;
     if (dictVal.tag() == kSslTagVoid || dictVal.ptr() == 0) {
         out.cargoTelemetryValid = true;
         if (diag) {
@@ -2038,7 +2314,8 @@ void ReadLiveCarriedCargos(uintptr_t base, uintptr_t poolBase, uintptr_t netMgr,
         diag->totalEntries = entries.size();
     }
 
-    const uintptr_t expectedRbVtable = base + kRigidBodyVtableRva;
+    const uintptr_t expectedRbVtable =
+        (rigidBodyVtableRva != 0) ? (base + rigidBodyVtableRva) : 0;
     const float maxHoriz = std::clamp(overpackRadiusMeters, 8.0f, 80.0f);
     const float maxPackedHoriz = std::max(maxHoriz, 38.0f);
     constexpr float kMaxVertMeters = 20.0f;
@@ -2287,30 +2564,42 @@ bool TryExtractSslVec3(uintptr_t poolBase, const SslVal& v, Vec3& posOut) {
 void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, SaveState& out,
                                   std::vector<std::string>* probeLines = nullptr) {
     if (gameSession == 0) return;
+    SslObjHeader gsh;
+    if (!ReadSslObjHeader(poolBase, gameSession, gsh) || gsh.nativeSizeFn != 0) return;
 
-    // GameSession[22] IngameMarkersProvider:
-    //   [14] currTrailer, [18] markers (dict -> IngameMarkerData),
-    //   [19] currStageIdx (int), [20] currObjId (string)
+    // GameSession.markersProvider -> IngameMarkersProvider:
+    //   currTrailer, markers (dict -> IngameMarkerData), currStageIdx (int), currObjId (string)
+    const int idxMarkersProv =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionMarkersProvider);
     uintptr_t markersProv = 0;
-    if (ReadFieldObj(gameSession, 22, markersProv)) {
+    if (ReadFieldObj(gameSession, idxMarkersProv, markersProv)) {
         SslObjHeader mph;
         if (ReadSslObjHeader(poolBase, markersProv, mph) &&
             mph.className == "IngameMarkersProvider" && mph.nativeSizeFn == 0) {
+            const int idxCurrTrailer =
+                ResolveSslFieldIdx(mph.classInfo, SslFields::kIngameMarkersCurrTrailer);
+            const int idxCurrStage =
+                ResolveSslFieldIdx(mph.classInfo, SslFields::kIngameMarkersCurrStageIdx);
+            const int idxCurrObj =
+                ResolveSslFieldIdx(mph.classInfo, SslFields::kIngameMarkersCurrObjId);
+            const int idxMarkersDict =
+                ResolveSslFieldIdx(mph.classInfo, SslFields::kIngameMarkersMarkers);
+
             uintptr_t currTrailerPtr = 0;
-            if (ReadFieldObj(markersProv, 14, currTrailerPtr)) {
+            if (ReadFieldObj(markersProv, idxCurrTrailer, currTrailerPtr)) {
                 out.hasLiveTrailerPtr = true;
                 out.trailerAttached = true;
             }
             int stIdx = -1;
-            if (ReadFieldInt(markersProv, 19, stIdx, -1) && stIdx >= 0) {
+            if (ReadFieldInt(markersProv, idxCurrStage, stIdx, -1) && stIdx >= 0) {
                 out.liveCurrStageIdx = stIdx;
             }
             std::string currObj;
-            if (ReadFieldString(markersProv, 20, currObj) && !currObj.empty()) {
+            if (ReadFieldString(markersProv, idxCurrObj, currObj) && !currObj.empty()) {
                 out.liveCurrObjId = std::move(currObj);
             }
             uintptr_t markersDict = 0;
-            if (ReadFieldObj(markersProv, 18, markersDict)) {
+            if (ReadFieldObj(markersProv, idxMarkersDict, markersDict)) {
                 std::vector<std::pair<std::string, SslVal>> mEntries;
                 if (ReadSslDict(poolBase, markersDict, mEntries, 1024)) {
                     int dumped = 0;
@@ -2350,28 +2639,36 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
         }
     }
 
-    // GameSession[37] TrailerStatController: [4] currentTrailerName (string)
+    // GameSession.trailerStatController -> TrailerStatController.currentTrailerName (string)
+    const int idxTrlStat =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionTrailerStatCtrl);
     uintptr_t trlStat = 0;
-    if (ReadFieldObj(gameSession, 37, trlStat)) {
+    if (ReadFieldObj(gameSession, idxTrlStat, trlStat)) {
         SslObjHeader tsh;
         if (ReadSslObjHeader(poolBase, trlStat, tsh) &&
             tsh.className == "TrailerStatController" && tsh.nativeSizeFn == 0) {
+            const int idxTrlName =
+                ResolveSslFieldIdx(tsh.classInfo, SslFields::kTrailerStatCurrTrailerName);
             std::string trlName;
-            if (ReadFieldString(trlStat, 4, trlName) && !trlName.empty()) {
+            if (ReadFieldString(trlStat, idxTrlName, trlName) && !trlName.empty()) {
                 out.attachedTrailerName = trlName;
                 out.trailerAttached = true;
             }
         }
     }
 
-    // GameSession[26] ObjectiveTruckResolver: [4] truckLevelData, [5] truckSpawnLevel
+    // GameSession.objectiveTruckResolver -> ObjectiveTruckResolver.truckSpawnLevel
+    const int idxResolver =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionObjectiveTruckResolver);
     uintptr_t resolver = 0;
-    if (ReadFieldObj(gameSession, 26, resolver)) {
+    if (ReadFieldObj(gameSession, idxResolver, resolver)) {
         SslObjHeader rh;
         if (ReadSslObjHeader(poolBase, resolver, rh) &&
             rh.className == "ObjectiveTruckResolver" && rh.nativeSizeFn == 0) {
+            const int idxSpawnLevel =
+                ResolveSslFieldIdx(rh.classInfo, SslFields::kObjTruckResolverSpawnLevel);
             uintptr_t spawnDict = 0;
-            if (ReadFieldObj(resolver, 5, spawnDict)) {
+            if (ReadFieldObj(resolver, idxSpawnLevel, spawnDict)) {
                 std::vector<std::pair<std::string, SslVal>> sEntries;
                 if (ReadSslDict(poolBase, spawnDict, sEntries, 512)) {
                     for (const auto& [tid, sv] : sEntries) {
@@ -2400,25 +2697,31 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
 void ReadLivePhasedBuildings(uintptr_t poolBase, uintptr_t gameSession, SaveState& out,
                              std::vector<std::string>* probeLines = nullptr) {
     if (gameSession == 0) return;
+    SslObjHeader gsh;
+    if (!ReadSslObjHeader(poolBase, gameSession, gsh) || gsh.nativeSizeFn != 0) return;
 
-    // GameSession[17] modelsBuildingManager -> ModelsPhaseBuildingManager[4]
-    // currentObjModelStateIdByTag: dict<string, int|string|bool> holding the live 3D world
-    // build phase of every bridge, rockslide, pipeline, and phased structure on the active map.
+    // GameSession.modelsBuildingManager -> ModelsPhaseBuildingManager.currentObjModelStateIdByTag:
+    // dict<string, int|string|bool> holding the live 3D world build phase of every bridge,
+    // rockslide, pipeline, and phased structure on the active map.
+    const int idxMbm =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionModelsBuildingMgr);
     uintptr_t mbmObj = 0;
-    if (!ReadFieldObj(gameSession, 17, mbmObj) || mbmObj == 0) return;
+    if (!ReadFieldObj(gameSession, idxMbm, mbmObj) || mbmObj == 0) return;
     SslObjHeader mh;
     if (!ReadSslObjHeader(poolBase, mbmObj, mh) || mh.nativeSizeFn != 0) return;
 
+    const int idxStates =
+        ResolveSslFieldIdx(mh.classInfo, SslFields::kModelsPhaseBuildStates);
     uintptr_t stateDict = 0;
-    if (!ReadFieldObj(mbmObj, 4, stateDict) || stateDict == 0) return;
+    if (!ReadFieldObj(mbmObj, idxStates, stateDict) || stateDict == 0) return;
     std::vector<std::pair<std::string, SslVal>> states;
     if (!ReadSslDict(poolBase, stateDict, states, 512)) return;
 
     if (probeLines) {
         char hdr[256];
         std::snprintf(hdr, sizeof(hdr),
-                      "--- Phased Buildings / Bridges (GameSession[17] %s): %zu entries ---",
-                      mh.className.c_str(), states.size());
+                      "--- Phased Buildings / Bridges (GameSession[%d] %s): %zu entries ---",
+                      idxMbm, mh.className.c_str(), states.size());
         probeLines->emplace_back(hdr);
     }
 
@@ -2459,11 +2762,22 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         if (statusOut) *statusOut = why;
         return false;
     };
+    SslObjHeader gsh, hmh, inh, cmh;
+    if (!ReadSslObjHeader(poolBase, gameSession, gsh)) return fail("GameSession header unreadable");
+    const int idxHudMngr = ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionHudMngr);
     uintptr_t hudMgr = 0, ingame = 0, ctrlMgr = 0, controllers = 0, controller = 0;
-    if (!ReadFieldObj(gameSession, 48, hudMgr)) return fail("no GameSession[48] hudMgr");
-    if (!ReadFieldObj(hudMgr, 2, ingame)) return fail("no hudMgr[2] ingame");
-    if (!ReadFieldObj(ingame, 4, ctrlMgr)) return fail("no ingame[4] ctrlMgr");
-    if (!ReadFieldObj(ctrlMgr, 5, controllers)) return fail("no ctrlMgr[5] controllers");
+    if (!ReadFieldObj(gameSession, idxHudMngr, hudMgr)) return fail("no GameSession.hudMngr");
+    if (!ReadSslObjHeader(poolBase, hudMgr, hmh)) return fail("hudMgr header unreadable");
+    const int idxCurState = ResolveSslFieldIdx(hmh.classInfo, SslFields::kHudStateMgrCurrentState);
+    if (!ReadFieldObj(hudMgr, idxCurState, ingame)) return fail("no hudMgr.currentState");
+    if (!ReadSslObjHeader(poolBase, ingame, inh)) return fail("ingame header unreadable");
+    const int idxCtrlMgr =
+        ResolveSslFieldIdx(inh.classInfo, SslFields::kHudStateIngameControllersMgr);
+    if (!ReadFieldObj(ingame, idxCtrlMgr, ctrlMgr)) return fail("no ingame.hudControllersManager");
+    if (!ReadSslObjHeader(poolBase, ctrlMgr, cmh)) return fail("ctrlMgr header unreadable");
+    const int idxControllers =
+        ResolveSslFieldIdx(cmh.classInfo, SslFields::kHudControllersMgrControllers);
+    if (!ReadFieldObj(ctrlMgr, idxControllers, controllers)) return fail("no ctrlMgr.controllers");
 
     std::vector<std::pair<std::string, SslVal>> entries;
     if (!ReadSslDict(poolBase, controllers, entries, 256)) return fail("controllers dict unreadable");
@@ -2480,12 +2794,21 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         return fail("controller class mismatch");
     }
 
+    const int idxCtrlEnabled =
+        ResolveSslFieldIdx(ctrlH.classInfo, SslFields::kHudCargoCtrlIsEnabled);
+    const int idxCtrlHide =
+        ResolveSslFieldIdx(ctrlH.classInfo, SslFields::kHudCargoCtrlIsHideMode);
+    const int idxCtrlDesc =
+        ResolveSslFieldIdx(ctrlH.classInfo, SslFields::kHudCargoCtrlDescStorage);
+
     bool ctrlEnabled = true, isHideMode = false;
-    ReadFieldBool(controller, 0, ctrlEnabled, true);
-    ReadFieldBool(controller, 1, isHideMode, false);
+    ReadFieldBool(controller, idxCtrlEnabled, ctrlEnabled, true);
+    ReadFieldBool(controller, idxCtrlHide, isHideMode, false);
 
     uintptr_t descStorage = 0;
-    if (!ReadFieldObj(controller, 7, descStorage)) return fail("no controller[7] descStorage");
+    if (!ReadFieldObj(controller, idxCtrlDesc, descStorage)) {
+        return fail("no controller.cargoTypesDescStorage");
+    }
     static thread_local uintptr_t s_descStorage = 0;
     static thread_local bool s_descHaveStrings = false;
     static thread_local std::unordered_set<std::string> s_allCargoIcons;
@@ -2550,26 +2873,38 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     }
     if (s_iconToCargo.empty()) return fail("iconToCargo map empty");
 
+    const int idxCtrlView = ResolveSslFieldIdx(ctrlH.classInfo, SslFields::kHudCargoCtrlView);
     uintptr_t view = 0, pool = 0, active = 0;
-    if (!ReadFieldObj(controller, 4, view)) return fail("no controller[4] view");
+    if (!ReadFieldObj(controller, idxCtrlView, view)) return fail("no controller.view");
     SslObjHeader viewH;
     if (!ReadSslObjHeader(poolBase, view, viewH) || viewH.className != "HudCargoSlotsUiView") {
         return fail("view class mismatch");
     }
-    if (!ReadFieldObj(view, 4, pool)) return fail("no view[4] cargoSlotPool");
+    const int idxViewPool = ResolveSslFieldIdx(viewH.classInfo, SslFields::kHudCargoViewSlotPool);
+    const int idxViewFadeOut =
+        ResolveSslFieldIdx(viewH.classInfo, SslFields::kHudCargoViewIsOnFadeOut);
+    const int idxViewTrlHas =
+        ResolveSslFieldIdx(viewH.classInfo, SslFields::kHudCargoViewTrailerHasSlots);
+    const int idxViewTruckHas =
+        ResolveSslFieldIdx(viewH.classInfo, SslFields::kHudCargoViewTruckHasSlots);
+    const int idxViewTruckSlots =
+        ResolveSslFieldIdx(viewH.classInfo, SslFields::kHudCargoViewTruckSlots);
+
+    if (!ReadFieldObj(view, idxViewPool, pool)) return fail("no view.cargoSlotPool");
     SslObjHeader poolH;
     if (!ReadSslObjHeader(poolBase, pool, poolH) || poolH.className != "CargoSlotPool") {
         return fail("pool class mismatch");
     }
+    const int idxPoolTaken = ResolveSslFieldIdx(poolH.classInfo, SslFields::kCargoSlotPoolTaken);
 
     bool isOnFadeOut = false;
     bool trailerHasSlots = false, truckHasSlots = false;
-    ReadFieldBool(view, 3, isOnFadeOut, false);
-    ReadFieldBool(view, 5, trailerHasSlots, false);
-    ReadFieldBool(view, 6, truckHasSlots, false);
+    ReadFieldBool(view, idxViewFadeOut, isOnFadeOut, false);
+    ReadFieldBool(view, idxViewTrlHas, trailerHasSlots, false);
+    ReadFieldBool(view, idxViewTruckHas, truckHasSlots, false);
 
-    // Collect slot views from view[1] truckSlots (bed) and pool[4] takenObjects (bed + trailer).
-    // CargoSlotView[1] cargoWidth is UI pixel width (36.0 px per cargo slot).
+    // Collect slot views from view.truckSlots (bed) and pool.takenObjects (bed + trailer).
+    // CargoSlotView.cargoWidth is UI pixel width (36.0 px per cargo slot).
     std::vector<uintptr_t> slotPtrs;
     std::unordered_set<uintptr_t> seenSlots;
     std::unordered_set<uintptr_t> truckSlotSet;
@@ -2579,7 +2914,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         if (seenSlots.insert(p).second) slotPtrs.push_back(p);
     };
     uintptr_t truckSlotsArr = 0;
-    if (ReadFieldObj(view, 1, truckSlotsArr)) {
+    if (ReadFieldObj(view, idxViewTruckSlots, truckSlotsArr)) {
         std::vector<SslVal> truckSlots;
         if (ReadSslArray(poolBase, truckSlotsArr, truckSlots, 128)) {
             for (const SslVal& sv : truckSlots) {
@@ -2587,7 +2922,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
             }
         }
     }
-    if (!ReadFieldObj(pool, 4, active)) return fail("no pool[4] takenObjects");
+    if (!ReadFieldObj(pool, idxPoolTaken, active)) return fail("no pool.takenObjects");
     std::vector<SslVal> slots;
     if (!ReadSslArray(poolBase, active, slots, 128)) return fail("takenObjects array unreadable");
     for (const SslVal& sv : slots) {
@@ -2801,16 +3136,22 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
                            std::unordered_map<std::string, int>* worldOut = nullptr,
                            bool* readOk = nullptr,
                            const std::unordered_map<std::string, int>* deliveredHw = nullptr) {
+    SslObjHeader gsh;
+    if (!ReadSslObjHeader(poolBase, gameSession, gsh) || gsh.nativeSizeFn != 0) return;
+    const int idxCollisionCtrl =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionTruckCollisionCtrl);
     uintptr_t collide = 0;
-    if (!ReadFieldObj(gameSession, kGameSessionTruckCollisionCtrlField, collide)) return;
+    if (!ReadFieldObj(gameSession, idxCollisionCtrl, collide)) return;
     SslObjHeader ch;
     if (!ReadSslObjHeader(poolBase, collide, ch) ||
         ch.className != "TruckCollisionController" || ch.nativeSizeFn != 0) {
         if (diag) diag->containerClass = ch.className.empty() ? "GameSession[69] invalid" : ch.className;
         return;
     }
+    const int idxLevelCargo =
+        ResolveSslFieldIdx(ch.classInfo, SslFields::kTruckCollisionLevelCargo);
     uintptr_t dict = 0;
-    if (!ReadFieldObj(collide, kTruckCollisionLevelCargoField, dict)) {
+    if (!ReadFieldObj(collide, idxLevelCargo, dict)) {
         if (diag) diag->containerClass = "levelSpawnedCargoById (null)";
         return;
     }
@@ -3122,13 +3463,13 @@ void ScanForSslRoots(LiveSslCache& cache, bool needSaveSys, bool needTrackedCtrl
                         continue;
                     }
                     const uintptr_t addr = reg.baseAddr + rOff + off;
-                    if (isSave && nFields == kSaveSystemNumFields &&
+                    if (isSave && MatchesExpectedNumFields(nFields, kSaveSystemNumFields) &&
                         cache.clsSaveSystemCands.size() < 8) {
                         cache.clsSaveSystemCands.push_back(addr);
-                    } else if (isCtrl && nFields == kTrackedCtrlNumFields &&
+                    } else if (isCtrl && MatchesExpectedNumFields(nFields, kTrackedCtrlNumFields) &&
                                cache.clsTrackedCtrlCands.size() < 8) {
                         cache.clsTrackedCtrlCands.push_back(addr);
-                    } else if (isSess && nFields == kGameSessionNumFields &&
+                    } else if (isSess && MatchesExpectedNumFields(nFields, kGameSessionNumFields) &&
                                cache.clsGameSessionCands.size() < 8) {
                         cache.clsGameSessionCands.push_back(addr);
                     }
@@ -3368,21 +3709,1040 @@ void PopulateObjectiveStatesFromDict(uintptr_t poolBase, uintptr_t objDictPtr,
     }
 }
 
+struct GameUiProbeDiag {
+    uintptr_t minimapNavPtr = 0;
+    uintptr_t hudMgrPtr = 0;
+    uintptr_t currentStatePtr = 0;
+    std::string hudStateClass;
+    bool hasHudEnabled = false;
+    bool hudIsEnabled = true;
+    int statesStackCount = -1;
+    std::string gameStateClass;
+    bool hasGarageActive = false;
+    bool garageActive = false;
+    bool hasIngameMenuShown = false;
+    bool ingameMenuShown = false;
+};
+
+// Caller must hold g_sslCache.mu when poolBase != 0 && gameSession != 0.
+void ReadGameUiStateLocked(const ActiveNativeAddrs& addrs, uintptr_t base, uintptr_t poolBase,
+                           uintptr_t gameSession, GameState& gs, GameUiProbeDiag* diag = nullptr) {
+    bool uiKnown = false;
+    bool inMap = false;
+    bool inMenu = false;
+    bool inPhoto = false;
+    bool hudVisible = true;
+    std::string activeStateName;
+
+    // 1. combine::MINIMAP_NAVIGATION singleton (null unless map overlay is open)
+    if (addrs.minimapNavRva != 0 && base != 0) {
+        uintptr_t mmPtr = 0;
+        if (ReadAt(base + addrs.minimapNavRva, mmPtr) && mmPtr != 0 && IsUserPtr(mmPtr)) {
+            bool mmValid = true;
+            if (addrs.minimapNavVtableRva != 0) {
+                uintptr_t mmVt = 0;
+                mmValid = ReadAt(mmPtr, mmVt) && mmVt == base + addrs.minimapNavVtableRva;
+            }
+            if (mmValid) {
+                inMap = true;
+                uiKnown = true;
+                if (diag) diag->minimapNavPtr = mmPtr;
+            }
+        }
+    }
+
+    // 2. GameSession -> hudMngr (HudStateManagerMr) -> currentState + statesStack
+    if (poolBase != 0 && gameSession != 0) {
+        SslObjHeader gsh;
+        if (ReadSslObjHeader(poolBase, gameSession, gsh) && gsh.className == "GameSession" &&
+            gsh.nativeSizeFn == 0) {
+            const int idxHudMngr =
+                ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionHudMngr);
+            uintptr_t hudMgrPtr = 0;
+            if (ReadFieldObj(gameSession, idxHudMngr, hudMgrPtr)) {
+                SslObjHeader hmh;
+                if (ReadSslObjHeader(poolBase, hudMgrPtr, hmh) &&
+                    hmh.className == "HudStateManagerMr" && hmh.nativeSizeFn == 0) {
+                    if (diag) diag->hudMgrPtr = hudMgrPtr;
+                    const int idxCurState = ResolveSslFieldIdx(
+                        hmh.classInfo, SslFields::kHudStateMgrCurrentState);
+                    const int idxStack = ResolveSslFieldIdx(
+                        hmh.classInfo, SslFields::kHudStateMgrStatesStack);
+
+                    uintptr_t curStatePtr = 0;
+                    if (ReadFieldObj(hudMgrPtr, idxCurState, curStatePtr)) {
+                        SslObjHeader csh;
+                        if (ReadSslObjHeader(poolBase, curStatePtr, csh)) {
+                            uiKnown = true;
+                            activeStateName = csh.className;
+                            if (diag) {
+                                diag->currentStatePtr = curStatePtr;
+                                diag->hudStateClass = csh.className;
+                            }
+                            if (csh.className == "HudStateIngame") {
+                                const int idxEnabled = ResolveSslFieldIdx(
+                                    csh.classInfo, SslFields::kHudStateIngameIsEnabled);
+                                bool isEnabled = true;
+                                const bool gotEnabled =
+                                    ReadFieldBool(curStatePtr, idxEnabled, isEnabled, true);
+                                hudVisible = isEnabled;
+                                inMenu = !isEnabled;
+                                inPhoto = false;
+                                if (diag) {
+                                    diag->hasHudEnabled = gotEnabled;
+                                    diag->hudIsEnabled = isEnabled;
+                                }
+                            } else if (csh.className == "ConnectFsmStatePhotoMode" ||
+                                       csh.className.find("PhotoMode") != std::string::npos) {
+                                inPhoto = true;
+                                hudVisible = false;
+                            } else {
+                                inMenu = true;
+                                hudVisible = false;
+                            }
+                        }
+                    }
+
+                    uintptr_t stackArr = 0;
+                    if (ReadFieldObj(hudMgrPtr, idxStack, stackArr)) {
+                        std::vector<SslVal> stackVals;
+                        if (ReadSslArray(poolBase, stackArr, stackVals, 32)) {
+                            if (diag) diag->statesStackCount = static_cast<int>(stackVals.size());
+                            for (const SslVal& sv : stackVals) {
+                                if (sv.tag() != kSslTagObject) continue;
+                                SslObjHeader sh;
+                                if (ReadSslObjHeader(poolBase, sv.ptr(), sh) &&
+                                    (sh.className == "ConnectFsmStatePhotoMode" ||
+                                     sh.className.find("PhotoMode") != std::string::npos)) {
+                                    inPhoto = true;
+                                    hudVisible = false;
+                                    uiKnown = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Corroborating GameStatesManager.curState (map / garage / shop / profile)
+            const int idxGameStateMgr =
+                ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionGameStateMgr);
+            uintptr_t gsmPtr = 0;
+            if (ReadFieldObj(gameSession, idxGameStateMgr, gsmPtr)) {
+                SslObjHeader gsmh;
+                if (ReadSslObjHeader(poolBase, gsmPtr, gsmh) &&
+                    gsmh.className == "GameStatesManager" && gsmh.nativeSizeFn == 0) {
+                    const int idxGsCur = ResolveSslFieldIdx(
+                        gsmh.classInfo, SslFields::kGameStatesMgrCurState);
+                    uintptr_t gsCurPtr = 0;
+                    if (ReadFieldObj(gsmPtr, idxGsCur, gsCurPtr)) {
+                        SslObjHeader gsCurH;
+                        if (ReadSslObjHeader(poolBase, gsCurPtr, gsCurH)) {
+                            if (diag) diag->gameStateClass = gsCurH.className;
+                            if (gsCurH.className == "GameStateMinimap" ||
+                                gsCurH.className == "GameStateRegionMap") {
+                                inMap = true;
+                                uiKnown = true;
+                            } else if (gsCurH.className == "GameStateCustomization" ||
+                                       gsCurH.className == "GameStateTruckShop" ||
+                                       gsCurH.className == "GameStateWarehouse" ||
+                                       gsCurH.className == "GameStatePlayerProfile" ||
+                                       gsCurH.className == "GameStateDlcStore" ||
+                                       gsCurH.className == "GameStateSlotMenu") {
+                                inMenu = true;
+                                hudVisible = false;
+                                uiKnown = true;
+                            } else if (gsCurH.className.find("PhotoMode") != std::string::npos) {
+                                inPhoto = true;
+                                hudVisible = false;
+                                uiKnown = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. LevelStatesController.garageCtrl.isActive
+            const int idxLvlStates =
+                ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionLevelStatesCtrl);
+            uintptr_t lvlStatesPtr = 0;
+            if (ReadFieldObj(gameSession, idxLvlStates, lvlStatesPtr)) {
+                SslObjHeader lsh;
+                if (ReadSslObjHeader(poolBase, lvlStatesPtr, lsh) &&
+                    lsh.className == "LevelStatesController" && lsh.nativeSizeFn == 0) {
+                    const int idxGarageCtrl = ResolveSslFieldIdx(
+                        lsh.classInfo, SslFields::kLevelStatesCtrlGarageCtrl);
+                    uintptr_t garagePtr = 0;
+                    if (ReadFieldObj(lvlStatesPtr, idxGarageCtrl, garagePtr)) {
+                        SslObjHeader gh;
+                        if (ReadSslObjHeader(poolBase, garagePtr, gh) &&
+                            gh.className == "GarageController" && gh.nativeSizeFn == 0) {
+                            const int idxGarageActive = ResolveSslFieldIdx(
+                                gh.classInfo, SslFields::kGarageCtrlIsActive);
+                            bool garageActive = false;
+                            if (ReadFieldBool(garagePtr, idxGarageActive, garageActive, false)) {
+                                if (diag) {
+                                    diag->hasGarageActive = true;
+                                    diag->garageActive = garageActive;
+                                }
+                                if (garageActive) {
+                                    inMenu = true;
+                                    hudVisible = false;
+                                    uiKnown = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. TrucksManager.truckInputController.ingameMenuController.isShown
+            const int idxTrucksMgr =
+                ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionTrucksMgr);
+            uintptr_t trucksMgrPtr = 0;
+            if (ReadFieldObj(gameSession, idxTrucksMgr, trucksMgrPtr)) {
+                SslObjHeader tmh;
+                if (ReadSslObjHeader(poolBase, trucksMgrPtr, tmh) &&
+                    tmh.className == "TrucksManager" && tmh.nativeSizeFn == 0) {
+                    const int idxInputCtrl =
+                        ResolveSslFieldIdx(tmh.classInfo, SslFields::kTrucksMgrInputCtrl);
+                    uintptr_t inputCtrlPtr = 0;
+                    if (ReadFieldObj(trucksMgrPtr, idxInputCtrl, inputCtrlPtr)) {
+                        SslObjHeader ich;
+                        if (ReadSslObjHeader(poolBase, inputCtrlPtr, ich) &&
+                            ich.className == "TruckInputController" && ich.nativeSizeFn == 0) {
+                            const int idxMenuCtrl = ResolveSslFieldIdx(
+                                ich.classInfo, SslFields::kTruckInputCtrlIngameMenu);
+                            uintptr_t menuCtrlPtr = 0;
+                            if (ReadFieldObj(inputCtrlPtr, idxMenuCtrl, menuCtrlPtr)) {
+                                SslObjHeader mch;
+                                if (ReadSslObjHeader(poolBase, menuCtrlPtr, mch) &&
+                                    mch.className == "IngameMenuController" &&
+                                    mch.nativeSizeFn == 0) {
+                                    const int idxShown = ResolveSslFieldIdx(
+                                        mch.classInfo, SslFields::kIngameMenuCtrlIsShown);
+                                    bool shown = false;
+                                    if (ReadFieldBool(menuCtrlPtr, idxShown, shown, false)) {
+                                        if (diag) {
+                                            diag->hasIngameMenuShown = true;
+                                            diag->ingameMenuShown = shown;
+                                        }
+                                        if (shown) {
+                                            inMenu = true;
+                                            hudVisible = false;
+                                            uiKnown = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    gs.uiStateKnown = uiKnown;
+    gs.inMapScreen = inMap;
+    gs.inMenuOrGarage = inMenu;
+    gs.inPhotoMode = inPhoto;
+    gs.hudVisibleInGame = hudVisible;
+    gs.activeHudStateName = std::move(activeStateName);
+}
+
+struct TruckLiveProbeDiag {
+    uintptr_t trucksMgrPtr = 0;
+    uintptr_t curTruckPtr = 0;
+    uintptr_t inputCtrlPtr = 0;
+    bool hasEngineWorking = false;
+    bool engineWorking = true;
+    uintptr_t inputStatePtr = 0;
+    bool inputHandBrake = false;
+    bool inputCraneMode = false;
+    bool inputAdvancedMode = false;
+    bool winchActive = false;
+
+    uintptr_t effectsHandlerPtr = 0;
+    uintptr_t handlerCurTruckPtr = 0;
+    uintptr_t subscribedDictPtr = 0;
+    size_t subscribedEntries = 0;
+    size_t subscribedValOff = 0;
+    std::string subscribedSampleValCls;
+
+    uintptr_t truckStatePtr = 0;
+    std::string truckStateMatchBy;
+    int prevGear = 0;
+    bool tsSubmerged = false;
+    bool tsWasHandbrake = false;
+    bool tsWasDiffLock = false;
+    bool tsWasAwd = false;
+    bool tsIsSteaming = false;
+    bool tsIsEngineIgnited = true;
+
+    std::vector<std::string> hudControllers;
+    uintptr_t truckInfoPanelPtr = 0;
+    std::string truckInfoSource;
+    std::string truckInfoName;
+    bool hasIntegrityRaw = false;
+    float integrityVal = 0.0f;
+    float integrityMin = 0.0f;
+    float integrityMax = 0.0f;
+};
+
+// Walks an sslDICT (auto-detecting DictNode value offset +0x10/+0x18/+0x20) looking for a
+// TruckState value matching targetTruck (via 8-byte pointer key at +0x08 or unique entry).
+bool FindTruckStateInDict(uintptr_t poolBase, uintptr_t dictObj, uintptr_t targetTruck,
+                          uintptr_t& outTruckState, std::string& matchByOut,
+                          TruckLiveProbeDiag* diag = nullptr) {
+    outTruckState = 0;
+    matchByOut.clear();
+    SslObjHeader dh;
+    if (!ReadSslObjHeader(poolBase, dictObj, dh) || dh.className != "dict") return false;
+    uint32_t count = 0;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ReadAt(dictObj + 0x40, count) || !ReadAt(dictObj + 0x48, bucketsPtr) ||
+        !ReadAt(dictObj + 0x50, bucketCount)) {
+        return false;
+    }
+    if (diag) {
+        diag->subscribedDictPtr = dictObj;
+        diag->subscribedEntries = count;
+    }
+    if (count == 0 || count > 512 || bucketCount == 0 || bucketCount > 8192 ||
+        !IsUserPtr(bucketsPtr)) {
+        return false;
+    }
+
+    std::vector<uintptr_t> buckets(bucketCount);
+    if (!ReadBytes(bucketsPtr, buckets.data(),
+                   static_cast<size_t>(bucketCount) * sizeof(uintptr_t))) {
+        return false;
+    }
+
+    size_t valOffset = 0x20;
+    for (uint32_t b = 0; b < bucketCount; ++b) {
+        if (buckets[b] == 0) continue;
+        if (!IsUserPtr(buckets[b])) return false;
+        uint8_t probe[0x28]{};
+        if (!ReadBytes(buckets[b], probe, sizeof(probe))) return false;
+        auto isObjAt = [&](size_t off) -> bool {
+            uint64_t rawVal = 0;
+            std::memcpy(&rawVal, probe + off, 8);
+            SslVal sv{rawVal};
+            if (sv.tag() != kSslTagObject || !IsUserPtr(sv.ptr())) return false;
+            SslObjHeader vh;
+            return ReadSslObjHeader(poolBase, sv.ptr(), vh);
+        };
+        if (isObjAt(0x10)) valOffset = 0x10;
+        else if (isObjAt(0x20)) valOffset = 0x20;
+        else if (isObjAt(0x18)) valOffset = 0x18;
+        break;
+    }
+    if (diag) diag->subscribedValOff = valOffset;
+
+    uintptr_t soleCand = 0;
+    size_t stateCount = 0;
+    uint32_t visited = 0;
+    const uint32_t maxVisit = std::min<uint32_t>(count + 32, 512);
+
+    for (uint32_t b = 0; b < bucketCount; ++b) {
+        uintptr_t node = buckets[b];
+        uint32_t chainSteps = 0;
+        while (node != 0) {
+            if (!IsUserPtr(node) || ++chainSteps > 64 || ++visited > maxVisit) break;
+            uint8_t raw[0x28]{};
+            if (!ReadBytes(node, raw, sizeof(raw))) break;
+            uintptr_t next = 0;
+            uint64_t keyRaw = 0;
+            uint64_t valRaw = 0;
+            std::memcpy(&next, raw + 0x00, 8);
+            std::memcpy(&keyRaw, raw + 0x08, 8);
+            std::memcpy(&valRaw, raw + valOffset, 8);
+
+            const SslVal sv{valRaw};
+            if (sv.tag() == kSslTagObject && IsUserPtr(sv.ptr())) {
+                SslObjHeader vh;
+                if (ReadSslObjHeader(poolBase, sv.ptr(), vh)) {
+                    if (diag && diag->subscribedSampleValCls.empty()) {
+                        diag->subscribedSampleValCls = vh.className;
+                    }
+                    if (vh.className == "TruckState" && vh.nativeSizeFn == 0) {
+                        ++stateCount;
+                        soleCand = sv.ptr();
+                        if (valOffset == 0x10 && targetTruck != 0) {
+                            const uintptr_t keyPtr = static_cast<uintptr_t>(keyRaw & kSslPtrMask);
+                            if (keyPtr == targetTruck) {
+                                outTruckState = sv.ptr();
+                                matchByOut = "ptrKey";
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            node = next;
+        }
+    }
+
+    if (stateCount == 1 && soleCand != 0) {
+        outTruckState = soleCand;
+        matchByOut = "soleEntry";
+        return true;
+    }
+    return false;
+}
+
+// Caller must hold g_sslCache.mu.
+void ReadTruckLiveStateLocked(uintptr_t poolBase, uintptr_t gameSession, GameState& gs,
+                              TruckLiveProbeDiag* diag = nullptr) {
+    bool anyVerified = false;
+    bool handbrake = false;
+    bool haveHandbrake = false;
+    bool engineIgnited = true;
+    bool haveEngine = false;
+    bool awd = false;
+    bool diffLock = false;
+    bool submerged = false;
+    bool steaming = false;
+    bool craneMode = false;
+    float integrity = -1.0f;
+
+    if (poolBase != 0 && gameSession != 0) {
+        SslObjHeader gsh;
+        if (ReadSslObjHeader(poolBase, gameSession, gsh) && gsh.className == "GameSession" &&
+            gsh.nativeSizeFn == 0) {
+            uintptr_t curTruckPtr = 0;
+
+            // 1. GameSession.trucksManager -> curTruck & truckInputController -> TruckInputState
+            const int idxTrucksMgr =
+                ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionTrucksMgr);
+            uintptr_t trucksMgrPtr = 0;
+            if (ReadFieldObj(gameSession, idxTrucksMgr, trucksMgrPtr)) {
+                SslObjHeader tmh;
+                if (ReadSslObjHeader(poolBase, trucksMgrPtr, tmh) &&
+                    tmh.className == "TrucksManager" && tmh.nativeSizeFn == 0) {
+                    if (diag) diag->trucksMgrPtr = trucksMgrPtr;
+                    const int idxCurTruck =
+                        ResolveSslFieldIdx(tmh.classInfo, SslFields::kTrucksMgrCurTruck);
+                    const int idxInputCtrl =
+                        ResolveSslFieldIdx(tmh.classInfo, SslFields::kTrucksMgrInputCtrl);
+                    ReadFieldObj(trucksMgrPtr, idxCurTruck, curTruckPtr);
+                    if (diag) diag->curTruckPtr = curTruckPtr;
+
+                    uintptr_t inputCtrlPtr = 0;
+                    if (ReadFieldObj(trucksMgrPtr, idxInputCtrl, inputCtrlPtr)) {
+                        SslObjHeader ich;
+                        if (ReadSslObjHeader(poolBase, inputCtrlPtr, ich) &&
+                            ich.className == "TruckInputController" && ich.nativeSizeFn == 0) {
+                            if (diag) diag->inputCtrlPtr = inputCtrlPtr;
+                            if (curTruckPtr == 0) {
+                                const int idxIcTruck = ResolveSslFieldIdx(
+                                    ich.classInfo, SslFields::kTruckInputCtrlCurrTruck);
+                                ReadFieldObj(inputCtrlPtr, idxIcTruck, curTruckPtr);
+                                if (diag) diag->curTruckPtr = curTruckPtr;
+                            }
+
+                            const int idxEngWork = ResolveSslFieldIdx(
+                                ich.classInfo, SslFields::kTruckInputCtrlIsEngineWorking);
+                            bool engWork = true;
+                            if (ReadFieldBool(inputCtrlPtr, idxEngWork, engWork, true)) {
+                                engineIgnited = engWork;
+                                haveEngine = true;
+                                if (diag) {
+                                    diag->hasEngineWorking = true;
+                                    diag->engineWorking = engWork;
+                                }
+                            }
+
+                            const int idxCachedState = ResolveSslFieldIdx(
+                                ich.classInfo, SslFields::kTruckInputCtrlCachedState);
+                            uintptr_t inputStatePtr = 0;
+                            if (ReadFieldObj(inputCtrlPtr, idxCachedState, inputStatePtr)) {
+                                SslObjHeader ish;
+                                if (ReadSslObjHeader(poolBase, inputStatePtr, ish) &&
+                                    ish.className == "TruckInputState" && ish.nativeSizeFn == 0) {
+                                    if (diag) diag->inputStatePtr = inputStatePtr;
+                                    const int idxHb = ResolveSslFieldIdx(
+                                        ish.classInfo, SslFields::kTruckInputStateHandBrake);
+                                    const int idxCrane = ResolveSslFieldIdx(
+                                        ish.classInfo, SslFields::kTruckInputStateIsCraneMode);
+                                    const int idxAdv = ResolveSslFieldIdx(
+                                        ish.classInfo, SslFields::kTruckInputStateIsAdvancedMode);
+                                    bool hb = false, cm = false, adv = false;
+                                    if (ReadFieldBool(inputStatePtr, idxHb, hb, false)) {
+                                        handbrake = hb;
+                                        haveHandbrake = true;
+                                        anyVerified = true;
+                                        if (diag) diag->inputHandBrake = hb;
+                                    }
+                                    if (ReadFieldBool(inputStatePtr, idxCrane, cm, false)) {
+                                        craneMode = cm;
+                                        anyVerified = true;
+                                        if (diag) diag->inputCraneMode = cm;
+                                    }
+                                    if (diag && ReadFieldBool(inputStatePtr, idxAdv, adv, false)) {
+                                        diag->inputAdvancedMode = adv;
+                                    }
+                                }
+                            }
+
+                            if (diag) {
+                                const int idxWinch = ResolveSslFieldIdx(
+                                    ich.classInfo, SslFields::kTruckInputCtrlWinchCtrl);
+                                uintptr_t winchPtr = 0;
+                                if (ReadFieldObj(inputCtrlPtr, idxWinch, winchPtr)) {
+                                    SslObjHeader wh;
+                                    if (ReadSslObjHeader(poolBase, winchPtr, wh) &&
+                                        wh.className == "WinchController" &&
+                                        wh.nativeSizeFn == 0) {
+                                        bool pull = false, push = false, rot = false;
+                                        ReadFieldBool(
+                                            winchPtr,
+                                            ResolveSslFieldIdx(wh.classInfo,
+                                                               SslFields::kWinchCtrlIsPulling),
+                                            pull, false);
+                                        ReadFieldBool(
+                                            winchPtr,
+                                            ResolveSslFieldIdx(wh.classInfo,
+                                                               SslFields::kWinchCtrlIsPushing),
+                                            push, false);
+                                        ReadFieldBool(
+                                            winchPtr,
+                                            ResolveSslFieldIdx(wh.classInfo,
+                                                               SslFields::kWinchCtrlIsRotating),
+                                            rot, false);
+                                        diag->winchActive = pull || push || rot;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. GameSession.effectsController -> TruckEffectsHandler -> subscribedTrucks -> TruckState
+            uintptr_t truckStatePtr = 0;
+            std::string matchBy;
+            if (diag == nullptr && g_sslCache.cachedTruckStatePtr != 0 && curTruckPtr != 0 &&
+                g_sslCache.cachedTruckStateForTruck == curTruckPtr) {
+                SslObjHeader tsh;
+                if (ReadSslObjHeader(poolBase, g_sslCache.cachedTruckStatePtr, tsh) &&
+                    tsh.className == "TruckState" && tsh.nativeSizeFn == 0) {
+                    truckStatePtr = g_sslCache.cachedTruckStatePtr;
+                    matchBy = "cached";
+                } else {
+                    g_sslCache.cachedTruckStatePtr = 0;
+                    g_sslCache.cachedTruckStateForTruck = 0;
+                }
+            }
+            if (truckStatePtr == 0) {
+                const int idxEffCtrl =
+                    ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionEffectsCtrl);
+                uintptr_t effCtrlPtr = 0;
+                if (ReadFieldObj(gameSession, idxEffCtrl, effCtrlPtr)) {
+                    SslObjHeader ech;
+                    if (ReadSslObjHeader(poolBase, effCtrlPtr, ech) &&
+                        ech.className == "TruckEffectsController" && ech.nativeSizeFn == 0) {
+                        const int idxHandler = ResolveSslFieldIdx(
+                            ech.classInfo, SslFields::kTruckEffectsCtrlTruckHandler);
+                        uintptr_t handlerPtr = 0;
+                        if (ReadFieldObj(effCtrlPtr, idxHandler, handlerPtr)) {
+                            SslObjHeader thh;
+                            if (ReadSslObjHeader(poolBase, handlerPtr, thh) &&
+                                thh.className == "TruckEffectsHandler" && thh.nativeSizeFn == 0) {
+                                if (diag) diag->effectsHandlerPtr = handlerPtr;
+                                uintptr_t handlerCurTruck = 0;
+                                ReadFieldObj(
+                                    handlerPtr,
+                                    ResolveSslFieldIdx(thh.classInfo,
+                                                       SslFields::kTruckEffectsHandlerCurrentTruck),
+                                    handlerCurTruck);
+                                if (diag) diag->handlerCurTruckPtr = handlerCurTruck;
+                                const uintptr_t targetTruck =
+                                    curTruckPtr != 0 ? curTruckPtr : handlerCurTruck;
+
+                                uintptr_t subDict = 0;
+                                const int idxSub = ResolveSslFieldIdx(
+                                    thh.classInfo, SslFields::kTruckEffectsHandlerSubscribed);
+                                if (ReadFieldObj(handlerPtr, idxSub, subDict)) {
+                                    FindTruckStateInDict(poolBase, subDict, targetTruck,
+                                                         truckStatePtr, matchBy, diag);
+                                }
+                                if (truckStatePtr == 0) {
+                                    uintptr_t sndDict = 0;
+                                    const int idxSnd = ResolveSslFieldIdx(
+                                        thh.classInfo,
+                                        SslFields::kTruckEffectsHandlerSubscribedSounds);
+                                    if (ReadFieldObj(handlerPtr, idxSnd, sndDict)) {
+                                        FindTruckStateInDict(poolBase, sndDict, targetTruck,
+                                                             truckStatePtr, matchBy, nullptr);
+                                    }
+                                }
+                                if (truckStatePtr != 0 && targetTruck != 0) {
+                                    g_sslCache.cachedTruckStatePtr = truckStatePtr;
+                                    g_sslCache.cachedTruckStateForTruck = targetTruck;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (truckStatePtr != 0) {
+                SslObjHeader tsh;
+                if (ReadSslObjHeader(poolBase, truckStatePtr, tsh) &&
+                    tsh.className == "TruckState" && tsh.nativeSizeFn == 0) {
+                    const int idxSubmerged =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateIsSubmerged);
+                    const int idxPrevGear =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStatePrevGear);
+                    const int idxWasHb =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateWasHandbrake);
+                    const int idxWasDiff =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateWasDiffLock);
+                    const int idxWasAwd =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateWasAwd);
+                    const int idxSteaming =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateIsSteaming);
+                    const int idxIgnited =
+                        ResolveSslFieldIdx(tsh.classInfo, SslFields::kTruckStateIsEngineIgnited);
+
+                    bool tsSub = false, tsHb = false, tsDiff = false, tsAwd = false, tsStm = false,
+                         tsIgn = true;
+                    int tsGear = 0;
+                    const bool gotSub = ReadFieldBool(truckStatePtr, idxSubmerged, tsSub, false);
+                    ReadFieldInt(truckStatePtr, idxPrevGear, tsGear, 0);
+                    const bool gotHb = ReadFieldBool(truckStatePtr, idxWasHb, tsHb, false);
+                    const bool gotDiff = ReadFieldBool(truckStatePtr, idxWasDiff, tsDiff, false);
+                    const bool gotAwd = ReadFieldBool(truckStatePtr, idxWasAwd, tsAwd, false);
+                    const bool gotStm = ReadFieldBool(truckStatePtr, idxSteaming, tsStm, false);
+                    const bool gotIgn = ReadFieldBool(truckStatePtr, idxIgnited, tsIgn, true);
+
+                    if (gotSub) submerged = tsSub;
+                    if (gotHb && !haveHandbrake) {
+                        handbrake = tsHb;
+                        haveHandbrake = true;
+                    }
+                    if (gotDiff) diffLock = tsDiff;
+                    if (gotAwd) awd = tsAwd;
+                    if (gotStm) steaming = tsStm;
+                    if (gotIgn) {
+                        engineIgnited = tsIgn;
+                        haveEngine = true;
+                    }
+                    if (gotSub || gotHb || gotDiff || gotAwd || gotStm || gotIgn) {
+                        anyVerified = true;
+                    }
+                    if (diag) {
+                        diag->truckStatePtr = truckStatePtr;
+                        diag->truckStateMatchBy = matchBy;
+                        diag->prevGear = tsGear;
+                        diag->tsSubmerged = tsSub;
+                        diag->tsWasHandbrake = tsHb;
+                        diag->tsWasDiffLock = tsDiff;
+                        diag->tsWasAwd = tsAwd;
+                        diag->tsIsSteaming = tsStm;
+                        diag->tsIsEngineIgnited = tsIgn;
+                    }
+                }
+            }
+
+            // 3. TruckInfoPanelViewData.integrity via HudControllersManagerMr -> HudTruckStatsUiController
+            uintptr_t statsCtrlPtr = 0;
+            if (diag == nullptr && g_sslCache.cachedTruckStatsCtrlPtr != 0) {
+                SslObjHeader sch;
+                if (ReadSslObjHeader(poolBase, g_sslCache.cachedTruckStatsCtrlPtr, sch) &&
+                    sch.className == "HudTruckStatsUiController" && sch.nativeSizeFn == 0) {
+                    statsCtrlPtr = g_sslCache.cachedTruckStatsCtrlPtr;
+                } else {
+                    g_sslCache.cachedTruckStatsCtrlPtr = 0;
+                }
+            }
+            if (statsCtrlPtr == 0) {
+                const int idxHudMngr =
+                    ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionHudMngr);
+                uintptr_t hudMgrPtr = 0, ingamePtr = 0, ctrlMgrPtr = 0, ctrlsDict = 0;
+                SslObjHeader hmh, inh, cmh;
+                if (ReadFieldObj(gameSession, idxHudMngr, hudMgrPtr) &&
+                    ReadSslObjHeader(poolBase, hudMgrPtr, hmh) &&
+                    ReadFieldObj(hudMgrPtr,
+                                 ResolveSslFieldIdx(hmh.classInfo,
+                                                    SslFields::kHudStateMgrCurrentState),
+                                 ingamePtr) &&
+                    ReadSslObjHeader(poolBase, ingamePtr, inh) &&
+                    inh.className == "HudStateIngame" &&
+                    ReadFieldObj(ingamePtr,
+                                 ResolveSslFieldIdx(inh.classInfo,
+                                                    SslFields::kHudStateIngameControllersMgr),
+                                 ctrlMgrPtr) &&
+                    ReadSslObjHeader(poolBase, ctrlMgrPtr, cmh) &&
+                    ReadFieldObj(ctrlMgrPtr,
+                                 ResolveSslFieldIdx(cmh.classInfo,
+                                                    SslFields::kHudControllersMgrControllers),
+                                 ctrlsDict)) {
+                    std::vector<std::pair<std::string, SslVal>> ctrls;
+                    if (ReadSslDict(poolBase, ctrlsDict, ctrls, 256)) {
+                        for (const auto& [ckey, cv] : ctrls) {
+                            if (cv.tag() != kSslTagObject) continue;
+                            SslObjHeader vh;
+                            if (!ReadSslObjHeader(poolBase, cv.ptr(), vh)) continue;
+                            if (diag && diag->hudControllers.size() < 24) {
+                                diag->hudControllers.push_back(ckey + ":" + vh.className);
+                            }
+                            if (vh.className == "HudTruckStatsUiController" &&
+                                vh.nativeSizeFn == 0) {
+                                statsCtrlPtr = cv.ptr();
+                                g_sslCache.cachedTruckStatsCtrlPtr = statsCtrlPtr;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (statsCtrlPtr != 0) {
+                SslObjHeader sch;
+                if (ReadSslObjHeader(poolBase, statsCtrlPtr, sch) &&
+                    sch.className == "HudTruckStatsUiController" && sch.nativeSizeFn == 0) {
+                    uintptr_t infoViewPtr = 0;
+                    std::string infoSrc;
+                    uintptr_t statsDataPtr = 0;
+                    if (ReadFieldObj(
+                            statsCtrlPtr,
+                            ResolveSslFieldIdx(sch.classInfo, SslFields::kHudTruckStatsData),
+                            statsDataPtr)) {
+                        SslObjHeader sdh;
+                        if (ReadSslObjHeader(poolBase, statsDataPtr, sdh) &&
+                            sdh.className == "HudTruckStatsData" && sdh.nativeSizeFn == 0) {
+                            if (ReadFieldObj(
+                                    statsDataPtr,
+                                    ResolveSslFieldIdx(sdh.classInfo,
+                                                       SslFields::kHudTruckStatsDataActualInfo),
+                                    infoViewPtr)) {
+                                infoSrc = "data.truckActualInfo";
+                            }
+                        }
+                    }
+                    if (infoViewPtr == 0) {
+                        if (ReadFieldObj(
+                                statsCtrlPtr,
+                                ResolveSslFieldIdx(sch.classInfo,
+                                                   SslFields::kHudTruckStatsPrevInfo),
+                                infoViewPtr)) {
+                            infoSrc = "prevTruckInfo";
+                        }
+                    }
+                    if (infoViewPtr != 0) {
+                        SslObjHeader ivh;
+                        if (ReadSslObjHeader(poolBase, infoViewPtr, ivh) &&
+                            ivh.className == "TruckInfoPanelViewData" && ivh.nativeSizeFn == 0) {
+                            if (diag) {
+                                diag->truckInfoPanelPtr = infoViewPtr;
+                                diag->truckInfoSource = infoSrc;
+                                ReadFieldString(
+                                    infoViewPtr,
+                                    ResolveSslFieldIdx(ivh.classInfo,
+                                                       SslFields::kTruckInfoPanelTruckName),
+                                    diag->truckInfoName);
+                            }
+                            uintptr_t integValPtr = 0;
+                            if (ReadFieldObj(
+                                    infoViewPtr,
+                                    ResolveSslFieldIdx(ivh.classInfo,
+                                                       SslFields::kTruckInfoPanelIntegrity),
+                                    integValPtr)) {
+                                SslObjHeader vvh;
+                                if (ReadSslObjHeader(poolBase, integValPtr, vvh) &&
+                                    vvh.className == "TruckInfoPanelValueViewData" &&
+                                    vvh.nativeSizeFn == 0) {
+                                    float val = 0.0f, minV = 0.0f, maxV = 0.0f;
+                                    const bool gVal = ReadFieldFloat(
+                                        integValPtr,
+                                        ResolveSslFieldIdx(vvh.classInfo,
+                                                           SslFields::kTruckInfoPanelValValue),
+                                        val, 0.0f);
+                                    const bool gMin = ReadFieldFloat(
+                                        integValPtr,
+                                        ResolveSslFieldIdx(vvh.classInfo,
+                                                           SslFields::kTruckInfoPanelValMin),
+                                        minV, 0.0f);
+                                    const bool gMax = ReadFieldFloat(
+                                        integValPtr,
+                                        ResolveSslFieldIdx(vvh.classInfo,
+                                                           SslFields::kTruckInfoPanelValMax),
+                                        maxV, 0.0f);
+                                    if (gVal) {
+                                        if (gMin && gMax && maxV > minV) {
+                                            integrity =
+                                                std::clamp((val - minV) / (maxV - minV), 0.0f, 1.0f);
+                                        } else if (gMax && maxV > 0.0f) {
+                                            integrity = std::clamp(val / maxV, 0.0f, 1.0f);
+                                        } else if (val >= 0.0f && val <= 1.0f) {
+                                            integrity = val;
+                                        }
+                                        if (diag) {
+                                            diag->hasIntegrityRaw = true;
+                                            diag->integrityVal = val;
+                                            diag->integrityMin = minV;
+                                            diag->integrityMax = maxV;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    gs.truckStateKnown = anyVerified;
+    if (anyVerified) {
+        gs.handbrakeEngaged = handbrake;
+        gs.engineIgnited = haveEngine ? engineIgnited : true;
+        gs.awdEngaged = awd;
+        gs.diffLockEngaged = diffLock;
+        gs.isSubmerged = submerged;
+        gs.isSteaming = steaming;
+        gs.isCraneMode = craneMode;
+    } else {
+        gs.handbrakeEngaged = false;
+        gs.engineIgnited = true;
+        gs.awdEngaged = false;
+        gs.diffLockEngaged = false;
+        gs.isSubmerged = false;
+        gs.isSteaming = false;
+        gs.isCraneMode = false;
+    }
+    gs.truckIntegrity = integrity;
+}
+
+// Safely inspects LevelStatesController[11] truckAddonManager (native class, fields at +0x40,
+// MEMORY_MAPPINGS.md §12.4) and sample addonsGameData / cargoesCache entries for F6 probe.
+// Caller must hold g_sslCache.mu.
+void ProbeTruckAddonsManagerLocked(FILE* f, uintptr_t poolBase, uintptr_t gameSession,
+                                   const std::string& activeTruckId) {
+    std::fprintf(f, "\n--- TruckAddonsManager & XML CargoSlots Probe (§9.1/§9.3) ---\n");
+    if (poolBase == 0 || gameSession == 0) {
+        std::fprintf(f, "  (GameSession unavailable)\n");
+        return;
+    }
+    SslObjHeader gsh;
+    if (!ReadSslObjHeader(poolBase, gameSession, gsh) || gsh.className != "GameSession") {
+        std::fprintf(f, "  (GameSession header unreadable)\n");
+        return;
+    }
+
+    uintptr_t addonMgr = 0;
+    std::string sourcePath;
+    const int idxLvlStates =
+        ResolveSslFieldIdx(gsh.classInfo, SslFields::kGameSessionLevelStatesCtrl);
+    uintptr_t lvlStates = 0;
+    if (ReadFieldObj(gameSession, idxLvlStates, lvlStates)) {
+        SslObjHeader lsh;
+        if (ReadSslObjHeader(poolBase, lvlStates, lsh) &&
+            lsh.className == "LevelStatesController" && lsh.nativeSizeFn == 0) {
+            const int idxTam = ResolveSslFieldIdx(
+                lsh.classInfo, SslFields::kLevelStatesCtrlTruckAddonMgr);
+            if (ReadFieldObj(lvlStates, idxTam, addonMgr)) {
+                sourcePath = "LevelStatesController[" + std::to_string(idxTam) + "]";
+            }
+        }
+    }
+    if (addonMgr == 0) {
+        std::fprintf(f, "  (LevelStatesController.truckAddonManager is null/unreadable)\n");
+        return;
+    }
+
+    SslObjHeader amh;
+    if (!ReadSslObjHeader(poolBase, addonMgr, amh)) {
+        std::fprintf(f, "  truckAddonManager=%016llX (header unreadable)\n",
+                     static_cast<unsigned long long>(addonMgr));
+        return;
+    }
+
+    // Verify native fields_offset (+0x40 on build 26218478) by confirming [37] worldId is a string.
+    const int idxWorldId = ResolveSslFieldIdx(amh.classInfo, SslFields::kTruckAddonsMgrWorldId);
+    size_t fieldsOff = 0x40;
+    std::string worldId;
+    bool offsetVerified = false;
+    for (size_t candOff : {size_t(0x40), size_t(0x38), size_t(0x48), size_t(0x50), size_t(0x30)}) {
+        SslVal wv;
+        if (ReadNativeSslField(addonMgr, candOff, idxWorldId, wv) && wv.tag() == kSslTagString &&
+            ReadSslStringObj(wv.ptr(), worldId) && !worldId.empty()) {
+            fieldsOff = candOff;
+            offsetVerified = true;
+            break;
+        }
+    }
+
+    std::fprintf(f,
+                 "  src=%s ptr=%016llX class='%s' numFields=%d native=%016llX fieldsOff=0x%zX(%s) "
+                 "worldId='%s'\n",
+                 sourcePath.c_str(), static_cast<unsigned long long>(addonMgr),
+                 amh.className.c_str(), amh.numFields,
+                 static_cast<unsigned long long>(amh.nativeSizeFn), fieldsOff,
+                 offsetVerified ? "VERIFIED" : "assumed",
+                 worldId.empty() ? "-" : worldId.c_str());
+
+    auto dumpDictCount = [&](const SslFieldSpec& spec) -> uintptr_t {
+        const int idx = ResolveSslFieldIdx(amh.classInfo, spec);
+        SslVal v;
+        if (!ReadNativeSslField(addonMgr, fieldsOff, idx, v) || v.tag() != kSslTagObject ||
+            !IsUserPtr(v.ptr())) {
+            std::fprintf(f, "  [%2d] %-24s = (null/non-obj tag=0x%02X)\n", idx, spec.primaryName,
+                         v.tag());
+            return 0;
+        }
+        SslObjHeader dh;
+        uint32_t cnt = 0;
+        if (ReadSslObjHeader(poolBase, v.ptr(), dh) && dh.className == "dict" &&
+            ReadAt(v.ptr() + 0x40, cnt)) {
+            std::fprintf(f, "  [%2d] %-24s = %016llX dict(count=%u)\n", idx, spec.primaryName,
+                         static_cast<unsigned long long>(v.ptr()), cnt);
+            return v.ptr();
+        }
+        std::fprintf(f, "  [%2d] %-24s = %016llX cls='%s'\n", idx, spec.primaryName,
+                     static_cast<unsigned long long>(v.ptr()), dh.className.c_str());
+        return 0;
+    };
+
+    dumpDictCount(SslFields::kTruckAddonsMgrAddonsByCats);
+    dumpDictCount(SslFields::kTruckAddonsMgrOriginals);
+    const uintptr_t addonsDict = dumpDictCount(SslFields::kTruckAddonsMgrAddonsGameData);
+    const uintptr_t trucksDict = dumpDictCount(SslFields::kTruckAddonsMgrTrucksGameData);
+    dumpDictCount(SslFields::kTruckAddonsMgrUiDescs);
+    dumpDictCount(SslFields::kTruckAddonsMgrTrailersCache);
+    const uintptr_t cargoesDict = dumpDictCount(SslFields::kTruckAddonsMgrCargoesCache);
+    dumpDictCount(SslFields::kTruckAddonsMgrCargosByType);
+
+    auto dumpEntryHeader = [&](const char* label, const std::string& key, const SslVal& v) {
+        if (v.tag() != kSslTagObject || !IsUserPtr(v.ptr())) {
+            std::fprintf(f, "    %s key='%s' tag=0x%02X raw=%016llX\n", label, key.c_str(),
+                         v.tag(), static_cast<unsigned long long>(v.raw));
+            return;
+        }
+        SslObjHeader eh;
+        const bool okH = ReadSslObjHeader(poolBase, v.ptr(), eh);
+        std::fprintf(f, "    %s key='%s' obj=%016llX cls='%s' nf=%d native=%016llX\n", label,
+                     key.c_str(), static_cast<unsigned long long>(v.ptr()),
+                     okH ? eh.className.c_str() : "?", eh.numFields,
+                     static_cast<unsigned long long>(eh.nativeSizeFn));
+        uint8_t raw[0x40]{};
+        if (ReadBytes(v.ptr() + 0x30, raw, sizeof(raw))) {
+            for (size_t row = 0; row < sizeof(raw); row += 16) {
+                std::fprintf(f, "      +%02zX:", 0x30 + row);
+                for (size_t j = 0; j < 16; ++j) std::fprintf(f, " %02X", raw[row + j]);
+                std::fprintf(f, "  ");
+                for (size_t j = 0; j < 16; ++j) {
+                    const unsigned char c = raw[row + j];
+                    std::fprintf(f, "%c", (c >= 32 && c < 127) ? static_cast<char>(c) : '.');
+                }
+                std::fprintf(f, "\n");
+            }
+        }
+    };
+
+    if (addonsDict != 0) {
+        std::vector<std::pair<std::string, SslVal>> entries;
+        if (ReadSslDict(poolBase, addonsDict, entries, 20000)) {
+            int shown = 0;
+            for (const auto& [k, v] : entries) {
+                const bool preferred =
+                    k.find("sideboard") != std::string::npos ||
+                    k.find("flatbed") != std::string::npos ||
+                    (!activeTruckId.empty() && k.find(activeTruckId) != std::string::npos);
+                if (!preferred) continue;
+                dumpEntryHeader("addon", k, v);
+                if (++shown >= 3) break;
+            }
+            if (shown == 0) {
+                for (size_t i = 0; i < entries.size() && i < 3; ++i) {
+                    dumpEntryHeader("addon", entries[i].first, entries[i].second);
+                }
+            }
+        }
+    }
+
+    if (trucksDict != 0 && !activeTruckId.empty()) {
+        std::vector<std::pair<std::string, SslVal>> entries;
+        if (ReadSslDict(poolBase, trucksDict, entries, 512)) {
+            for (const auto& [k, v] : entries) {
+                if (k == activeTruckId || k.find(activeTruckId) != std::string::npos) {
+                    dumpEntryHeader("truckXml", k, v);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (cargoesDict != 0) {
+        std::vector<std::pair<std::string, SslVal>> entries;
+        if (ReadSslDict(poolBase, cargoesDict, entries, 512)) {
+            for (size_t i = 0; i < entries.size() && i < 3; ++i) {
+                dumpEntryHeader("cargo", entries[i].first, entries[i].second);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+void ReadGameUiState(GameState& gs) {
+    if (gs.base == 0 || !gs.buildOk) {
+        gs.uiStateKnown = false;
+        gs.inMapScreen = false;
+        gs.inMenuOrGarage = false;
+        gs.inPhotoMode = false;
+        gs.hudVisibleInGame = true;
+        gs.activeHudStateName.clear();
+        return;
+    }
+    const ActiveNativeAddrs addrs = GetActiveNativeAddrs();
+    if (!addrs.ready) {
+        gs.uiStateKnown = false;
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(g_sslCache.mu);
+        ReadGameUiStateLocked(addrs, gs.base, g_sslCache.poolBase, g_sslCache.gameSessionObj, gs);
+    } catch (...) {
+        gs.uiStateKnown = false;
+    }
+}
+
+void ReadTruckLiveState(GameState& gs) {
+    if (gs.base == 0 || !gs.buildOk || !gs.valid) {
+        gs.truckStateKnown = false;
+        gs.isCraneMode = false;
+        gs.truckIntegrity = -1.0f;
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(g_sslCache.mu);
+        ReadTruckLiveStateLocked(g_sslCache.poolBase, g_sslCache.gameSessionObj, gs);
+    } catch (...) {
+        gs.truckStateKnown = false;
+    }
+}
 
 bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                   bool forceRescanCtrl, bool* hasLiveWaypoints, const GameState* gs,
                   float overpackRadiusMeters, bool readOnlyProbe) {
     if (hasLiveWaypoints) *hasLiveWaypoints = false;
     if (base == 0) return false;
+    const ActiveNativeAddrs addrs = GetActiveNativeAddrs();
+    if (!addrs.ready || addrs.sslStringPoolRva == 0) return false;
     try {
         std::lock_guard<std::mutex> lock(g_sslCache.mu);
 
         uintptr_t poolBase = 0;
-        if (!ReadAt(base + kSslStringPoolRva, poolBase) || !IsUserPtr(poolBase)) return false;
+        if (!ReadAt(base + addrs.sslStringPoolRva, poolBase) || !IsUserPtr(poolBase)) return false;
         if (poolBase != g_sslCache.poolBase) {
             g_sslCache.poolBase = poolBase;
             g_classMetaCache.clear();
+            g_sslCache.fieldCache.Reset(poolBase);
             g_sslCache.offSaveSystem = 0;
             g_sslCache.offTrackedCtrl = 0;
             g_sslCache.offGameSession = 0;
@@ -3392,6 +4752,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             g_sslCache.saveSystemObj = 0;
             g_sslCache.trackedCtrlObj = 0;
             g_sslCache.gameSessionObj = 0;
+            g_sslCache.cachedTruckStatePtr = 0;
+            g_sslCache.cachedTruckStateForTruck = 0;
+            g_sslCache.cachedTruckStatsCtrlPtr = 0;
             g_sslCache.cachedSlowSlot = -1;
             g_sslCache.cachedSlowData.reset();
             g_sslCache.cachedSlowHashValid = false;
@@ -3455,18 +4818,36 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
 
         uintptr_t fallbackObjStatesDict = 0;
         if (saveValid) {
-            ReadFieldString(saveObj, 5, fresh.lastLevel);
-            ReadFieldFloat(saveObj, 7, fresh.gameTime, -1.0f);
+            SslObjHeader soh;
+            const uintptr_t saveCls =
+                ReadSslObjHeader(poolBase, saveObj, soh) ? soh.classInfo : 0;
+            const int idxLastLevel = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjLastLoadedLevel);
+            const int idxGameTime = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjGameTime);
+            const int idxMetric = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjMetricSystem);
+            const int idxObjStates = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjObjectiveStates);
+            const int idxFinished = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjFinishedObjs);
+            const int idxDiscovered = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjDiscoveredObjs);
+            const int idxTracked = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjTrackedObjective);
+            const int idxWatchpoints =
+                ResolveSslFieldIdx(saveCls, SslFields::kSaveObjWatchPointsData);
+            const int idxUpgrades =
+                ResolveSslFieldIdx(saveCls, SslFields::kSaveObjUpgradesGiverData);
+            const int idxCargoCounts =
+                ResolveSslFieldIdx(saveCls, SslFields::kSaveObjCargoLoadingCounts);
+            const int idxWaypoints = ResolveSslFieldIdx(saveCls, SslFields::kSaveObjWaypoints);
+
+            ReadFieldString(saveObj, idxLastLevel, fresh.lastLevel);
+            ReadFieldFloat(saveObj, idxGameTime, fresh.gameTime, -1.0f);
             int metricEnum = 0;
-            if (ReadFieldInt(saveObj, 13, metricEnum, 0)) {
+            if (ReadFieldInt(saveObj, idxMetric, metricEnum, 0)) {
                 fresh.metricSystem = (metricEnum == 0);  // MetricSystems::SI == 0
             }
-            ReadFieldString(saveObj, 21, fresh.tracked);
-            ReadFieldObj(saveObj, 17, fallbackObjStatesDict);
+            ReadFieldString(saveObj, idxTracked, fresh.tracked);
+            ReadFieldObj(saveObj, idxObjStates, fallbackObjStatesDict);
 
-            // [18] finishedObjs: array<string>
+            // finishedObjs: array<string>
             uintptr_t arrPtr = 0;
-            if (ReadFieldObj(saveObj, 18, arrPtr)) {
+            if (ReadFieldObj(saveObj, idxFinished, arrPtr)) {
                 std::vector<SslVal> arr;
                 if (ReadSslArray(poolBase, arrPtr, arr, 4096)) {
                     for (const SslVal& v : arr) {
@@ -3477,8 +4858,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
             }
 
-            // [20] discoveredObjectives: array<string>
-            if (ReadFieldObj(saveObj, 20, arrPtr)) {
+            // discoveredObjectives: array<string>
+            if (ReadFieldObj(saveObj, idxDiscovered, arrPtr)) {
                 std::vector<SslVal> arr;
                 if (ReadSslArray(poolBase, arrPtr, arr, 4096)) {
                     for (const SslVal& v : arr) {
@@ -3489,8 +4870,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
             }
 
-            // Slow-changing large nested dictionaries ([25] watchPointsData, [26] upgradesGiverData,
-            // [29] cargoLoadingCounts ~505 warehouse stock dicts) are refreshed at 1 Hz instead of
+            // Slow-changing large nested dictionaries (watchPointsData, upgradesGiverData,
+            // cargoLoadingCounts ~505 warehouse stock dicts) are refreshed at 1 Hz instead of
             // 10 Hz, cutting SSL ReadProcessMemory syscall volume by ~85%.
             const bool slowDue =
                 forceRescanCtrl || !g_sslCache.cachedSlowData ||
@@ -3502,9 +4883,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 g_sslCache.cachedSlowSlot = slotIndex;
                 auto nextSlow = std::make_shared<SlowSaveData>();
 
-                // [25] watchPointsData: WatchpointsOpenedStatus -> [0] data: dict<string, dict<string, bool>>
+                // watchPointsData: WatchpointsOpenedStatus -> [0] data: dict<string, dict<string, bool>>
                 uintptr_t wpdObj = 0;
-                if (ReadFieldObj(saveObj, 25, wpdObj)) {
+                if (ReadFieldObj(saveObj, idxWatchpoints, wpdObj)) {
                     SslObjHeader wh;
                     uintptr_t wpdDict = 0;
                     if (ReadSslObjHeader(poolBase, wpdObj, wh) &&
@@ -3527,8 +4908,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                     }
                 }
 
-                // [26] upgradesGiverData: dict<string, dict<string, int>> (>= 2 collected)
-                if (ReadFieldObj(saveObj, 26, dictPtr)) {
+                // upgradesGiverData: dict<string, dict<string, int>> (>= 2 collected)
+                if (ReadFieldObj(saveObj, idxUpgrades, dictPtr)) {
                     std::vector<std::pair<std::string, SslVal>> outer;
                     if (ReadSslDict(poolBase, dictPtr, outer, 512)) {
                         for (const auto& [lvl, v] : outer) {
@@ -3545,8 +4926,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                     }
                 }
 
-                // [29] cargoLoadingCounts: dict<string, dict<string, int>>
-                if (ReadFieldObj(saveObj, 29, dictPtr)) {
+                // cargoLoadingCounts: dict<string, dict<string, int>>
+                if (ReadFieldObj(saveObj, idxCargoCounts, dictPtr)) {
                     std::vector<std::pair<std::string, SslVal>> outer;
                     if (ReadSslDict(poolBase, dictPtr, outer, 4096)) {
                         for (const auto& [zoneKey, v] : outer) {
@@ -3562,37 +4943,55 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                         }
                     }
                 }
-                // Live warehouse stock. GameSession[65] LoadingCargoManager[0] is the runtime
-                // dict of CargoStorage keyed by "level || zone"; CargoStorage[3] maps cargo ->
-                // count (-1 = unlimited). SaveSystem[29] only mirrors it at save time, so this
-                // is what keeps "N left" correct right after cargo is taken.
+                // Live warehouse stock. GameSession.loadingCargoManager -> LoadingCargoManager[0]
+                // is the runtime dict of CargoStorage keyed by "level || zone"; CargoStorage[3]
+                // maps cargo -> count (-1 = unlimited).
                 if (g_sslCache.gameSessionObj != 0) {
+                    SslObjHeader gsh;
+                    const uintptr_t gsCls =
+                        ReadSslObjHeader(poolBase, g_sslCache.gameSessionObj, gsh) ? gsh.classInfo
+                                                                                   : 0;
+                    const int idxLcm =
+                        ResolveSslFieldIdx(gsCls, SslFields::kGameSessionLoadingCargoMgr);
                     uintptr_t lcm = 0;
                     uintptr_t stockDict = 0;
-                    if (ReadFieldObj(g_sslCache.gameSessionObj, 65, lcm) &&
-                        ReadFieldObj(lcm, 0, stockDict)) {
-                        std::vector<std::pair<std::string, SslVal>> outer;
-                        if (ReadSslDict(poolBase, stockDict, outer, 4096)) {
-                            std::unordered_map<std::string,
-                                               std::unordered_map<std::string, int>>
-                                live;
-                            for (const auto& [zoneKey, v] : outer) {
-                                if (v.tag() != kSslTagObject) continue;
-                                uintptr_t cargoDict = 0;
-                                if (!ReadFieldObj(v.ptr(), 3, cargoDict)) continue;
-                                std::vector<std::pair<std::string, SslVal>> inner;
-                                if (!ReadSslDict(poolBase, cargoDict, inner, 128)) continue;
-                                auto& bucket = live[zoneKey];
-                                for (const auto& [cargoType, cv] : inner) {
-                                    if (cv.tag() == kSslTagInt && !cargoType.empty()) {
-                                        bucket[cargoType] = cv.asInt();
+                    if (ReadFieldObj(g_sslCache.gameSessionObj, idxLcm, lcm)) {
+                        SslObjHeader lcmh;
+                        const int idxStor =
+                            ReadSslObjHeader(poolBase, lcm, lcmh)
+                                ? ResolveSslFieldIdx(lcmh.classInfo,
+                                                     SslFields::kLoadingCargoStorageById)
+                                : SslFields::kLoadingCargoStorageById.fallbackIdx;
+                        if (ReadFieldObj(lcm, idxStor, stockDict)) {
+                            std::vector<std::pair<std::string, SslVal>> outer;
+                            if (ReadSslDict(poolBase, stockDict, outer, 4096)) {
+                                std::unordered_map<std::string,
+                                                   std::unordered_map<std::string, int>>
+                                    live;
+                                for (const auto& [zoneKey, v] : outer) {
+                                    if (v.tag() != kSslTagObject) continue;
+                                    SslObjHeader csh;
+                                    const int idxPacks =
+                                        ReadSslObjHeader(poolBase, v.ptr(), csh)
+                                            ? ResolveSslFieldIdx(csh.classInfo,
+                                                                 SslFields::kCargoStoragePacks)
+                                            : SslFields::kCargoStoragePacks.fallbackIdx;
+                                    uintptr_t cargoDict = 0;
+                                    if (!ReadFieldObj(v.ptr(), idxPacks, cargoDict)) continue;
+                                    std::vector<std::pair<std::string, SslVal>> inner;
+                                    if (!ReadSslDict(poolBase, cargoDict, inner, 128)) continue;
+                                    auto& bucket = live[zoneKey];
+                                    for (const auto& [cargoType, cv] : inner) {
+                                        if (cv.tag() == kSslTagInt && !cargoType.empty()) {
+                                            bucket[cargoType] = cv.asInt();
+                                        }
                                     }
                                 }
-                            }
-                            if (!live.empty()) {
-                                for (auto& [zk, zbucket] : live) {
-                                    auto& dst = nextSlow->cargoStock[zk];
-                                    for (const auto& [cid, cnt] : zbucket) dst[cid] = cnt;
+                                if (!live.empty()) {
+                                    for (auto& [zk, zbucket] : live) {
+                                        auto& dst = nextSlow->cargoStock[zk];
+                                        for (const auto& [cid, cnt] : zbucket) dst[cid] = cnt;
+                                    }
                                 }
                             }
                         }
@@ -3608,8 +5007,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             fresh.slowDataHash = g_sslCache.cachedSlowHash;
             fresh.slowDataHashValid = g_sslCache.cachedSlowHashValid;
 
-            // [31] waypoints: dict<string, array<MinimapPointInfo>> — check whether any exist
-            if (hasLiveWaypoints && ReadFieldObj(saveObj, 31, dictPtr)) {
+            // waypoints: dict<string, array<MinimapPointInfo>> — check whether any exist
+            if (hasLiveWaypoints && ReadFieldObj(saveObj, idxWaypoints, dictPtr)) {
                 std::vector<std::pair<std::string, SslVal>> wpMaps;
                 if (ReadSslDict(poolBase, dictPtr, wpMaps, 256)) {
                     for (const auto& [lvl, v] : wpMaps) {
@@ -3628,20 +5027,36 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
         // ObjectiveStatusStorage (the live objects SnowRunner's own HUD reads).
         uintptr_t activeObjStatesDict = fallbackObjStatesDict;
         if (ctrlValid) {
+            SslObjHeader tch, osh;
+            const uintptr_t tcCls =
+                ReadSslObjHeader(poolBase, g_sslCache.trackedCtrlObj, tch) ? tch.classInfo : 0;
+            const uintptr_t osCls =
+                ReadSslObjHeader(poolBase, objStatusMng, osh) ? osh.classInfo : 0;
+
+            const int idxCtrlTracked =
+                ResolveSslFieldIdx(tcCls, SslFields::kTrackedCtrlTrackedObjective);
+            const int idxObjStatus = ResolveSslFieldIdx(osCls, SslFields::kObjStatusObjStatus);
+            const int idxObjFinished = ResolveSslFieldIdx(osCls, SslFields::kObjStatusObjFinished);
+            const int idxDiscoveredObj =
+                ResolveSslFieldIdx(osCls, SslFields::kObjStatusDiscoveredObj);
+            const int idxCurrentLevel =
+                ResolveSslFieldIdx(osCls, SslFields::kObjStatusCurrentLevel);
+
             std::string ctrlTracked;
-            if (ReadFieldString(g_sslCache.trackedCtrlObj, 3, ctrlTracked)) {
+            if (ReadFieldString(g_sslCache.trackedCtrlObj, idxCtrlTracked, ctrlTracked)) {
                 fresh.tracked = std::move(ctrlTracked);
             }
             std::string liveObjLevel;
-            if (ReadFieldString(objStatusMng, 69, liveObjLevel) && !liveObjLevel.empty()) {
+            if (ReadFieldString(objStatusMng, idxCurrentLevel, liveObjLevel) &&
+                !liveObjLevel.empty()) {
                 fresh.lastLevel = std::move(liveObjLevel);
             }
 
-            // [41] objFinished: dict<string, bool> — union with SaveObject[18] finishedObjs
+            // objFinished: dict<string, bool> — union with SaveObject.finishedObjs
             // rather than clearing, because ObjectiveStatusStorage may hold only a session/region
             // subset while SaveObject retains all previously completed bridges and contracts.
             uintptr_t finDict = 0;
-            if (ReadFieldObj(objStatusMng, 41, finDict)) {
+            if (ReadFieldObj(objStatusMng, idxObjFinished, finDict)) {
                 std::vector<std::pair<std::string, SslVal>> finEntries;
                 if (ReadSslDict(poolBase, finDict, finEntries, 4096)) {
                     for (const auto& [oid, v] : finEntries) {
@@ -3654,9 +5069,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
             }
 
-            // [45] discoveredObj: array<string> — union with SaveObject[19] discoveredObjs.
+            // discoveredObj: array<string> — union with SaveObject.discoveredObjectives.
             uintptr_t discArr = 0;
-            if (ReadFieldObj(objStatusMng, 45, discArr)) {
+            if (ReadFieldObj(objStatusMng, idxDiscoveredObj, discArr)) {
                 std::vector<SslVal> arr;
                 if (ReadSslArray(poolBase, discArr, arr, 4096)) {
                     for (const SslVal& v : arr) {
@@ -3669,9 +5084,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
             }
 
-            // [40] objStatus: dict<string, ObjectiveState>
+            // objStatus: dict<string, ObjectiveState>
             uintptr_t liveStatusDict = 0;
-            if (ReadFieldObj(objStatusMng, 40, liveStatusDict)) {
+            if (ReadFieldObj(objStatusMng, idxObjStatus, liveStatusDict)) {
                 SslObjHeader dh;
                 if (ReadSslObjHeader(poolBase, liveStatusDict, dh) && dh.className == "dict") {
                     activeObjStatesDict = liveStatusDict;
@@ -3744,8 +5159,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             }
 
             if (netMgr != 0) {
-                ReadLiveCarriedCargos(base, poolBase, netMgr, gs->position, overpackRadiusMeters,
-                                      fresh);
+                ReadLiveCarriedCargos(base, addrs.rigidBodyVtableRva, poolBase, netMgr,
+                                      gs->position, overpackRadiusMeters, fresh);
                 if (fresh.totalCarriedUnits == 0) fresh.cargoTelemetryValid = false;
             }
             // Co-op: only fall back to the level dict when the network source yielded nothing.
@@ -3762,18 +5177,38 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                                 nullptr, nullptr, !readOnlyProbe);
 
             // Cargo on the crane hook / winch leaves levelSpawnedCargoById without entering a
-            // bed slot, so both sources lose it. Infer those units from the world drop.
+            // bed slot, so both sources lose it. Infer those units from the world drop, gated by
+            // live TruckInputState.isCraneMode awareness when available to avoid false crane holds
+            // while driving normally without a crane.
             if (!readOnlyProbe && worldOk && !fresh.lastLevel.empty() &&
                 gs->levelId == fresh.lastLevel) {
+                const double nowSec =
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+                static double s_lastCraneActiveSec = -1e9;
+                if (gs->truckStateKnown && gs->isCraneMode) {
+                    s_lastCraneActiveSec = nowSec;
+                }
+                const bool craneRecentlyActive =
+                    gs->isCraneMode || ((nowSec - s_lastCraneActiveSec) <= 15.0);
+                float effectiveCraneSpeed = gs->speedKmh;
+                if (gs->truckStateKnown) {
+                    if (gs->isCraneMode) {
+                        // Allow stationary crane hook picks to register immediately.
+                        effectiveCraneSpeed = std::max(gs->speedKmh, 5.0f);
+                    } else if (!craneRecentlyActive && g_heldCargo.Held().empty()) {
+                        // Suppress new crane-hold inferences when not in/recently in crane mode.
+                        effectiveCraneSpeed = 0.0f;
+                    }
+                }
+
                 std::unordered_map<std::string, int> packedNow;
                 for (const auto& [cid, cc] : fresh.carriedCargos) {
                     if (cc.packedCount > 0) packedNow[cid] = cc.packedCount;
                 }
                 std::string heldDetail;
-                g_heldCargo.Update(worldNow, packedNow, s_hwDelivered, gs->speedKmh,
-                                   std::chrono::duration<double>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count(),
+                g_heldCargo.Update(worldNow, packedNow, s_hwDelivered, effectiveCraneSpeed, nowSec,
                                    &heldDetail);
                 if (!heldDetail.empty()) Log("live-save: held cargo [%s]", heldDetail.c_str());
                 for (const auto& [cid, n] : g_heldCargo.Held()) {
@@ -3863,6 +5298,7 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
 
         const GameState& probeGs = gsSnapshot;
 
+        const ActiveNativeAddrs addrs = GetActiveNativeAddrs();
         SaveState live;
         bool hasWps = false;
         const bool liveOk =
@@ -3956,8 +5392,8 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
         if (sessValid && netMgr != 0 && probeGs.valid) {
             SaveState diagSave;
             CargoProbeStats cdiag;
-            ReadLiveCarriedCargos(base, g_sslCache.poolBase, netMgr, probeGs.position, 26.0f,
-                                  diagSave, &cdiag);
+            ReadLiveCarriedCargos(base, addrs.rigidBodyVtableRva, g_sslCache.poolBase, netMgr,
+                                  probeGs.position, 26.0f, diagSave, &cdiag);
             std::fprintf(
                 f,
                 "\n--- Cargo Telemetry Diagnostics (MrNetEntityManager[8]) ---\n"
@@ -4100,9 +5536,9 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
         }
 
         // Also probe combine::TRUCK_CARGOES singleton (+0x10 sslVAL) for live diagnostics.
-        {
+        if (addrs.truckCargoesRva != 0) {
             uintptr_t tcMgr = 0;
-            if (ReadAt(base + kTruckCargoesRva, tcMgr) && IsUserPtr(tcMgr)) {
+            if (ReadAt(base + addrs.truckCargoesRva, tcMgr) && IsUserPtr(tcMgr)) {
                 SslVal sv;
                 if (ReadAt(tcMgr + 0x10, sv.raw)) {
                     std::fprintf(f, "\n--- combine::TRUCK_CARGOES (%016llX) ---\n",
@@ -4177,6 +5613,146 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
             }
         }
 
+        // 1. UI & Driving State Diagnostics
+        {
+            GameState diagGs = probeGs;
+            GameUiProbeDiag uiDiag;
+            TruckLiveProbeDiag truckDiag;
+            ReadGameUiStateLocked(addrs, base, g_sslCache.poolBase, g_sslCache.gameSessionObj,
+                                  diagGs, &uiDiag);
+            if (sessValid) {
+                ReadTruckLiveStateLocked(g_sslCache.poolBase, g_sslCache.gameSessionObj, diagGs,
+                                         &truckDiag);
+            }
+            std::fprintf(f, "\n--- UI & Driving State Diagnostics ---\n");
+            std::fprintf(f, "  build: exact=%d patchFallbackActive=%d buildOk=%d\n",
+                         addrs.exactBuild ? 1 : 0, probeGs.patchFallbackActive ? 1 : 0,
+                         probeGs.buildOk ? 1 : 0);
+            std::fprintf(f,
+                         "  MINIMAP_NAVIGATION=%016llX (rva=0x%llX) inMapScreen=%d\n",
+                         static_cast<unsigned long long>(uiDiag.minimapNavPtr),
+                         static_cast<unsigned long long>(addrs.minimapNavRva),
+                         diagGs.inMapScreen ? 1 : 0);
+            std::fprintf(
+                f,
+                "  HudStateManagerMr=%016llX currentState=%016llX class='%s' isEnabled=%d(%s) "
+                "statesStack=%d\n",
+                static_cast<unsigned long long>(uiDiag.hudMgrPtr),
+                static_cast<unsigned long long>(uiDiag.currentStatePtr),
+                uiDiag.hudStateClass.empty() ? "-" : uiDiag.hudStateClass.c_str(),
+                uiDiag.hudIsEnabled ? 1 : 0, uiDiag.hasHudEnabled ? "read" : "n/a",
+                uiDiag.statesStackCount);
+            std::fprintf(
+                f,
+                "  GameStatesManager.curState='%s' Garage.isActive=%d(%s) IngameMenu.isShown=%d(%s)\n",
+                uiDiag.gameStateClass.empty() ? "-" : uiDiag.gameStateClass.c_str(),
+                uiDiag.garageActive ? 1 : 0, uiDiag.hasGarageActive ? "read" : "n/a",
+                uiDiag.ingameMenuShown ? 1 : 0, uiDiag.hasIngameMenuShown ? "read" : "n/a");
+            std::fprintf(
+                f,
+                "  uiDerived: uiStateKnown=%d inMap=%d inMenuOrGarage=%d inPhotoMode=%d "
+                "hudVisible=%d activeHudState='%s'\n",
+                diagGs.uiStateKnown ? 1 : 0, diagGs.inMapScreen ? 1 : 0,
+                diagGs.inMenuOrGarage ? 1 : 0, diagGs.inPhotoMode ? 1 : 0,
+                diagGs.hudVisibleInGame ? 1 : 0,
+                diagGs.activeHudStateName.empty() ? "-" : diagGs.activeHudStateName.c_str());
+            std::fprintf(
+                f,
+                "  TrucksManager=%016llX curTruck=%016llX InputCtrl=%016llX isEngineWorking=%d(%s) "
+                "winchActive=%d\n",
+                static_cast<unsigned long long>(truckDiag.trucksMgrPtr),
+                static_cast<unsigned long long>(truckDiag.curTruckPtr),
+                static_cast<unsigned long long>(truckDiag.inputCtrlPtr),
+                truckDiag.engineWorking ? 1 : 0, truckDiag.hasEngineWorking ? "read" : "n/a",
+                truckDiag.winchActive ? 1 : 0);
+            std::fprintf(
+                f,
+                "  TruckInputState=%016llX handBrake=%d isCraneMode=%d isAdvancedMode=%d\n",
+                static_cast<unsigned long long>(truckDiag.inputStatePtr),
+                truckDiag.inputHandBrake ? 1 : 0, truckDiag.inputCraneMode ? 1 : 0,
+                truckDiag.inputAdvancedMode ? 1 : 0);
+            std::fprintf(
+                f,
+                "  TruckEffectsHandler=%016llX curTruck=%016llX subscribedDict=%016llX "
+                "(entries=%zu valOff=0x%zX sampleValCls='%s')\n",
+                static_cast<unsigned long long>(truckDiag.effectsHandlerPtr),
+                static_cast<unsigned long long>(truckDiag.handlerCurTruckPtr),
+                static_cast<unsigned long long>(truckDiag.subscribedDictPtr),
+                truckDiag.subscribedEntries, truckDiag.subscribedValOff,
+                truckDiag.subscribedSampleValCls.empty()
+                    ? "-"
+                    : truckDiag.subscribedSampleValCls.c_str());
+            std::fprintf(
+                f,
+                "  TruckState=%016llX (match=%s): submerged=%d gear=%d wasHb=%d wasDiff=%d "
+                "wasAwd=%d steaming=%d ignited=%d\n",
+                static_cast<unsigned long long>(truckDiag.truckStatePtr),
+                truckDiag.truckStateMatchBy.empty() ? "none" : truckDiag.truckStateMatchBy.c_str(),
+                truckDiag.tsSubmerged ? 1 : 0, truckDiag.prevGear,
+                truckDiag.tsWasHandbrake ? 1 : 0, truckDiag.tsWasDiffLock ? 1 : 0,
+                truckDiag.tsWasAwd ? 1 : 0, truckDiag.tsIsSteaming ? 1 : 0,
+                truckDiag.tsIsEngineIgnited ? 1 : 0);
+            if (!truckDiag.hudControllers.empty()) {
+                std::fprintf(f, "  HudControllers (%zu):", truckDiag.hudControllers.size());
+                for (const std::string& hc : truckDiag.hudControllers) {
+                    std::fprintf(f, " %s", hc.c_str());
+                }
+                std::fprintf(f, "\n");
+            }
+            std::fprintf(
+                f,
+                "  TruckInfoPanelViewData=%016llX (src=%s truck='%s') integrityRaw=%d "
+                "(val=%.3f min=%.3f max=%.3f -> norm=%.3f)\n",
+                static_cast<unsigned long long>(truckDiag.truckInfoPanelPtr),
+                truckDiag.truckInfoSource.empty() ? "-" : truckDiag.truckInfoSource.c_str(),
+                truckDiag.truckInfoName.empty() ? "-" : truckDiag.truckInfoName.c_str(),
+                truckDiag.hasIntegrityRaw ? 1 : 0, truckDiag.integrityVal, truckDiag.integrityMin,
+                truckDiag.integrityMax, diagGs.truckIntegrity);
+            std::fprintf(
+                f,
+                "  truckDerived: known=%d hb=%d eng=%d awd=%d diff=%d sub=%d stm=%d crane=%d "
+                "integrity=%.3f\n",
+                diagGs.truckStateKnown ? 1 : 0, diagGs.handbrakeEngaged ? 1 : 0,
+                diagGs.engineIgnited ? 1 : 0, diagGs.awdEngaged ? 1 : 0,
+                diagGs.diffLockEngaged ? 1 : 0, diagGs.isSubmerged ? 1 : 0,
+                diagGs.isSteaming ? 1 : 0, diagGs.isCraneMode ? 1 : 0, diagGs.truckIntegrity);
+        }
+
+        // 2. TruckAddonsManager & XML CargoSlots Probe (§9.1 / §9.3)
+        if (sessValid) {
+            ProbeTruckAddonsManagerLocked(f, g_sslCache.poolBase, g_sslCache.gameSessionObj,
+                                          probeGs.truckId);
+        }
+
+        // 3. Dynamic Field-Name Resolution Audit
+        {
+            const std::vector<SslFieldAuditEntry> audit = g_sslCache.fieldCache.SnapshotAudit();
+            size_t liveMatched = 0, shifted = 0, fallbacks = 0;
+            for (const SslFieldAuditEntry& e : audit) {
+                if (e.resolvedLive) {
+                    ++liveMatched;
+                    if (e.indexShifted) ++shifted;
+                } else {
+                    ++fallbacks;
+                }
+            }
+            std::fprintf(f, "\n--- Dynamic Field-Name Resolution Audit ---\n");
+            std::fprintf(
+                f,
+                "  cachedClasses=%zu auditedFields=%zu liveMatched=%zu shifted=%zu fallbacks=%zu\n",
+                g_sslCache.fieldCache.CachedClassCount(), audit.size(), liveMatched, shifted,
+                fallbacks);
+            for (const SslFieldAuditEntry& e : audit) {
+                const char* status = !e.resolvedLive ? "FALLBACK"
+                                                     : (e.indexShifted ? "LIVE_SHIFTED" : "LIVE_OK");
+                std::fprintf(f, "  %s.%s -> idx=%d (fallback=%d) [%s] hits=%llu/%llu\n",
+                             e.className.empty() ? "?" : e.className.c_str(), e.fieldName.c_str(),
+                             e.resolvedIndex, e.fallbackIndex, status,
+                             static_cast<unsigned long long>(e.liveHits),
+                             static_cast<unsigned long long>(e.liveHits + e.fallbackHits));
+            }
+        }
+
         std::fclose(f);
         Log("probe: wrote VXNQRQoL-probe.txt (liveOk=%d tracked=%s)", liveOk ? 1 : 0,
             live.tracked.c_str());
@@ -4190,8 +5766,14 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
 bool ReadLiveLevel(uintptr_t base, std::string& levelId) {
     levelId.clear();
     if (base == 0) return false;
+    const ActiveNativeAddrs addrs = GetActiveNativeAddrs();
+    if (!addrs.ready || addrs.gameLogicRva == 0) return false;
     uintptr_t gameLogic = 0;
-    if (!ReadAt(base + kGameLogicRva, gameLogic) || gameLogic == 0) return false;
+    if (!ReadAt(base + addrs.gameLogicRva, gameLogic) || gameLogic == 0) return false;
+    if (!addrs.exactBuild && addrs.gameLogicVtableRva != 0) {
+        uintptr_t glVt = 0;
+        if (!ReadAt(gameLogic, glVt) || glVt != base + addrs.gameLogicVtableRva) return false;
+    }
     uint64_t length = 0;
     if (!ReadAt(gameLogic + kGameLogicLevelLen, length) || length < 6 || length > 63)
         return false;

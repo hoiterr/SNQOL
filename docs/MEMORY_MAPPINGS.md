@@ -1538,3 +1538,31 @@ in user range). Pick the candidate where a known string/int field matches its de
 
 `PlayerInfoPanelViewData` has several instances because the HUD keeps per-context snapshots;
 use the one referenced by the active HUD controller rather than the first match.
+
+---
+
+## 13. HUD v3 Patch-Resilient Resolvers & Newly Wired Readers (`src/game/`)
+
+### 13.1 Dynamic SSL Field-Name Resolution (`src/game/ssl_schema.h/.cpp`)
+- **Status:** *schema-verified / unit-tested (offline synthetic buffers); live-audit via `F6` probe*.
+- Parses `sslCLASS_INFO` (`+0x58` `members`, `+0x60` `memberCount`, `+0x88` `fieldTable`, `+0x90` `numFields`) against `g_sslStringPool` once per class pointer and caches `fieldName -> fieldIndex` in `SslFieldCache`.
+- Every SSL read in `src/game.cpp` queries `SslFieldCache` by canonical field name (`SslFields::*`) and falls back to the live-verified Steam build `26218478` index if a descriptor is unreadable.
+- `F6` writes `--- Dynamic Field-Name Resolution Audit ---` to `VXNQRQoL-probe.txt` showing `live` vs `fallback` hits and any `SHIFTED` index deltas after a game patch.
+
+### 13.2 PE64 / MSVC x64 RTTI Patch Fallback (`src/game/sig_scan.h/.cpp`)
+- **Status:** *unit-tested on synthetic PE64 images; dormant on build `26218478` (hash match uses exact verified RVAs)*.
+- Activates only when `SnowRunner.exe` SHA-256 differs from `D46623B23808D19A40F7EBEEC15332D11F97317637EC4D4E072A501BC78A77C8`.
+- Walks PE64 `.rdata`/`.data` sections for MSVC x64 RTTI `TypeDescriptor` -> `CompleteObjectLocator` (`signature==1`, `pSelf` check) -> `vtable[-1]` for `combine::TRUCK_CONTROL`, `combine::GAME_LOGIC`, `combine::MINIMAP_NAVIGATION`, `combine::TRUCK_CARGOES`, `combine::TRUCK_ADDON_MODEL`, and `hkpRigidBody`, then validates `.data` singleton slots and `g_sslStringPool` (`"array\0dict\0"` + `"SaveSystem"` + `"TrackedObjectivesController"`).
+- Strict gating: `gs.patchFallbackActive` is set only when `(HasTruckControl() || HasGameLogic()) && HasSslStringPool()` validates; otherwise degrades cleanly to disk `CompleteSave*.cfg`.
+
+### 13.3 Newly Wired UI & Driving State Readers (`ReadGameUiState` / `ReadTruckLiveState`)
+| Target | Path | Fields Read | Verification Status |
+|---|---|---|---|
+| Map screen open | `combine::MINIMAP_NAVIGATION` (`base + 0x2A93BB0`) | Non-null instance pointer -> `gs.inMapScreen` | *live-verified* (§1.3) |
+| Active HUD state | `GameSession[48] hudMngr -> [2] currentState` | Class name (`HudStateIngame`, `ConnectFsmStatePhotoMode`, etc.), `HudStateIngame[5] isEnabled` -> `gs.hudVisibleInGame`, `gs.inMenuOrGarage`, `gs.inPhotoMode` | *schema-verified / probe-ready* (`F6` dumps `UI & Driving State Diagnostics`) |
+| Crane & Handbrake input | `GameSession[19] trucksManager -> [10] truckInputController -> [71] cachedTruckInputState` | `[3] handBrake`, `[5] isCraneMode` | *live-verified* (§12.5) |
+| Truck driving telemetry | `TruckState` (via `TruckEffectsController -> TruckEffectsHandler`) | `[0] isSubmerged`, `[7] wasHandbrake`, `[8] wasDifferentialLocked`, `[9] wasAllWheelDrive`, `[23] isSteaming`, `[54] isEngineIgnited` | *schema-verified / probe-ready* |
+| Rig integrity | `HudControllersManagerMr["TruckStats"] -> TruckInfoPanelViewData` | `[17] integrity` -> `TruckInfoPanelValueViewData[0..2]` (`value/min/max`) -> `gs.truckIntegrity` | *schema-verified / probe-ready* |
+| Addon/Cargo catalog probe | `LevelStatesController[11] truckAddonManager` (`+0x40` native fields) | `F6` diagnostic inspection of `[14] addonsGameData`, `[21] trailersCache`, `[22] cargoesCache` for §9.1/§9.3 | *probe-only (read-only diagnostics)* |
+
+Fail-safe guarantee: whenever `ReadGameUiState` cannot validate the HUD state chain, `gs.uiStateKnown` stays `false` and `ShouldAutoHideHud()` returns `false` so the overlay never silently disappears.
