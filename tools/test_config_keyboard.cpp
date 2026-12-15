@@ -122,12 +122,14 @@ bool ConfigsEqual(const Config& a, const Config& b) {
            a.gamepadChordsEnabled == b.gamepadChordsEnabled &&
            a.hotkeyDrawerPeek == b.hotkeyDrawerPeek &&
            a.hotkeyToggleSettings == b.hotkeyToggleSettings &&
-           a.hotkeyBundleBridge == b.hotkeyBundleBridge;
+           a.hotkeyBundleBridge == b.hotkeyBundleBridge &&
+           a.routeMode == b.routeMode &&
+           a.hotkeyCycleRouteMode == b.hotkeyCycleRouteMode;
 }
 
 void TestSchemaIntegrity() {
     const auto& fields = GetConfigFields();
-    CHECK(fields.size() == 86);
+    CHECK(fields.size() == 88);
 
     std::set<std::string> seenKeys;
     size_t catTotal = 0;
@@ -272,9 +274,11 @@ void TestIniRoundTripParity() {
     mutated.hotkeyDrawerPeek = 0x2E;      // DEL
     mutated.hotkeyToggleSettings = 0x7E;  // F15
     mutated.hotkeyBundleBridge = 'N';
+    mutated.routeMode = 1;
+    mutated.hotkeyCycleRouteMode = 'H';
 
-    // Confirm every single one of the 86 fields differs from default.
-    CHECK(CountTotalModifiedFields(mutated) == 86);
+    // Confirm every single one of the 88 fields differs from default.
+    CHECK(CountTotalModifiedFields(mutated) == 88);
 
     const std::string iniText = SerializeConfigIniText(mutated);
     const Config parsed = ParseConfigIniText(iniText);
@@ -286,7 +290,7 @@ void TestIniRoundTripParity() {
     CHECK(ConfigsEqual(def, defParsed));
     CHECK(CountTotalModifiedFields(defParsed) == 0);
 
-    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 86 defaults.
+    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 88 defaults.
     std::ifstream exFile("VXNQRQoL.ini.example", std::ios::binary);
     if (exFile.is_open()) {
         const std::string exText((std::istreambuf_iterator<char>(exFile)),
@@ -302,7 +306,7 @@ void TestIniRoundTripParity() {
                 ++matchedKeys;
             }
         }
-        CHECK(matchedKeys == 86);
+        CHECK(matchedKeys == 88);
     }
 }
 

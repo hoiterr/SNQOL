@@ -113,11 +113,11 @@ UiThemeColors BuildThemeColors(int colorTheme) noexcept {
     t.playerStroke = IM_COL32(15, 23, 42, 220);
     t.playerOutline = IM_COL32(9, 12, 16, 245);
 
-    t.tapeBgEdge = IM_COL32(10, 12, 16, 128);
-    t.tapeBgCenter = IM_COL32(10, 12, 16, 212);
-    t.tapeRuleEdge = IM_COL32(238, 236, 228, 22);
-    t.tapeRuleCenter = IM_COL32(238, 236, 228, 68);
-    t.tapeWing = IM_COL32(238, 236, 228, 66);
+    t.tapeBgEdge = IM_COL32(10, 12, 16, 178);
+    t.tapeBgCenter = IM_COL32(12, 14, 18, 232);
+    t.tapeRuleEdge = IM_COL32(238, 236, 228, 28);
+    t.tapeRuleCenter = IM_COL32(238, 236, 228, 84);
+    t.tapeWing = IM_COL32(238, 236, 228, 86);
 
     t.trackedFallbackLeg = IM_COL32(244, 184, 37, 150);
     t.routePulseBase = IM_COL32(236, 250, 255, 255);

@@ -317,6 +317,8 @@ struct TripSuggestion {
     bool isSpawnPickup = false;     // pickup came from mission spawn/dropped spots (do not overwrite with warehouse)
     bool isWorldCargoPickup = false;
     bool isPreloadedTrailerPickup = false;
+    bool isBulkPreStage = false;    // Bulk Hauling mode: future-stage / locked-quest pre-staging cargo
+    bool fromBulkHub = false;       // pickup consolidated at the chosen single Bulk Hauling hub
     bool couldOverpackFull = false; // truncated by slotBudget without overpack; Alt+O would collect the full mission in 1 run
     int additionalSlots = 0;        // extra slots beyond already-carried cargo needed for this leg (for autoBundle budget)
     int stopCount = 1;  // total legs/stops including giver detour, pickups, and multi-visit chain
@@ -451,6 +453,8 @@ struct RoutePlan {
     float backToRouteZ = 0.0f;
     bool capacityShrankWhileLocked = false;
     std::string capacityNotice;
+    RouteMode routeMode = RouteMode::Mission;
+    std::string bulkHubName;  // chosen single pickup hub name when routeMode == Hauling
 };
 
 // Clamps a dropoff's item counts to the units actually carried (consuming them from
@@ -471,6 +475,7 @@ struct RoutePlannerState {
     bool slotBudgetManual = false;             // false = auto-adopt live rig capacity when known
     bool allowOverpack = false;                // Alt+O: bundle past the budget, excess rides loose
     bool locked = false;                       // Alt+L: freeze the plan snapshot
+    RouteMode routeMode = RouteMode::Mission;  // Alt+M: Mission Completion vs Bulk Hauling
     uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations
 };
 
@@ -726,9 +731,10 @@ public:
 
     AsyncLogisticsStats GetStats() const;
 
+    static uint64_t ComputeRequestHash(const AsyncLogisticsRequest& req);
+
 private:
     void WorkerLoop();
-    static uint64_t ComputeRequestHash(const AsyncLogisticsRequest& req);
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

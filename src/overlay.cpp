@@ -251,7 +251,14 @@ void HandleHotkeys() {
     }
     if (!g_routePlannerInit) {
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
+        g_routePlanner.routeMode = SanitizeRouteMode(g_config.routeMode);
         g_routePlannerInit = true;
+    } else if (!g_routePlanner.locked) {
+        const RouteMode cfgMode = SanitizeRouteMode(g_config.routeMode);
+        if (g_routePlanner.routeMode != cfgMode) {
+            g_routePlanner.routeMode = cfgMode;
+            ++g_routePlanner.revision;
+        }
     }
 
     // Route planner hotkeys:
@@ -420,6 +427,23 @@ void HandleHotkeys() {
             ++g_routePlanner.revision;
             PushToast("Plan UNLOCKED · scanning resumed", IM_COL32(190, 200, 214, 255));
             Log("route: plan unlocked");
+        }
+    }
+    if (AltPressed(g_config.hotkeyCycleRouteMode)) {
+        if (g_routePlanner.locked) {
+            PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
+        } else {
+            g_routePlanner.routeMode = (g_routePlanner.routeMode == RouteMode::Hauling)
+                                           ? RouteMode::Mission
+                                           : RouteMode::Hauling;
+            g_config.routeMode = static_cast<int>(g_routePlanner.routeMode);
+            MarkConfigDirty();
+            ++g_routePlanner.revision;
+            const bool hauling = (g_routePlanner.routeMode == RouteMode::Hauling);
+            PushToast(hauling ? "Mode: BULK HAULING · 1-stop fill & multi-drop"
+                              : "Mode: MISSION FOCUS · on-route tasks & objectives",
+                      hauling ? IM_COL32(96, 210, 248, 255) : IM_COL32(244, 184, 37, 255));
+            Log("route: mode=%s", hauling ? "BulkHauling" : "MissionCompletion");
         }
     }
     if (Pressed(g_config.hotkeyToggleMinimap)) {

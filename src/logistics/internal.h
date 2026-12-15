@@ -296,7 +296,13 @@ struct LogisticsBuildContext {
           haveRoadGrid(inHaveRoadGrid),
           extraClearedMask(inExtraClearedMask),
           levelClearedMask(inLevelClearedMask),
-          out(inOut) {}
+          out(inOut),
+          routeMode(inPlanner ? inPlanner->routeMode : SanitizeRouteMode(inCfg.routeMode)) {}
+
+    RouteMode routeMode = RouteMode::Mission;
+    std::string bulkHubZoneId;
+    std::string bulkHubZoneName;
+    bool bulkHubIsTrailer = false;
 
     // Stage 1: Supply, facility unlock, gateway, and regional demand indices
     std::unordered_map<std::string, WorldVehicleEntry> currentVehiclesOwned;

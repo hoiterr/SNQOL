@@ -52,16 +52,29 @@ void DrawDrawerDispatchSection(ImDrawList* dl, float& cy, const DrawerLayout& d,
     if (logi.quickWins.empty() && !haveNearby) return;
 
     const bool useQW = !logi.quickWins.empty();
-    const char* hdr =
-        logi.onboardHold ? "ONBOARD DELIVERIES" : (useQW ? "EN-ROUTE DISPATCH" : "OPEN NEARBY");
+    const bool haulingMode = (logi.route.routeMode == RouteMode::Hauling);
+    const ImU32 hdrAccent = haulingMode ? theme.cyan : theme.amber;
+    std::string hdrStr;
+    if (logi.onboardHold) {
+        hdrStr = haulingMode ? "BULK HAUL · DELIVER" : "ONBOARD DELIVERIES";
+    } else if (haulingMode) {
+        hdrStr = !logi.route.bulkHubName.empty()
+                     ? ("BULK HAUL · " + logi.route.bulkHubName)
+                     : "BULK HAULING";
+    } else {
+        hdrStr = useQW ? "EN-ROUTE DISPATCH" : "OPEN NEARBY";
+    }
 
     DrawSkewedRibbon(dl, ImVec2(d.lx, cy + 3.0f * d.uiScale),
                      ImVec2(d.lx + 9.0f * d.uiScale, cy + d.subSz - 2.0f), 2.5f * d.uiScale,
-                     ScaleAlpha(theme.amber, d.ease), ScaleAlpha(theme.ribbonGoldBot, d.ease), 0);
-    dl->AddText(fBold, d.subSz, ImVec2(d.lx + 14.0f * d.uiScale, cy),
-                ScaleAlpha(theme.amber, d.ease), hdr);
-    const ImVec2 hsz = fBold->CalcTextSizeA(d.subSz, 200.0f * d.uiScale, 0.0f, hdr);
+                     ScaleAlpha(hdrAccent, d.ease),
+                     ScaleAlpha(haulingMode ? theme.slateBlue : theme.ribbonGoldBot, d.ease), 0);
     const ImVec2 hks = fSmall->CalcTextSizeA(d.subSz, 100.0f * d.uiScale, 0.0f, "ALT+1-4");
+    const float hdrMaxW = std::max(60.0f * d.uiScale, d.rx - hks.x - 28.0f * d.uiScale - d.lx);
+    const std::string fitHdr = FitText(fBold, d.subSz, hdrStr, hdrMaxW);
+    dl->AddText(fBold, d.subSz, ImVec2(d.lx + 14.0f * d.uiScale, cy),
+                ScaleAlpha(hdrAccent, d.ease), fitHdr.c_str());
+    const ImVec2 hsz = fBold->CalcTextSizeA(d.subSz, hdrMaxW, 0.0f, fitHdr.c_str());
     dl->AddText(fSmall, d.subSz,
                 ImVec2(d.rx - hks.x - 10.0f * d.uiScale, cy + (hsz.y - hks.y) * 0.5f),
                 ScaleAlpha(theme.textMuted, d.ease), "ALT+1-4");
@@ -169,14 +182,20 @@ void DrawDrawerDispatchSection(ImDrawList* dl, float& cy, const DrawerLayout& d,
             }
 
             const float subY = inY + d.titleSz + 3.0f * d.uiScale;
-            const float dotW = DrawSlotDots(
-                dl, ImVec2(d.rx - std::max(1, qw.slots) * 8.0f * d.uiScale, subY + 4.5f * d.uiScale),
-                qw.hasLogs ? 0 : qw.slots, ScaleAlpha(theme.textMuted, rA));
+            const int visSlots = qw.hasLogs ? 0 : std::max(0, qw.slots);
+            const float dotW =
+                (visSlots > 0)
+                    ? (DrawSlotDots(dl,
+                                    ImVec2(d.rx - visSlots * 8.0f * d.uiScale,
+                                           subY + 4.5f * d.uiScale),
+                                    visSlots, ScaleAlpha(theme.textMuted, rA)) +
+                       6.0f * d.uiScale)
+                    : 0.0f;
             const float subX = rb1.x + 8.0f * d.uiScale;
             dl->AddText(fSmall, d.subSz, ImVec2(subX, subY),
-                        ScaleAlpha(theme.textSecondary, 0.88f * rA),
+                        ScaleAlpha(theme.textSecondary, 0.94f * rA),
                         FitText(fSmall, d.subSz, sub,
-                                std::max(24.0f * d.uiScale, d.rx - 8.0f * d.uiScale - dotW - subX))
+                                std::max(24.0f * d.uiScale, d.rx - dotW - subX))
                             .c_str());
 
             cy += rowH;
@@ -361,46 +380,49 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d,
     const bool autoOn = (planner != nullptr && planner->autoBundle);
     const bool lockOn = (planner != nullptr && planner->locked) || logi.route.locked;
     const bool overOn = (planner != nullptr && planner->allowOverpack);
+    const bool haulOn =
+        (planner != nullptr ? planner->routeMode : logi.route.routeMode) == RouteMode::Hauling;
     struct KeyHint {
         const char* cap;
         const char* act;
         ImU32 activeCol;
     };
-    const KeyHint kHints[4] = {
+    const KeyHint kHints[5] = {
+        {"ALT+M", haulOn ? "Haul" : "Mode", haulOn ? theme.cyan : 0},
         {"ALT+A", "Auto", autoOn ? theme.emerald : 0},
         {"ALT+L", "Lock", lockOn ? theme.amber : 0},
-        {"ALT+O", "Overload", overOn ? theme.warn : 0},
+        {"ALT+O", "Over", overOn ? theme.warn : 0},
         {"F12", "Board", 0},
     };
     float kx = d.lx;
-    const float keySz = std::max(14.0f * d.uiScale, d.subSz - 2.0f * d.uiScale);
+    const float keySz = std::max(13.5f * d.uiScale, d.subSz - 2.5f * d.uiScale);
     const float capH = keySz + 5.0f * d.uiScale;
     const float footMidY = cy + capH * 0.5f;
-    for (int hi = 0; hi < 4; ++hi) {
+    for (int hi = 0; hi < 5; ++hi) {
         const KeyHint& kh = kHints[hi];
         const ImU32 keyCol =
             kh.activeCol ? ScaleAlpha(kh.activeCol, d.ease) : ScaleAlpha(theme.textPrimary, d.ease);
         const ImU32 actCol =
             kh.activeCol ? ScaleAlpha(kh.activeCol, d.ease) : ScaleAlpha(theme.textMuted, d.ease);
         const ImVec2 kSz = fBold->CalcTextSizeA(keySz, 80.0f * d.uiScale, 0.0f, kh.cap);
-        const ImVec2 aSz = fSmall->CalcTextSizeA(keySz, 90.0f * d.uiScale, 0.0f, kh.act);
-        const float capW = kSz.x + 8.0f * d.uiScale;
-        if (kx + capW + aSz.x + 6.0f * d.uiScale > d.rx) break;
+        const ImVec2 aSz = fSmall->CalcTextSizeA(keySz, 80.0f * d.uiScale, 0.0f, kh.act);
+        const float capW = kSz.x + 6.5f * d.uiScale;
+        if (kx + capW + aSz.x + 4.0f * d.uiScale > d.rx + 2.0f) break;
         const ImVec2 c0(kx, cy);
         const ImVec2 c1(kx + capW, cy + capH);
         dl->AddRectFilled(c0, c1,
-                          kh.activeCol ? ScaleAlpha(kh.activeCol, 0.16f * d.ease)
+                          kh.activeCol ? ScaleAlpha(kh.activeCol, 0.18f * d.ease)
                                        : ScaleAlpha(theme.bgKeycap, d.ease),
                           2.0f);
         dl->AddRect(c0, c1,
-                    kh.activeCol ? ScaleAlpha(kh.activeCol, 0.65f * d.ease)
+                    kh.activeCol ? ScaleAlpha(kh.activeCol, 0.68f * d.ease)
                                  : ScaleAlpha(theme.border, d.ease),
                     2.0f, 0, 1.0f);
-        dl->AddText(fBold, keySz, ImVec2(c0.x + 4.0f * d.uiScale, footMidY - kSz.y * 0.5f), keyCol,
+        dl->AddText(fBold, keySz, ImVec2(c0.x + 3.2f * d.uiScale, footMidY - kSz.y * 0.5f), keyCol,
                     kh.cap);
-        kx += capW + 4.0f * d.uiScale;
+        kx += capW + 3.5f * d.uiScale;
         dl->AddText(fSmall, keySz, ImVec2(kx, footMidY - aSz.y * 0.5f), actCol, kh.act);
-        kx += aSz.x + 8.0f * d.uiScale;
+        kx += aSz.x + 6.5f * d.uiScale;
     }
     cy += capH + d.pad;
 }
@@ -471,10 +493,12 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
     DrawDrawerKeycapFooter(dl, cy, d, logi, planner, fBold, fSmall, theme);
 
     splitter.SetCurrentChannel(dl, 0);
+    const ImU32 drawerAccent =
+        (logi.route.routeMode == RouteMode::Hauling) ? theme.cyan : theme.amber;
     DrawChamferedPanel(
         dl, ImVec2(d.x, d.topY), ImVec2(d.x + d.width, cy),
         ChamferSpec{4.0f * uiScale, 16.0f * uiScale, 4.0f * uiScale, 16.0f * uiScale},
-        PanelMaterial::Topo, ease, theme.amber, false, blurTex, atlasTex, layout.DisplaySize(),
+        PanelMaterial::Topo, ease, drawerAccent, false, blurTex, atlasTex, layout.DisplaySize(),
         true, false);
     if (atlasTex) {
         DrawAtlasSprite(dl, atlasTex, HudSprite::TopoHeaderAccent,
@@ -484,7 +508,7 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
     }
     dl->AddLine(ImVec2(d.x + 4.0f * uiScale, d.topY + 1.5f),
                 ImVec2(d.x + d.width - 16.0f * uiScale, d.topY + 1.5f),
-                ScaleAlpha(theme.amber, 0.88f * ease), 2.2f);
+                ScaleAlpha(drawerAccent, 0.88f * ease), 2.2f);
     splitter.Merge(dl);
 }
 

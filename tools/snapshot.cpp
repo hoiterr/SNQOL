@@ -1348,7 +1348,7 @@ int main(int argc, char** argv) {
         indexLevel(sib);
 
         std::vector<WorldVehicleEntry> regionVehs = {
-            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", home.id, -50.0f, 80.0f, 0.0f, 0.0f},
+            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", home.id, -50.0f, 80.0f, 0.0f, 0.0f, {}, {}},
         };
         SaveState sv;
         sv.valid = true;
@@ -1387,7 +1387,7 @@ int main(int argc, char** argv) {
 
         // Cross-map: trailer lives on sibling map, player is on sibling map -> routes to trailer then return gateway!
         std::vector<WorldVehicleEntry> sibVehs = {
-            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", sib.id, -50.0f, 80.0f, 0.0f, 0.0f},
+            WorldVehicleEntry{"trailer_oil_maint", "Service Oil Trailer", "trailer", "SERV_OIL_TRL", sib.id, -50.0f, 80.0f, 0.0f, 0.0f, {}, {}},
         };
         GameState sibGs = tGs;
         sibGs.levelId = sib.id;

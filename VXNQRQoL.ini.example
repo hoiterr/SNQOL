@@ -68,6 +68,8 @@ ShowContractGiver=1
 DrawerTriggerMode=0
 # Default cargo slot budget for multi-stop bundling (0 = Unlimited, 1..16 = slots).
 RouteSlotBudget=4
+# Routing optimization mode: 0=Mission Completion (on-route tasks), 1=Bulk Hauling (1-stop fill & multi-drop).
+RouteMode=0
 # Minimum detour saved (meters) to surface the Repair-Bridge-First advisor.
 BridgeFirstDetourMeters=400
 # Show terrain surface & mud hazard warnings along the active route.
@@ -101,6 +103,8 @@ HotkeyCyclePreset=113
 HotkeyDrawerPeek=36
 # Pressed with Alt (Alt+B) to bundle a suggested Repair-Bridge-First quest.
 HotkeyBundleBridge=66
+# Pressed with Alt (Alt+M) to toggle Mission Completion vs Bulk Hauling mode.
+HotkeyCycleRouteMode=77
 HotkeyToggleMinimap=119
 HotkeyCycleZoom=48
 HotkeyZoomIn=187

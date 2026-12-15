@@ -400,12 +400,15 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
     if (res.curPage == 0 && logi.loadPlan.valid) {
         const ImVec2 bmin(lx, ly);
         const ImVec2 bmax(lrx, ly + bannerH);
-        const ImU32 bCol = logi.loadPlan.overCapacity ? theme.warn : theme.emerald;
+        const bool haulActive = (logi.route.routeMode == RouteMode::Hauling);
+        const ImU32 bCol =
+            logi.loadPlan.overCapacity ? theme.warn : (haulActive ? theme.cyan : theme.emerald);
         DrawChamferedPanel(dl, bmin, bmax, ChamferSpec{3.0f * s, 10.0f * s, 3.0f * s, 6.0f * s},
                            PanelMaterial::Carbon, 1.0f, bCol, true, 0, atlasTex,
                            ctx.layout.DisplaySize(), false, true);
 
-        std::string bulkTitle = "BEST BULK @ " + logi.loadPlan.zoneName + " (" +
+        std::string bulkTitle = (haulActive ? "BULK HAUL HUB @ " : "BEST BULK @ ") +
+                                logi.loadPlan.zoneName + " (" +
                                 FormatDist(logi.loadPlan.dist, bm.metric) + ")";
         if (logi.loadPlan.slots > 0 || logi.loadPlan.requiredSlots > 0) {
             const int shown =
@@ -896,6 +899,8 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
         {FormatVirtualKeyName(cfg.hotkeyReload), "Reload VXNQRQoL.ini Live", theme.emerald},
     };
     const BoundKeyRow kRouteKeys[] = {
+        {"ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode),
+         "Toggle Mission Focus / Bulk Hauling Mode", theme.cyan},
         {"ALT+1..4", "Toggle Quick-Win Job into Multi-Stop Route", theme.emerald},
         {"ALT+A", "Auto-Bundle Nearby Compatible Jobs", theme.emerald},
         {"ALT+L", "Lock / Unlock Current Route Plan", theme.amber},
@@ -978,8 +983,14 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
                 DrawBadge(dl, bm.fBold, chipSz, ImVec2(cx, cy), label.c_str(), bg, fg, border);
             cx += chip.x + 6.0f * s;
         };
+        const bool haulMode =
+            (planner ? planner->routeMode : logi.route.routeMode) == RouteMode::Hauling;
+        drawStatusChip(haulMode ? "BULK HAUL" : "MISSION",
+                       haulMode ? ScaleAlpha(theme.cyan, 0.18f) : ScaleAlpha(theme.amber, 0.14f),
+                       haulMode ? theme.cyan : theme.amber,
+                       haulMode ? theme.cyan : theme.amber);
         drawStatusChip("BUDGET " + budStr, ScaleAlpha(theme.cyan, 0.14f), theme.cyan, theme.cyan);
-        drawStatusChip(autoOn ? "AUTO-BUNDLE ON" : "AUTO-BUNDLE OFF",
+        drawStatusChip(autoOn ? "AUTO ON" : "AUTO OFF",
                        autoOn ? ScaleAlpha(theme.emerald, 0.15f) : theme.bgPill,
                        autoOn ? theme.emerald : theme.textMuted,
                        autoOn ? theme.emerald : theme.border);

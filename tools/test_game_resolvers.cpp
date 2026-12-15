@@ -210,7 +210,8 @@ void TestPe64AndMsvcRttiFallback() {
     auto writeSection = [&](int idx, const char* name, uint32_t va, uint32_t vsz, uint32_t chars) {
         const uintptr_t secAddr = kModBase + kLfanew + 0x18ULL + kOptSize + static_cast<uintptr_t>(idx) * 0x28ULL;
         char nameBuf[8]{};
-        std::strncpy(nameBuf, name, 8);
+        const size_t nlen = std::min<size_t>(std::strlen(name), 8);
+        std::memcpy(nameBuf, name, nlen);
         mem.Write(secAddr, nameBuf, 8);
         mem.WriteVal<uint32_t>(secAddr + 0x08, vsz);
         mem.WriteVal<uint32_t>(secAddr + 0x0C, va);

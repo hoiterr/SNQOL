@@ -137,7 +137,18 @@ struct Config {
     int hotkeyDrawerPeek = 0x24;           // VK_HOME: manual peek/toggle Stopped Dispatch Drawer
     int hotkeyToggleSettings = 0x70;       // VK_F1: open Dispatch Board directly to Settings tab
     int hotkeyBundleBridge = 'B';          // Alt+B: bundle suggested Repair-Bridge-First quest
+    int routeMode = 0;                     // 0=Mission Completion, 1=Bulk Hauling (cargo-only fill & multi-drop)
+    int hotkeyCycleRouteMode = 'M';        // Alt+M: toggle Mission Completion vs Bulk Hauling mode
 };
+
+enum class RouteMode : int {
+    Mission = 0,  // Complete missions/tasks along the road (pickups, dropoffs, bridges, recoveries, visits)
+    Hauling = 1,  // Bulk hauling: maximize cargo loaded at one optimal hub & drop off across current + future needs
+};
+
+inline RouteMode SanitizeRouteMode(int raw) noexcept {
+    return (raw == static_cast<int>(RouteMode::Hauling)) ? RouteMode::Hauling : RouteMode::Mission;
+}
 
 struct ZoneCargo {
     std::string cargo;

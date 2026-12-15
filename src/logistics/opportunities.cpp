@@ -2242,9 +2242,21 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
         int trackedUnits = 0;
         int nowUnits = 0;
         int totalUnits = 0;
+        int nowSlots = 0;
+        int totalSlots = 0;
         std::vector<BulkZoneItem> items;
         std::unordered_set<std::string> seenCargos;
     };
+    const bool isHaulingMode = (ctx.routeMode == RouteMode::Hauling);
+    const bool manualBudget = (ctx.planner != nullptr) && ctx.planner->slotBudgetManual;
+    const int budget =
+        (ctx.out.tracked.capacityKnown && ctx.out.tracked.capacitySlots > 0 && !manualBudget)
+            ? ctx.out.tracked.capacitySlots
+            : ((ctx.planner != nullptr) ? ctx.planner->slotBudget : ctx.cfg.routeSlotBudget);
+    const bool overpack = (ctx.planner != nullptr) && ctx.planner->allowOverpack;
+    const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
+    const int freeCap = (cap > 0) ? std::max(0, cap - ctx.out.tracked.occupiedSlots) : 0;
+
     std::unordered_map<std::string, BulkZoneCandidate> byZone;
     for (const CargoDemandRow& row : ctx.out.cargoDemand) {
         if (row.shortfall <= 0) continue;
@@ -2252,6 +2264,7 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
         if (ait == ctx.sources.all.end() || ait->second.empty()) continue;
         const int trackedShort = std::max(0, row.trackedNeeded - row.onTruck);
         const int nowShort = std::max(0, row.totalNeeded - row.onTruck);
+        const int perSlot = (row.slots < 0) ? 0 : std::max(1, row.slots);
         for (const LocalSource& src : ait->second) {
             if (src.isCraft || !src.zone || src.stock == 0) continue;
             auto& cand = byZone[src.zone->name];
@@ -2266,9 +2279,16 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
             auto capTake = [&](int need) {
                 return (src.stock > 0) ? std::min(need, src.stock) : need;
             };
-            cand.trackedUnits += capTake(trackedShort);
-            cand.nowUnits += capTake(nowShort);
-            cand.totalUnits += capTake(row.shortfall);
+            const int takeTracked = capTake(trackedShort);
+            const int takeNow = capTake(nowShort);
+            const int takeAll = capTake(row.shortfall);
+            cand.trackedUnits += takeTracked;
+            cand.nowUnits += takeNow;
+            cand.totalUnits += takeAll;
+            if (perSlot > 0) {
+                cand.nowSlots += takeNow * perSlot;
+                cand.totalSlots += takeAll * perSlot;
+            }
             cand.items.push_back(BulkZoneItem{&row, src.stock});
         }
     }
@@ -2278,6 +2298,30 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
         if (cand.items.empty() || cand.totalUnits <= 0) continue;
         if (!best) {
             best = &cand;
+            continue;
+        }
+        if (isHaulingMode) {
+            // Bulk Hauling mode: maximize flatbed slots loadable in ONE stop up to rig capacity,
+            // breaking ties by total hub slot richness, immediate open demand, cargo variety, and proximity.
+            const int candFill = (freeCap > 0) ? std::min(freeCap, cand.totalSlots) : cand.totalSlots;
+            const int bestFill = (freeCap > 0) ? std::min(freeCap, best->totalSlots) : best->totalSlots;
+            if (candFill != bestFill) {
+                if (candFill > bestFill) best = &cand;
+                continue;
+            }
+            if (cand.totalSlots != best->totalSlots) {
+                if (cand.totalSlots > best->totalSlots) best = &cand;
+                continue;
+            }
+            if (cand.nowSlots != best->nowSlots) {
+                if (cand.nowSlots > best->nowSlots) best = &cand;
+                continue;
+            }
+            if (cand.items.size() != best->items.size()) {
+                if (cand.items.size() > best->items.size()) best = &cand;
+                continue;
+            }
+            if (cand.dist < best->dist) best = &cand;
             continue;
         }
         const bool candHasTracked = cand.trackedUnits > 0;
@@ -2314,16 +2358,8 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
     ctx.out.loadPlan.zoneX = best->zone->x;
     ctx.out.loadPlan.zoneZ = best->zone->z;
     ctx.out.loadPlan.dist = best->dist;
-    // Respect the same slot budget the route planner uses (Alt+S), so the load stop
-    // never suggests more than the truck/trailer can carry. Rows arrive sorted
-    // tracked & now-demand first, so the budget is spent on active stages before later ones.
-    const bool manualBudget = (ctx.planner != nullptr) && ctx.planner->slotBudgetManual;
-    const int budget =
-        (ctx.out.tracked.capacityKnown && ctx.out.tracked.capacitySlots > 0 && !manualBudget)
-            ? ctx.out.tracked.capacitySlots
-            : ((ctx.planner != nullptr) ? ctx.planner->slotBudget : 0);
-    const bool overpack = (ctx.planner != nullptr) && ctx.planner->allowOverpack;
-    const int cap = (budget > 0 && overpack) ? budget + kOverpackSlotAllowance : budget;
+    ctx.bulkHubZoneId = best->zone->name;
+    ctx.bulkHubZoneName = best->zoneName;
     ctx.out.loadPlan.slotBudget = budget;
     ctx.out.loadPlan.overpack = overpack;
     for (const BulkZoneItem& bzi : best->items) {
@@ -2621,6 +2657,191 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
     }
 }
 
+void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
+                          std::vector<TripSuggestion>& tripCandidates) {
+    if (ctx.routeMode != RouteMode::Hauling) return;
+
+    // 1. Cargo-only focus: strip non-cargo missions (vehicle recovery, visits, bare accept).
+    std::erase_if(tripCandidates, [](const TripSuggestion& ts) {
+        return ts.cargoId.empty() || ts.isVehicleRecovery || ts.badge == TripBadgeKind::Accept;
+    });
+
+    // When cargo is already onboard, ApplySmartOnboardMode already routes current + future
+    // pre-stage + sibling-map drops cleanly — let the truck empty its bed first.
+    if (ctx.out.onboardHold) return;
+
+    const Zone* hubZone =
+        !ctx.bulkHubZoneId.empty() ? ctx.level.FindZone(ctx.bulkHubZoneId) : nullptr;
+    if (!hubZone) return;
+
+    // Collect every cargo stocked at the single chosen Bulk Hub (non-craft stock > 0 or unlimited).
+    std::unordered_map<std::string, int> hubStock;
+    for (const auto& [cid, vec] : ctx.sources.all) {
+        for (const LocalSource& src : vec) {
+            if (src.isCraft || !src.zone || src.zone->name != hubZone->name) continue;
+            if (src.stock == 0) continue;
+            auto it = hubStock.find(cid);
+            if (it == hubStock.end() || src.stock < 0 ||
+                (it->second >= 0 && src.stock > it->second)) {
+                hubStock[cid] = src.stock;
+            }
+        }
+    }
+    if (hubStock.empty()) return;
+
+    const float hubDist = Dist2D(hubZone->x - ctx.gs.position.x, hubZone->z - ctx.gs.position.z);
+    const float hubRelAngle =
+        RelativeBearingRad(ctx.gs, ctx.cfg, hubZone->x - ctx.gs.position.x,
+                           hubZone->z - ctx.gs.position.z);
+
+    // 2. Consolidate open cargo candidates stocked at the Bulk Hub onto this ONE hub stop.
+    std::set<std::string> seenQuestCargo;
+    for (TripSuggestion& ts : tripCandidates) {
+        seenQuestCargo.insert(ts.questId + "\n" + ts.cargoId);
+        if (ts.hasLogs) continue;
+        if (!ts.hasPickup || ts.isSpawnPickup || ts.isWorldCargoPickup ||
+            !ts.extraPickupZoneIds.empty()) {
+            continue;
+        }
+        const auto sit = hubStock.find(ts.cargoId);
+        if (sit == hubStock.end()) continue;
+        if (sit->second > 0 && sit->second < ts.countNeeded) continue;
+        if (ts.dropoffZoneId == hubZone->name) continue;
+
+        ts.pickupZoneId = hubZone->name;
+        ts.pickupZoneName = ctx.bulkHubZoneName;
+        ts.pickupX = hubZone->x;
+        ts.pickupZ = hubZone->z;
+        ts.pickupDist = hubDist;
+        ts.pickupRelAngle = hubRelAngle;
+        ts.haulDist = Dist2D(ts.dropoffX - hubZone->x, ts.dropoffZ - hubZone->z);
+        ts.totalTripMeters = ts.pickupDist + ts.haulDist;
+        ts.samePickupWarehouse = true;
+        ts.fromBulkHub = true;
+    }
+
+    // 3. Emit future-stage & locked-quest pre-staging candidates stocked at this same Bulk Hub
+    // so the player can load extra crates now and drop them at sites needed in later stages!
+    const int rigFree =
+        (ctx.bundleBudget > 0) ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 8;
+    for (const Quest& q : ctx.level.quests) {
+        if (ctx.save.HasFinishedQuest(q.id)) continue;
+        if (q.kind == "contest") continue;
+        const auto aIt = ctx.activeById.find(q.id);
+        const bool isAct = (aIt != ctx.activeById.end());
+        const bool blocked = !isAct && QuestBlocked(q, ctx.save);
+        size_t startStage = 0;
+        if (!blocked) {
+            const int curIdx = isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
+            startStage = static_cast<size_t>(std::max(0, curIdx) + 1);
+        }
+        if (startStage >= q.stages.size()) continue;
+
+        const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
+        for (size_t si = startStage; si < q.stages.size(); ++si) {
+            for (const StageDelivery& sd : q.stages[si].deliveries) {
+                if (!sd.map.empty() && sd.map != ctx.level.id) continue;
+                if (sd.count <= 0) continue;
+                const int perUnit = ctx.strings.CargoSlots(sd.cargo);
+                if (perUnit < 0) continue;  // skip dedicated log loads
+                const int unitSlots = std::max(1, perUnit);
+                const auto sit = hubStock.find(sd.cargo);
+                if (sit == hubStock.end()) continue;
+                const Zone* dp = ctx.level.FindZone(sd.zone);
+                if (!dp || dp->name == hubZone->name) continue;
+                const std::string qckey = q.id + "\n" + sd.cargo;
+                if (!seenQuestCargo.insert(qckey).second) continue;
+
+                int take = sd.count;
+                if (sit->second > 0) take = std::min(take, sit->second);
+                if (rigFree > 0) {
+                    const int maxFit = std::max(1, rigFree / unitSlots);
+                    take = std::min(take, maxFit);
+                }
+                if (take <= 0) continue;
+
+                const float haul = Dist2D(dp->x - hubZone->x, dp->z - hubZone->z);
+                TripSuggestion ts;
+                ts.questId = q.id;
+                ts.questTitle = qTitle;
+                ts.infraTag = q.infraTag;
+                ts.status = isAct ? QuestStatus::Active : QuestStatus::Contract;
+                ts.badge = TripBadgeKind::SameCargo;
+                ts.hasPickup = true;
+                ts.isBulkPreStage = true;
+                ts.fromBulkHub = true;
+                ts.samePickupWarehouse = true;
+                ts.stopCount = 2;
+                ts.cargoId = sd.cargo;
+                ts.cargoName = ctx.strings.CargoName(sd.cargo);
+                ts.countNeeded = take;
+                ts.primaryPickupCount = take;
+                ts.slots = take * unitSlots;
+                ts.hasLogs = false;
+                ts.completesQuest = false;
+                ts.pickupZoneId = hubZone->name;
+                ts.pickupZoneName = ctx.bulkHubZoneName;
+                ts.primaryPickupSpotName = ctx.bulkHubZoneName;
+                ts.pickupX = hubZone->x;
+                ts.pickupZ = hubZone->z;
+                ts.pickupDist = hubDist;
+                ts.pickupRelAngle = hubRelAngle;
+                ts.dropoffZoneId = dp->name;
+                ts.dropoffZoneName = ctx.strings.ZoneName(*dp);
+                ts.dropoffX = dp->x;
+                ts.dropoffZ = dp->z;
+                ts.dropoffDist = Dist2D(dp->x - ctx.gs.position.x, dp->z - ctx.gs.position.z);
+                ts.dropoffRelAngle =
+                    RelativeBearingRad(ctx.gs, ctx.cfg, dp->x - ctx.gs.position.x,
+                                       dp->z - ctx.gs.position.z);
+                ts.haulDist = haul;
+                ts.totalTripMeters = hubDist + haul;
+                ts.onRoute = true;
+                ts.sharesTrackedCargo = ctx.trackedCargos.count(sd.cargo) != 0;
+                if (blocked) {
+                    ts.actionHint = "Pre-stage (future) " + ts.cargoName + " x" +
+                                    std::to_string(take);
+                } else {
+                    ts.actionHint = "Pre-stage (Stg " + std::to_string(si + 1) + ") " +
+                                    ts.cargoName + " x" + std::to_string(take);
+                }
+                tripCandidates.push_back(std::move(ts));
+            }
+        }
+    }
+
+    // 4. Re-score every cargo candidate for bulk hauling efficiency:
+    //    - Massive bonus for co-loading at the single chosen Bulk Hub
+    //    - Priority for open/active jobs first, then future-stage pre-staging to top off empty slots
+    //    - High reward for slot-packing density and clustered drop-offs along one delivery run
+    for (size_t i = 0; i < tripCandidates.size(); ++i) {
+        TripSuggestion& ts = tripCandidates[i];
+        int clusterNeighbors = 0;
+        if (ts.fromBulkHub) {
+            for (size_t j = 0; j < tripCandidates.size(); ++j) {
+                if (i == j || !tripCandidates[j].fromBulkHub) continue;
+                const float dd = Dist2D(ts.dropoffX - tripCandidates[j].dropoffX,
+                                        ts.dropoffZ - tripCandidates[j].dropoffZ);
+                if (dd <= 260.0f) ++clusterNeighbors;
+            }
+        }
+        int s = 0;
+        if (ts.fromBulkHub) s += 16000;
+        if (!ts.isBulkPreStage) s += 2600;
+        if (ts.sharesTrackedCargo) s += 1800;
+        if (ts.sameDropoff) s += 1800;
+        if (!ts.hasLogs) s += std::min(4, std::max(1, ts.slots)) * 950;
+        else s -= 4000;
+        s += std::min(3, clusterNeighbors) * 850;
+        s -= std::min(3500, static_cast<int>(ts.haulDist * 1.1f));
+        if (!ts.fromBulkHub) s -= std::min(2500, static_cast<int>(ts.pickupDist * 0.8f));
+        ts.score = s;
+        if (ts.fromBulkHub) {
+            ts.badge = (hubDist <= 280.0f) ? TripBadgeKind::GrabHere : TripBadgeKind::SameCargo;
+        }
+    }
+}
+
 void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
                               std::vector<TripSuggestion>& tripCandidates) {
     // Deduplicate and rank ALL trip candidates, assigning stable keys
@@ -2666,7 +2887,7 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
                 const float extraTail = std::max(0.0f, prevTripMeters - prePrimary);
 
                 if (!ts.isVehicleRecovery && !ts.isSpawnPickup && !ts.isWorldCargoPickup &&
-                    ts.extraPickupZoneIds.empty() && !ts.cargoId.empty()) {
+                    !ts.fromBulkHub && ts.extraPickupZoneIds.empty() && !ts.cargoId.empty()) {
                     const auto ait = ctx.sources.all.find(ts.cargoId);
                     if (ait != ctx.sources.all.end() && ait->second.size() > 1) {
                         if (const LocalSource* bestRoadWh = ChooseBestSource(
@@ -2792,7 +3013,8 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     }
 
     // Determine which road-verified suggestions are bundled into the multi-stop route plan
-    ctx.autoBundle = ctx.planner && ctx.planner->autoBundle;
+    const bool haulAutoFill = (ctx.routeMode == RouteMode::Hauling) && !ctx.out.onboardHold;
+    ctx.autoBundle = (ctx.planner && ctx.planner->autoBundle) || haulAutoFill;
     ctx.overpackCandidates = 0;
     ctx.overpackTripMeters = 0.0f;
     std::set<std::string> overpackCounted;
@@ -2802,18 +3024,46 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         }
     }
 
-    const int baseTrackedSlots =
-        ctx.out.tracked.occupiedSlots +
-        ((ctx.out.tracked.hasTracked && ctx.out.tracked.onCurrentMap)
-             ? ctx.out.tracked.totalRemainingSlots
-             : 0);
+    int trackedSlotsForBase = 0;
+    if (ctx.out.tracked.hasTracked && ctx.out.tracked.onCurrentMap) {
+        if (haulAutoFill && !ctx.bulkHubZoneId.empty()) {
+            for (const TrackedCargoRow& row : ctx.out.tracked.cargoRows) {
+                if (row.kind != TrackedRowKind::Cargo || row.completed || row.slots < 0) continue;
+                const int rem = std::max(0, row.aim - row.cur - (row.onTruckPacked + row.onTruckLoose));
+                if (rem <= 0) continue;
+                if (row.hasLocalSource && !row.sourceIsCraft && !row.sourceIsWorldCargo &&
+                    row.sourceZoneId == ctx.bulkHubZoneId) {
+                    trackedSlotsForBase += rem * std::max(1, row.slots);
+                }
+            }
+        } else {
+            trackedSlotsForBase = ctx.out.tracked.totalRemainingSlots;
+        }
+    }
+    const int baseTrackedSlots = ctx.out.tracked.occupiedSlots + trackedSlotsForBase;
     int bundledSlotsUsed = baseTrackedSlots;
     int backhaulSlotsUsed = 0;
+    std::unordered_map<std::string, int> remainingHubStock;
+    if (haulAutoFill && !ctx.bulkHubZoneId.empty()) {
+        for (const auto& [cid, vec] : ctx.sources.all) {
+            for (const LocalSource& src : vec) {
+                if (!src.isCraft && src.zone && src.zone->name == ctx.bulkHubZoneId &&
+                    src.stock > 0) {
+                    remainingHubStock[cid] = std::max(remainingHubStock[cid], src.stock);
+                }
+            }
+        }
+    }
     for (const TripSuggestion& ts : ctx.uniqueCandidates) {
         if (!ctx.activeBundledKeys.count(ts.key)) continue;
         const int needSlots = ts.isOnboardTopUp ? ts.additionalSlots : ts.slots;
         if (ts.isBackhaul) backhaulSlotsUsed += needSlots;
         else bundledSlotsUsed += needSlots;
+        if (ts.fromBulkHub && !ts.cargoId.empty()) {
+            if (auto sit = remainingHubStock.find(ts.cargoId); sit != remainingHubStock.end()) {
+                sit->second = std::max(0, sit->second - ts.countNeeded);
+            }
+        }
         if (ts.couldOverpackFull && overpackCounted.insert(ts.key).second) {
             ++ctx.overpackCandidates;
             ctx.overpackTripMeters += ts.totalTripMeters;
@@ -2821,16 +3071,25 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     }
 
     if (ctx.autoBundle) {
+        const int maxBundleLegs = haulAutoFill ? 6 : 3;
         int autoAdded = static_cast<int>(ctx.activeBundledKeys.size());
         auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
-            if (autoAdded >= 3) return false;
+            if (autoAdded >= maxBundleLegs) return false;
             if (ctx.activeBundledKeys.count(ts.key)) return false;
             if (ts.hasLogs) return false;
+            if (haulAutoFill && !ts.fromBulkHub) return false;
+            if (haulAutoFill && !ts.cargoId.empty()) {
+                if (auto sit = remainingHubStock.find(ts.cargoId);
+                    sit != remainingHubStock.end() && sit->second < ts.countNeeded) {
+                    return false;
+                }
+            }
             const bool goodFit =
-                allowSiblingFinish || ts.badge == TripBadgeKind::Onboard ||
-                ts.badge == TripBadgeKind::GrabHere || ts.badge == TripBadgeKind::SameCargo ||
-                ts.badge == TripBadgeKind::OnRoute || ts.samePickupWarehouse || ts.sameDropoff ||
-                ts.isBackhaul || ts.clearsTrackedDetour || ts.unlocksTrackedCargo ||
+                allowSiblingFinish || (haulAutoFill && ts.fromBulkHub) ||
+                ts.badge == TripBadgeKind::Onboard || ts.badge == TripBadgeKind::GrabHere ||
+                ts.badge == TripBadgeKind::SameCargo || ts.badge == TripBadgeKind::OnRoute ||
+                ts.samePickupWarehouse || ts.sameDropoff || ts.isBackhaul ||
+                ts.clearsTrackedDetour || ts.unlocksTrackedCargo ||
                 (ts.badge == TripBadgeKind::QuickWin && ts.totalTripMeters <= 950.0f) ||
                 (ts.badge == TripBadgeKind::Accept && ts.dropoffDist <= 180.0f);
             if (!goodFit) return false;
@@ -2854,6 +3113,12 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
             ctx.activeBundledKeys.insert(ts.key);
             if (ts.isBackhaul) backhaulSlotsUsed += needSlots;
             else bundledSlotsUsed += needSlots;
+            if (haulAutoFill && !ts.cargoId.empty()) {
+                if (auto sit = remainingHubStock.find(ts.cargoId);
+                    sit != remainingHubStock.end()) {
+                    sit->second = std::max(0, sit->second - ts.countNeeded);
+                }
+            }
             if (ts.couldOverpackFull && overpackCounted.insert(ts.key).second) {
                 ++ctx.overpackCandidates;
                 ctx.overpackTripMeters += ts.totalTripMeters;
@@ -2863,14 +3128,14 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         };
 
         for (const TripSuggestion& ts : ctx.uniqueCandidates) {
-            if (autoAdded >= 3) break;
+            if (autoAdded >= maxBundleLegs) break;
             if (!tryBundleCandidate(ts, false)) continue;
             // Multi-cargo quest co-bundling: if we just bundled 1 cargo of a multi-cargo quest,
             // also grab its sibling cargo leg(s) if they fit in remaining bed slots so the whole
             // task/contract finishes in ONE trip!
-            if (!ts.completesQuest && !ts.cargoId.empty()) {
+            if (!haulAutoFill && !ts.completesQuest && !ts.cargoId.empty()) {
                 for (const TripSuggestion& sib : ctx.uniqueCandidates) {
-                    if (autoAdded >= 3) break;
+                    if (autoAdded >= maxBundleLegs) break;
                     if (sib.questId != ts.questId || sib.key == ts.key) continue;
                     if (sib.totalTripMeters <= 1350.0f) {
                         tryBundleCandidate(sib, true);
@@ -2917,6 +3182,7 @@ void EvaluateOpportunities(LogisticsBuildContext& ctx) {
     BuildBulkLoadPlan(ctx);
     SortAllOpenQuests(ctx);
     ApplySmartOnboardMode(ctx, tripCandidates);
+    ApplyBulkHaulingMode(ctx, tripCandidates);
     RefineAndSelectQuickWins(ctx, tripCandidates);
 }
 

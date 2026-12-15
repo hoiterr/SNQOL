@@ -1909,6 +1909,8 @@ RoutePlan AssembleFinalRoutePlan(const LogisticsBuildContext& ctx,
                                  bool autoSuggestedRoute, const std::string& autoSuggestedTitle,
                                  const std::vector<ReloadHint>& extraReloadHints) {
     RoutePlan plan;
+    plan.routeMode = ctx.routeMode;
+    plan.bulkHubName = ctx.bulkHubZoneName;
     plan.slotBudget = ctx.slotBudget;
     plan.autoBundled = ctx.autoBundle && !ctx.activeBundledKeys.empty();
     plan.hasBundled = !ctx.activeBundledKeys.empty();
@@ -2328,6 +2330,9 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
     }
 
     // 1. Tracked mission legs (current map or cross-map transit return)
+    const bool haulingWithBulkLegs =
+        (ctx.routeMode == RouteMode::Hauling) && !ctx.activeBundledKeys.empty() &&
+        !ctx.out.onboardHold;
     if (ctx.out.tracked.hasTracked && ctx.out.tracked.onCurrentMap) {
         const Zone* fallbackDrop = ctx.out.tracked.hasTargetZone
                                        ? ctx.level.FindZone(ctx.out.tracked.targetZoneId)
@@ -2335,9 +2340,19 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
         bool addedTrackedLeg = false;
         EmitTrackedCargoLegs(ctx, fallbackDrop, remainingCarried, remainingZoneStock, legs,
                              extraReloadHints, addedTrackedLeg);
-        EmitTrackedNonCargoLegs(ctx, fallbackDrop, extraReloadHints, legs, addedTrackedLeg);
+        if (haulingWithBulkLegs && !ctx.bulkHubZoneId.empty()) {
+            // Keep tracked cargo legs that load at the chosen Bulk Hub (or deliver onboard cargo),
+            // and drop unrelated off-hub/cross-map pickups so Bulk Hauling stays 1-stop fill & drop.
+            std::erase_if(legs, [&](const LegSpec& leg) {
+                return leg.hasPickup && leg.pickupZoneId != ctx.bulkHubZoneId;
+            });
+            extraReloadHints.clear();
+        }
+        if (!haulingWithBulkLegs) {
+            EmitTrackedNonCargoLegs(ctx, fallbackDrop, extraReloadHints, legs, addedTrackedLeg);
+        }
     } else if (ctx.out.tracked.hasTracked && !ctx.out.tracked.onCurrentMap &&
-               !ctx.out.tracked.mapId.empty()) {
+               !ctx.out.tracked.mapId.empty() && !haulingWithBulkLegs) {
         EmitCrossMapReturnLegs(ctx, remainingCarried, legs);
     }
 
@@ -2350,6 +2365,8 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
     EmitAutoPilotLeg(ctx, legs, autoSuggestedRoute, autoSuggestedTitle);
 
     if (legs.empty()) {
+        ctx.out.route.routeMode = ctx.routeMode;
+        ctx.out.route.bulkHubName = ctx.bulkHubZoneName;
         if (!extraReloadHints.empty()) {
             ctx.out.route.reloadNeeded = std::move(extraReloadHints);
         }

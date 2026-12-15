@@ -1373,6 +1373,7 @@ inline void DrawOdometerText(ImDrawList* dl, ImFont* font, float fontSize, const
                     std::min((dispY > 0.0f) ? dispY : 10000.0f, pos.y + fontSize + 1.0f);
                 if (clipX1 > clipX0 && clipY1 > clipY0) {
                     const ImVec4 fineClip(clipX0, clipY0, clipX1, clipY1);
+                    dl->PushClipRect(ImVec2(clipX0, clipY0), ImVec2(clipX1, clipY1), true);
                     if (cell.prevChar >= '0' && cell.prevChar <= '9' && ease < 0.96f) {
                         const char prevBuf[2] = {cell.prevChar, '\0'};
                         const float pw =
@@ -1402,6 +1403,7 @@ inline void DrawOdometerText(ImDrawList* dl, ImFont* font, float fontSize, const
                         dl->AddText(font, fontSize, ImVec2(gx, gy), ScaleAlpha(col, ease), curBuf,
                                     curBuf + 1, 0.0f, &fineClip);
                     }
+                    dl->PopClipRect();
                 }
             }
             cx += digitW;

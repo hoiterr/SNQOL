@@ -420,6 +420,11 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
         "Target cargo bed + trailer slots for route bundling (0 = Unlimited).",
         0, 16, 1, F::Slots));
 
+    fields.push_back(MakeEnumField<&Config::routeMode>(
+        "RouteMode", {}, C::LogisticsRouting, "Routing Optimization Mode",
+        "Mission Completion optimizes tasks along the road; Bulk Hauling loads max cargo at one hub for multi-drop & future pre-staging (Alt+M).",
+        {"Mission Completion", "Bulk Hauling"}));
+
     fields.push_back(MakeFloatField<&Config::bridgeFirstDetourMeters>(
         "BridgeFirstDetourMeters", {}, C::LogisticsRouting, "Bridge-First Min Detour",
         "Minimum detour distance saved before suggesting a bridge/roadblock repair first.",
@@ -513,6 +518,11 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
     fields.push_back(MakeHotkeyField<&Config::hotkeyBundleBridge>(
         "HotkeyBundleBridge", {}, C::Hotkeys, "Bundle Bridge-First Job",
         "Pressed with Alt (Alt+Key) to bundle the advised Repair-Bridge-First quest.", true));
+
+    fields.push_back(MakeHotkeyField<&Config::hotkeyCycleRouteMode>(
+        "HotkeyCycleRouteMode", {}, C::Hotkeys, "Toggle Mission / Bulk Haul",
+        "Pressed with Alt (Alt+Key) to toggle Mission Completion vs Bulk Hauling routing mode.",
+        true));
 
     fields.push_back(MakeHotkeyField<&Config::hotkeyToggleMinimap>(
         "HotkeyToggleMinimap", {"hotkeytoggeminimap"}, C::Hotkeys, "Toggle Minimap",

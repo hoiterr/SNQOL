@@ -1353,15 +1353,16 @@ int main(int argc, char** argv) {
         // 18c. P3: LoadPlan cargo trailer recommender rejects oil tankers, log carriers,
         //      farming/special trailers, and task-locked trailers across real trucks.json
         WorldVehicleEntry oilSemi{"semitrailer_oiltank", "Semitrailer Oiltank", "fuel_trailer", "",
-                                  cherno.id, 10.0f, 10.0f, 0.0f, 100.0f};
+                                  cherno.id, 10.0f, 10.0f, 0.0f, 100.0f, "", {}};
         WorldVehicleEntry logTr{"trailer_log", "Trailer Log", "trailer", "",
-                                cherno.id, 15.0f, 15.0f, 0.0f, 0.0f};
+                                cherno.id, 15.0f, 15.0f, 0.0f, 0.0f, "", {}};
         WorldVehicleEntry farmTr{"trailer_harvester", "Trailer Harvester", "trailer", "",
-                                 cherno.id, 18.0f, 18.0f, 0.0f, 0.0f};
+                                 cherno.id, 18.0f, 18.0f, 0.0f, 0.0f, "", {}};
         WorldVehicleEntry taskTr{"trailer_flatbed_special_2", "Trailer Flatbed Special 2",
-                                 "trailer", "SOME_QUEST", cherno.id, 20.0f, 20.0f, 0.0f, 0.0f};
+                                 "trailer", "SOME_QUEST", cherno.id, 20.0f, 20.0f, 0.0f, 0.0f, "",
+                                 {}};
         WorldVehicleEntry freeBed{"trailer_sideboard_2", "Trailer Sideboard 2", "trailer", "",
-                                  cherno.id, 120.0f, 0.0f, 0.0f, 0.0f};
+                                  cherno.id, 120.0f, 0.0f, 0.0f, 0.0f, "", {}};
         assert(!IsUsableFreeCargoTrailer(oilSemi, false));
         assert(!IsUsableFreeCargoTrailer(logTr, false));
         assert(IsUsableFreeCargoTrailer(logTr, true));
@@ -1750,9 +1751,9 @@ int main(int argc, char** argv) {
         logLv.questIndex[logQ.id] = 0;
 
         WorldVehicleEntry nearBed{"trailer_sideboard_2", "Sideboard Trailer", "trailer", "",
-                                  logLv.id, 40.0f, 0.0f, 0.0f, 0.0f};
+                                  logLv.id, 40.0f, 0.0f, 0.0f, 0.0f, "", {}};
         WorldVehicleEntry freeLog{"trailer_log_medium", "Log Carrier", "trailer", "",
-                                  logLv.id, 180.0f, 0.0f, 0.0f, 0.0f};
+                                  logLv.id, 180.0f, 0.0f, 0.0f, 0.0f, "", {}};
         const std::vector<WorldVehicleEntry> logVehs{nearBed, freeLog};
         SaveState logSave;
         logSave.valid = true;
@@ -5274,6 +5275,223 @@ int main(int argc, char** argv) {
             assert(missingVehs.empty() && !vehErr.empty());
 
             std::cout << "[PASS] Suite 36: Unified level_loader (roadGrid, typeMask, indexes, safe JSON) verified\n";
+        }
+        // 37. Routing Mode Selection: Mission Completion vs Bulk Hauling (1-stop fill + future pre-staging + renders)
+        {
+            // 37a. Real Pedro Bay comparison (4-slot rig, tracking Service Hub Reactivation)
+            Config mCfg;
+            mCfg.hudPreset = 0;
+            mCfg.routeSlotBudget = 4;
+            mCfg.routeMode = static_cast<int>(RouteMode::Mission);
+
+            GameState mGs;
+            mGs.valid = true;
+            mGs.position = {120.0f, 0.0f, -120.0f};
+            mGs.forward = {0.0f, 0.0f, -1.0f};
+            mGs.speedKmh = 0.0f;
+            mGs.fuelValid = true;
+            mGs.fuelCur = 210.0f;
+            mGs.fuelMax = 300.0f;
+            mGs.fuelRangeKm = 5.4f;
+
+            SaveState mSave;
+            mSave.valid = true;
+            mSave.revision = 3701;
+            mSave.lastLevel = pedro.id;
+            mSave.tracked = "US_02_04_SERVICE_HUB_OBJ";
+            mSave.trackedMap = pedro.id;
+            mSave.cargoTelemetryValid = true;
+            mSave.cargoCapacityValid = true;
+            mSave.truckCargoCapacity = 2;
+            mSave.trailerCargoCapacity = 2;
+            mSave.trailerAttached = true;
+
+            RoutePlannerState planMission;
+            planMission.levelId = pedro.id;
+            planMission.routeMode = RouteMode::Mission;
+            planMission.slotBudget = 4;
+
+            RoutePlannerState planHaul = planMission;
+            planHaul.routeMode = RouteMode::Hauling;
+
+            const auto& pedroVehs = worldVehicles["level_us_02_04_new"];
+            const MapLogistics logiMission = BuildMapLogistics(
+                pedro, mGs, mSave, mCfg, strings, sibs, &planMission, &pedroVehs);
+            mCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            const MapLogistics logiHaul = BuildMapLogistics(
+                pedro, mGs, mSave, mCfg, strings, sibs, &planHaul, &pedroVehs);
+
+            assert(logiMission.route.routeMode == RouteMode::Mission);
+            assert(logiHaul.route.routeMode == RouteMode::Hauling);
+            assert(!logiHaul.route.bulkHubName.empty());
+            assert(!logiHaul.quickWins.empty());
+            for (const TripSuggestion& qw : logiHaul.quickWins) {
+                assert(!qw.cargoId.empty());
+                assert(!qw.isVehicleRecovery);
+                assert(qw.badge != TripBadgeKind::Accept);
+            }
+            int haulPickups = 0;
+            int haulDropoffs = 0;
+            for (const RouteStop& st : logiHaul.route.stops) {
+                if (st.kind == RouteStopKind::Pickup) ++haulPickups;
+                if (st.kind == RouteStopKind::Dropoff) ++haulDropoffs;
+            }
+            assert(haulPickups == 1);
+            assert(haulDropoffs >= 1);
+            assert(logiHaul.route.peakSlots >= 4);
+
+            // 37b. Synthetic Future-Stage Pre-Staging verification:
+            // 1 open job needs only 2 slots, while a 2nd stage & locked quest need 4 more slots
+            // stocked at the same Bulk Hub. On a 6-slot rig, Bulk Hauling MUST fill empty slots
+            // with future-stage pre-staging cargo from the same hub!
+            LevelInfo synLvl;
+            synLvl.id = "level_syn_haul";
+            synLvl.loaded = true;
+            Zone zHub;
+            zHub.name = "SYN_MAIN_HUB";
+            zHub.label = "Central Depot";
+            zHub.x = 120.0f;
+            zHub.z = 0.0f;
+            zHub.types = {"pickup"};
+            zHub.typeMask = ComputeZoneTypeMask(zHub.types);
+            zHub.loads = {{"CargoWoodenPlanks", -1}, {"CargoMetalBeams", -1}};
+            Zone zDropA;
+            zDropA.name = "SYN_DROP_A";
+            zDropA.label = "Bridge Site";
+            zDropA.x = 360.0f;
+            zDropA.z = 20.0f;
+            zDropA.types = {"dropoff"};
+            zDropA.typeMask = ComputeZoneTypeMask(zDropA.types);
+            Zone zDropB;
+            zDropB.name = "SYN_DROP_B";
+            zDropB.label = "Sawmill Yard";
+            zDropB.x = 460.0f;
+            zDropB.z = 40.0f;
+            zDropB.types = {"dropoff"};
+            zDropB.typeMask = ComputeZoneTypeMask(zDropB.types);
+            synLvl.zones = {zHub, zDropA, zDropB};
+            for (size_t zi = 0; zi < synLvl.zones.size(); ++zi) {
+                synLvl.zoneIndex[synLvl.zones[zi].name] = zi;
+            }
+
+            Quest qTwoStage;
+            qTwoStage.id = "SYN_Q_STAGED";
+            qTwoStage.name = "Staged Rebuild";
+            qTwoStage.kind = "contract";
+            QuestStage st1;
+            st1.zones = {zDropA.name};
+            st1.deliveries = {{synLvl.id, zDropA.name, "CargoWoodenPlanks", 2}};
+            QuestStage st2;
+            st2.zones = {zDropB.name};
+            st2.deliveries = {{synLvl.id, zDropB.name, "CargoMetalBeams", 2}};
+            qTwoStage.stages = {st1, st2};
+            synLvl.quests = {qTwoStage};
+            synLvl.questIndex[qTwoStage.id] = 0;
+
+            SaveState synSave;
+            synSave.valid = true;
+            synSave.revision = 3702;
+            synSave.lastLevel = synLvl.id;
+            synSave.cargoTelemetryValid = true;
+            synSave.cargoCapacityValid = true;
+            synSave.truckCargoCapacity = 2;
+            synSave.trailerCargoCapacity = 4;
+            synSave.trailerAttached = true;
+
+            RoutePlannerState synPlanM;
+            synPlanM.levelId = synLvl.id;
+            synPlanM.routeMode = RouteMode::Mission;
+            synPlanM.slotBudget = 6;
+            RoutePlannerState synPlanH = synPlanM;
+            synPlanH.routeMode = RouteMode::Hauling;
+
+            Config synCfg;
+            synCfg.routeSlotBudget = 6;
+            const MapLogistics synLogiM =
+                BuildMapLogistics(synLvl, mGs, synSave, synCfg, strings, {}, &synPlanM);
+            synCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            const MapLogistics synLogiH =
+                BuildMapLogistics(synLvl, mGs, synSave, synCfg, strings, {}, &synPlanH);
+
+            bool sawPreStageMission = false;
+            for (const TripSuggestion& qw : synLogiM.quickWins) {
+                if (qw.isBulkPreStage) sawPreStageMission = true;
+            }
+            bool sawPreStageHaul = false;
+            for (const TripSuggestion& qw : synLogiH.quickWins) {
+                if (qw.isBulkPreStage) sawPreStageHaul = true;
+            }
+            assert(!sawPreStageMission);
+            assert(sawPreStageHaul);
+            assert(synLogiH.route.peakSlots == 6);  // 2s Wooden Planks (open) + 4s Metal Beams (Stage 2 pre-stage)!
+            assert(synLogiH.route.stops.size() == 3);  // 1 Central Depot pickup -> Drop A -> Drop B!
+            assert(synLogiH.route.stops[0].kind == RouteStopKind::Pickup);
+
+            // 37c. AsyncLogisticsQueue hash MUST differ between Mission & Hauling modes
+            AsyncLogisticsRequest reqM;
+            reqM.level = std::make_shared<LevelInfo>(synLvl);
+            reqM.save = std::make_shared<SaveState>(synSave);
+            reqM.strings = &strings;
+            reqM.gs = mGs;
+            reqM.cfg = synCfg;
+            reqM.cfg.routeMode = static_cast<int>(RouteMode::Mission);
+            reqM.hasPlanner = true;
+            reqM.planner = synPlanM;
+
+            AsyncLogisticsRequest reqH = reqM;
+            reqH.cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            reqH.planner = synPlanH;
+            assert(AsyncLogisticsQueue::ComputeRequestHash(reqM) !=
+                   AsyncLogisticsQueue::ComputeRequestHash(reqH));
+
+            // 37d. Render side-by-side Stopped Drawer PNGs (Mission Mode vs Bulk Hauling Mode)
+            auto renderModePng = [&](const MapLogistics& lg, RoutePlannerState& pl,
+                                     RouteMode rm, const char* path) {
+                Config rCfg;
+                rCfg.hudPreset = 0;
+                rCfg.minimapCorner = 0;
+                rCfg.routeMode = static_cast<int>(rm);
+                rCfg.drawerTriggerMode = 1;  // Legacy speed<3 so stopped drawer opens cleanly
+                HudRuntimeState rState;
+                OverlayFrame rf;
+                rf.gs = &mGs;
+                rf.save = &mSave;
+                rf.cfg = &rCfg;
+                rf.level = &pedro;
+                rf.mapTex = kMapId;
+                rf.strings = &strings;
+                rf.precomputedLogi = &lg;
+                rf.fonts = &uiFonts;
+                rf.planner = &pl;
+                rf.worldVehicles = &pedroVehs;
+                rf.state = &rState;
+                ImGuiIO& rio = ImGui::GetIO();
+                rio.DisplaySize = ImVec2(1920, 1080);
+                rio.DeltaTime = 1.0f / 60.0f;
+                for (int f = 0; f < 30; ++f) {
+                    ImGui::NewFrame();
+                    if (f == 29) {
+                        ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(
+                            ImVec2(0, 0), ImVec2(1920, 1080), IM_COL32(28, 36, 46, 255),
+                            IM_COL32(22, 28, 38, 255), IM_COL32(42, 48, 52, 255),
+                            IM_COL32(34, 40, 44, 255));
+                    }
+                    DrawOverlay(rf);
+                    ImGui::Render();
+                }
+                ImageRGBA outImg{1920, 1080, std::vector<uint8_t>(1920ULL * 1080ULL * 4, 255)};
+                Rasterize(ImGui::GetDrawData(), outImg, {{kFontId, &fontImg}, {kMapId, &mapImg}});
+                assert(stbi_write_png(path, outImg.w, outImg.h, 4, outImg.px.data(),
+                                      outImg.w * 4) != 0);
+            };
+            renderModePng(logiMission, planMission, RouteMode::Mission,
+                          "/tmp/audit_mode_mission.png");
+            renderModePng(logiHaul, planHaul, RouteMode::Hauling, "/tmp/audit_mode_hauling.png");
+
+            std::cout << "[PASS] Suite 37: Mission vs Bulk Hauling Mode verified (hub="
+                      << logiHaul.route.bulkHubName << ", haulPeak=" << logiHaul.route.peakSlots
+                      << "s, synPreStagePeak=" << synLogiH.route.peakSlots
+                      << "s, PNG=/tmp/audit_mode_mission.png & /tmp/audit_mode_hauling.png)\n";
         }
     }
 
