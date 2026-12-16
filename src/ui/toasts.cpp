@@ -248,22 +248,23 @@ void DrawFirstRunShortcutHint(ImDrawList* dl, const Config& cfg, const UiFonts& 
     ImFont* fSmall = fonts.small ? fonts.small : (fonts.regular ? fonts.regular : ImGui::GetFont());
     const float sz = std::max(13.0f * s, layout.ScaleFont(fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f) - 3.5f * s);
 
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "%s Preset · %s Zoom · %s Board · %s Drawer",
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%s Preset · %s Zoom · Alt+%s Mode · %s Board · %s Drawer",
                   FormatVirtualKeyName(cfg.hotkeyCyclePreset).c_str(),
                   FormatVirtualKeyName(cfg.hotkeyCycleZoom).c_str(),
+                  FormatVirtualKeyName(cfg.hotkeyCycleRouteMode).c_str(),
                   FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str(),
                   FormatVirtualKeyName(cfg.hotkeyDrawerPeek).c_str());
-    const ImVec2 ts = fSmall->CalcTextSizeA(sz, 480.0f * s, 0.0f, buf);
+    const ImVec2 ts = fSmall->CalcTextSizeA(sz, 620.0f * s, 0.0f, buf);
     const float pw = ts.x + 20.0f * s;
     const float ph = ts.y + 8.0f * s;
-    const float py = std::max(minTopY + 6.0f * s, (cfg.topClearance + 54.0f) * s);
+    const float py = std::max(minTopY + 12.0f * s, (cfg.topClearance + 58.0f) * s);
     const ImVec2 pmin(layout.safeCenterX - pw * 0.5f, py);
     const ImVec2 pmax(pmin.x + pw, pmin.y + ph);
 
-    constexpr float kHintAlpha = 0.72f;
+    constexpr float kHintAlpha = 0.84f;
     dl->AddRectFilled(pmin, pmax, ScaleAlpha(theme.bgPlateDark, kHintAlpha), 3.0f);
-    dl->AddRect(pmin, pmax, ScaleAlpha(theme.border, kHintAlpha), 3.0f, 0, 1.0f);
+    dl->AddRect(pmin, pmax, ScaleAlpha(theme.borderStrong, kHintAlpha), 3.0f, 0, 1.0f);
     dl->AddText(fSmall, sz, ImVec2(pmin.x + 10.0f * s, pmin.y + (ph - ts.y) * 0.5f),
                 ScaleAlpha(theme.textSecondary, kHintAlpha), buf);
 }

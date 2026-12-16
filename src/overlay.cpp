@@ -320,14 +320,26 @@ void HandleHotkeys() {
                 if (!key.empty()) {
                     std::string logKey = key;
                     std::replace(logKey.begin(), logKey.end(), '\n', '/');
-                    if (g_routePlanner.selectedKeys.count(key)) {
+                    const size_t nl = key.find('\n');
+                    const std::string qid = (nl == std::string::npos) ? key : key.substr(0, nl);
+                    const std::string wildKey = qid.empty() ? std::string{} : (qid + "\n*");
+                    const bool uiSelected =
+                        static_cast<size_t>(i) < g_overlayFeedback.quickWinSelected.size() &&
+                        g_overlayFeedback.quickWinSelected[static_cast<size_t>(i)];
+                    const bool isActive =
+                        g_routePlanner.selectedKeys.count(key) > 0 ||
+                        (!wildKey.empty() && g_routePlanner.selectedKeys.count(wildKey) > 0) ||
+                        uiSelected;
+                    if (isActive) {
                         g_routePlanner.selectedKeys.erase(key);
+                        if (!wildKey.empty()) g_routePlanner.selectedKeys.erase(wildKey);
                         g_routePlanner.excludedKeys.insert(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Removed " + title, IM_COL32(190, 200, 214, 255));
                         Log("route: removed suggestion #%d (%s)", i + 1, logKey.c_str());
                     } else {
                         g_routePlanner.excludedKeys.erase(key);
+                        if (!wildKey.empty()) g_routePlanner.excludedKeys.erase(wildKey);
                         g_routePlanner.selectedKeys.insert(key);
                         ++g_routePlanner.revision;
                         PushToast("Route: Added " + title, IM_COL32(46, 213, 125, 255));
@@ -785,9 +797,87 @@ void HandleHotkeys() {
                 } else if (g_config.boardTab == kBoardTabMissions) {
                     if (Pressed('F')) applyBoardAction(BoardKeyAction::CycleFilter);
                     if (Pressed(VK_BACK)) applyBoardAction(BoardKeyAction::Backspace);
+                    const int mCount = static_cast<int>(g_overlayFeedback.missionRowQuestIds.size());
+                    if (mCount > 0) {
+                        g_boardNav.selectedRow = std::clamp(g_boardNav.selectedRow, 0, mCount - 1);
+                        if (Pressed(VK_UP)) {
+                            g_boardNav.selectedRow = (g_boardNav.selectedRow - 1 + mCount) % mCount;
+                        }
+                        if (Pressed(VK_DOWN)) {
+                            g_boardNav.selectedRow = (g_boardNav.selectedRow + 1) % mCount;
+                        }
+                        if (Pressed(VK_RETURN) || Pressed(VK_SPACE)) {
+                            if (g_routePlanner.locked) {
+                                PushToast("Plan locked · Alt+L to unlock",
+                                          IM_COL32(244, 184, 37, 255));
+                            } else {
+                                const size_t idx = static_cast<size_t>(g_boardNav.selectedRow);
+                                const std::string& qid = g_overlayFeedback.missionRowQuestIds[idx];
+                                const std::string& title =
+                                    idx < g_overlayFeedback.missionRowTitles.size()
+                                        ? g_overlayFeedback.missionRowTitles[idx]
+                                        : qid;
+                                const bool selectable =
+                                    idx < g_overlayFeedback.missionRowSelectable.size() &&
+                                    g_overlayFeedback.missionRowSelectable[idx];
+                                const bool pinned =
+                                    idx < g_overlayFeedback.missionRowPinned.size() &&
+                                    g_overlayFeedback.missionRowPinned[idx];
+                                if (!selectable) {
+                                    PushToast("Locked mission · complete prerequisites first",
+                                              IM_COL32(235, 132, 46, 255));
+                                } else {
+                                    const std::string prefix = qid + "\n";
+                                    for (auto it = g_routePlanner.selectedKeys.begin();
+                                         it != g_routePlanner.selectedKeys.end();) {
+                                        if (it->rfind(prefix, 0) == 0) {
+                                            it = g_routePlanner.selectedKeys.erase(it);
+                                        } else {
+                                            ++it;
+                                        }
+                                    }
+                                    for (auto it = g_routePlanner.excludedKeys.begin();
+                                         it != g_routePlanner.excludedKeys.end();) {
+                                        if (it->rfind(prefix, 0) == 0) {
+                                            it = g_routePlanner.excludedKeys.erase(it);
+                                        } else {
+                                            ++it;
+                                        }
+                                    }
+                                    if (pinned) {
+                                        g_routePlanner.excludedKeys.insert(qid + "\n*");
+                                        ++g_routePlanner.revision;
+                                        PushToast("Route: Unpinned " + title,
+                                                  IM_COL32(190, 200, 214, 255));
+                                        Log("route: mission picker unpinned (%s)", qid.c_str());
+                                    } else {
+                                        g_routePlanner.selectedKeys.insert(qid + "\n*");
+                                        ++g_routePlanner.revision;
+                                        PushToast("Route: Pinned " + title,
+                                                  IM_COL32(46, 213, 125, 255));
+                                        Log("route: mission picker pinned (%s)", qid.c_str());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (Pressed(VK_LEFT)) {
+                        g_boardPage = std::max(0, g_boardPage - 1);
+                        g_boardNav.selectedRow = 0;
+                    }
+                    if (Pressed(VK_RIGHT)) {
+                        ++g_boardPage;
+                        g_boardNav.selectedRow = 0;
+                    }
                 }
-                if (Pressed(VK_NEXT)) ++g_boardPage;
-                if (Pressed(VK_PRIOR)) g_boardPage = std::max(0, g_boardPage - 1);
+                if (Pressed(VK_NEXT)) {
+                    ++g_boardPage;
+                    if (g_config.boardTab == kBoardTabMissions) g_boardNav.selectedRow = 0;
+                }
+                if (Pressed(VK_PRIOR)) {
+                    g_boardPage = std::max(0, g_boardPage - 1);
+                    if (g_config.boardTab == kBoardTabMissions) g_boardNav.selectedRow = 0;
+                }
                 g_boardPage = std::clamp(g_boardPage, 0, g_overlayFeedback.maxBoardPage);
                 g_boardNav.boardPage = g_boardPage;
             }

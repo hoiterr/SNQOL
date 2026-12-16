@@ -343,3 +343,9 @@ void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
         updateOut->detail = std::move(detail);
     }
 }
+
+void SyncHudPackedCargo(PackedCargoTracker& tracker,
+                        const std::unordered_map<std::string, int>& hudPacked) {
+    tracker.onTruck = hudPacked;
+    tracker.pendingDrop.clear();
+}

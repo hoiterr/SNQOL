@@ -708,6 +708,12 @@ void ObservePackedCargo(PackedCargoTracker& tracker, const std::string& level,
                         std::chrono::steady_clock::time_point now =
                             std::chrono::steady_clock::now());
 
+// Authoritatively syncs HUD-observed packed cargo counts onto the tracker and clears
+// pending world-drop confirmation timers so ObservePackedCargo cannot double-count
+// the same pack event 2.5 seconds later.
+void SyncHudPackedCargo(PackedCargoTracker& tracker,
+                        const std::unordered_map<std::string, int>& hudPacked);
+
 // Immutable snapshot submitted to AsyncLogisticsQueue from the render/main thread.
 struct AsyncLogisticsRequest {
     std::shared_ptr<const LevelInfo> level;

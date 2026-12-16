@@ -1,0 +1,110 @@
+SnowRunner QoL diagnostic bundle
+Collected: 2026-12-16T10:32:40+02:00
+Source: /home/mike/.steam/steam/steamapps/common/SnowRunner/Sources/Bin
+Latest log modified: 2026-12-16 10:30:58.929561510 +0200
+Latest session starts at VXNQRQoL.log line: 11549
+
+MANIFEST.txt	250 bytes	2026-12-16 10:32:40.8453613690
+VXNQRQoL-capture.png	5546344 bytes	2026-12-16 10:32:40.8426241500
+VXNQRQoL-probe.txt	23097 bytes	2026-12-16 10:32:40.8425254700
+VXNQRQoL-proxy.log	2976 bytes	2026-12-16 10:32:40.8424834100
+VXNQRQoL.log	1174910 bytes	2026-12-16 10:32:40.8421999710
+latest-session.log	17057 bytes	2026-12-16 10:32:40.8452662900
+
+Latest-session notable lines:
+12:[10:12:43.048] live-save: attached (SaveSystem=000000002D0D7790 slot=0 SaveObject=000000001D01B110 TrackedCtrl=0000000000000000 ObjStorage=0000000000000000 GameSession=0000000000000000 active=80 finished=141 tracked=US_01_03_LOST_CARGO_TSK)
+13:[10:12:43.049] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Drilling Equipment 0/3
+14:[10:12:51.696] live-save: gameplay controller attached (TrackedCtrl=000000006C138D50 ObjStorage=000000006E16F9D0 active=80 finished=141 tracked=(none))
+15:[10:12:51.696] mission[live slot 0]: tracked=(none) map=- zones=0 finished=141 carried=0(loose=0) [-] progress=-
+16:[10:12:54.415] mission[live slot 0]: tracked=US_01_03_LOST_CARGO_TSK map=level_us_01_03 zones=1 finished=141 carried=0(loose=0) [-] progress=Drilling Equipment 0/3
+19:[10:13:01.974] live-save: world cargo=12 nearby=0 on-truck=0 loose=0
+21:[10:13:01.974] live-save: GameSession attached (GameSession=000000003CCD2BA0 NetEntityMgr=0000000000000000 carried=0 loose=0)
+23:[10:13:04.801] capture: S:\steamapps\common\SnowRunner\Sources\Bin\VXNQRQoL-capture.png (1920x1080)
+24:[10:13:12.774] route: mode=MissionCompletion onboardHold=0
+25:[10:13:13.832] route: mode=BulkHauling onboardHold=0
+28:[10:15:14.923] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=0(loose=0) [-] progress=Oil Barrels 0/3
+29:[10:15:24.821] route: mode=MissionCompletion onboardHold=0
+30:[10:15:26.303] route: auto-bundle ON (budget=2)
+31:[10:15:28.325] route: auto-bundle OFF (budget=2)
+32:[10:15:28.912] route: overpack ON
+33:[10:15:30.235] route: slot budget=2 (manual)
+34:[10:15:30.997] route: slot budget=4 (manual)
+35:[10:15:31.193] route: slot budget=5 (manual)
+36:[10:15:31.519] route: slot budget=6 (manual)
+37:[10:15:33.002] route: slot budget=8 (manual)
+38:[10:15:33.542] route: slot budget=0 (manual)
+39:[10:15:34.014] route: slot budget=auto
+40:[10:15:35.576] route: slot budget=2 (manual)
+41:[10:15:58.350] dump: base=0000000140000000 tc=00000000A1AD4980 vehicle=00000000C22B6120 rb=0000000027C14870 addon=00000000C21D5810
+42:[10:15:58.350] dump: pos=465.171 116.161 787.781 rot=-0.007 0.988 0.005 0.155
+62:[10:15:58.359] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK)
+63:[10:15:59.829] hotkey: config reloaded
+64:[10:17:28.600] dump: base=0000000140000000 tc=00000000A1AD4980 vehicle=00000000C22B6120 rb=0000000027C14870 addon=00000000C21D5810
+65:[10:17:28.601] dump: pos=-17.743 70.691 33.977 rot=-0.004 0.913 0.013 0.409
+85:[10:17:28.609] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK)
+86:[10:18:25.888] live-save: world cargo=12 nearby=1 on-truck=0 loose=1
+87:[10:18:25.889] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=1(loose=1) [CargoBarrelsOil:0p+1l] progress=Oil Barrels 0/3
+88:[10:19:34.976] live-save: world cargo=11 nearby=0 on-truck=0 loose=0
+89:[10:19:34.976] live-save: hud packed [CargoBarrelsOil:1]
+90:[10:19:34.976] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=1(loose=0) [CargoBarrelsOil:1p+0l] progress=Oil Barrels 0/3
+91:[10:19:37.518] live-save: on-truck cargo [CargoBarrelsOil:2]
+92:[10:20:52.775] live-save: world cargo=11 nearby=1 on-truck=1 loose=1
+93:[10:20:52.776] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=2(loose=1) [CargoBarrelsOil:1p+1l] progress=Oil Barrels 0/3
+94:[10:21:01.840] live-save: on-truck cargo [-]
+95:[10:21:01.840] live-save: world cargo=12 nearby=2 on-truck=0 loose=2
+96:[10:21:01.840] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=2(loose=2) [CargoBarrelsOil:0p+2l] progress=Oil Barrels 0/3
+97:[10:22:03.082] live-save: world cargo=10 nearby=0 on-truck=0 loose=0
+98:[10:22:03.082] live-save: hud packed [CargoBarrelsOil:2]
+99:[10:22:03.082] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=2(loose=0) [CargoBarrelsOil:2p+0l] progress=Oil Barrels 0/3
+100:[10:22:05.621] live-save: on-truck cargo [CargoBarrelsOil:4]
+101:[10:22:40.233] dump: base=0000000140000000 tc=00000000A1AD4980 vehicle=00000000C22B6120 rb=0000000027C14870 addon=00000000C21D5810
+102:[10:22:40.233] dump: pos=-404.344 78.590 -230.345 rot=0.003 0.975 0.017 0.223
+122:[10:22:40.237] live-save: hud packed [CargoBarrelsOil:2]
+123:[10:22:40.242] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK)
+124:[10:22:41.609] hotkey: config reloaded
+125:[10:23:15.364] live-save: world cargo=10 nearby=1 on-truck=2 loose=1
+126:[10:23:15.364] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=3(loose=1) [CargoBarrelsOil:2p+1l] progress=Oil Barrels 0/3
+128:[10:24:46.313] live-save: on-truck cargo [-]
+129:[10:24:46.313] live-save: world cargo=12 nearby=3 on-truck=0 loose=3
+130:[10:24:46.313] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=3(loose=3) [CargoBarrelsOil:0p+3l] progress=Oil Barrels 0/3
+131:[10:24:47.161] live-save: world cargo=9 nearby=0 on-truck=0 loose=0
+132:[10:24:47.161] live-save: hud packed [CargoBarrelsOil:3]
+133:[10:24:47.161] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=3(loose=0) [CargoBarrelsOil:3p+0l] progress=Oil Barrels 0/3
+134:[10:24:49.700] live-save: on-truck cargo [CargoBarrelsOil:6]
+135:[10:29:47.673] live-save: on-truck cargo [CargoBarrelsOil:2]
+137:[10:29:47.673] live-save: hud packed [CargoBarrelsOil:2]
+138:[10:29:47.673] mission[live slot 0]: tracked=US_01_02_CLEAN_THE_RIVER_WEST_TSK map=level_us_01_02 zones=1 finished=141 carried=2(loose=0) [CargoBarrelsOil:2p+0l] progress=Oil Barrels 1/3
+139:[10:29:48.677] mission[live slot 0]: tracked=US_01_04_MED_LOGS_2_OBJ map=level_us_01_03 zones=1 finished=142 carried=0(loose=0) [-] progress=Medium Logs 0/3, Long Logs 0/2
+140:[10:30:09.767] route: auto-bundle ON (budget=2)
+141:[10:30:10.238] route: auto-bundle OFF (budget=2)
+142:[10:30:12.399] dump: base=0000000140000000 tc=00000000A1AD4980 vehicle=00000000C22B6120 rb=0000000027C14870 addon=00000000C21D5810
+143:[10:30:12.399] dump: pos=-177.694 70.553 17.776 rot=0.001 0.427 0.000 0.904
+163:[10:30:12.408] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_04_MED_LOGS_2_OBJ)
+164:[10:30:12.787] dump: base=0000000140000000 tc=00000000A1AD4980 vehicle=00000000C22B6120 rb=0000000027C14870 addon=00000000C21D5810
+165:[10:30:12.787] dump: pos=-177.695 70.553 17.776 rot=0.001 0.427 0.000 0.904
+185:[10:30:12.796] probe: wrote VXNQRQoL-probe.txt (liveOk=1 tracked=US_01_04_MED_LOGS_2_OBJ)
+186:[10:30:13.390] hotkey: config reloaded
+187:[10:30:25.400] route: auto-bundle ON (budget=2)
+188:[10:30:25.824] route: auto-bundle OFF (budget=2)
+189:[10:30:26.133] route: auto-bundle ON (budget=2)
+190:[10:30:47.516] route: slot budget=4 (manual)
+191:[10:30:48.184] route: slot budget=5 (manual)
+192:[10:30:54.299] route: slot budget=6 (manual)
+193:[10:30:55.306] route: slot budget=8 (manual)
+194:[10:30:55.534] route: slot budget=0 (manual)
+195:[10:30:55.961] route: slot budget=auto
+196:[10:30:56.675] route: slot budget=2 (manual)
+197:[10:30:56.985] route: slot budget=4 (manual)
+198:[10:30:57.229] route: slot budget=5 (manual)
+199:[10:30:57.525] route: slot budget=6 (manual)
+200:[10:30:57.951] route: slot budget=8 (manual)
+201:[10:30:58.309] route: slot budget=0 (manual)
+202:[10:30:58.930] route: slot budget=auto
+
+SHA-256:
+0f38f0626cd90565f9c3b0b722b55bb0925a69a9028b1de706e1763525bb44f0  MANIFEST.txt
+b03e6988dab8adfa779bfe540e5939ea737ea34e8dddf88612850ef13af0194d  VXNQRQoL-capture.png
+c9399a41030d4fb2bbc152e287e958b11515010701efa602908cfcc196559584  VXNQRQoL-probe.txt
+8817471a5a8e7459a6221636721fdd14e5fe564ab686551cd0061f0b33bee675  VXNQRQoL-proxy.log
+7a7935ea0e8ab6ae4677f259cb9fe59e406ed34cda56801f1eba0200ca6e9034  VXNQRQoL.log
+c8caf923237d424237ce558f98d1fac1f933f6ecdfb29f484f84ec469eeda1d3  latest-session.log

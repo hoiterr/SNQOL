@@ -2723,7 +2723,10 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
         // Never discard a job the player explicitly pinned into their route!
         if (ctx.planner != nullptr) {
             const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
-            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0) return false;
+            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0 ||
+                ctx.planner->selectedKeys.count(ts.questId + "\n*") != 0) {
+                return false;
+            }
         }
         if (ts.cargoId.empty() || !ctx.carriedCargoIds.count(ts.cargoId)) return true;
         return ts.hasPickup && !ts.isOnboardTopUp;
@@ -2898,7 +2901,10 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
     std::erase_if(tripCandidates, [&](const TripSuggestion& ts) {
         if (ctx.planner != nullptr) {
             const std::string subKey = !ts.cargoId.empty() ? ts.cargoId : ts.pickupZoneId;
-            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0) return false;
+            if (ctx.planner->selectedKeys.count(ts.questId + "\n" + subKey) != 0 ||
+                ctx.planner->selectedKeys.count(ts.questId + "\n*") != 0) {
+                return false;
+            }
         }
         return ts.cargoId.empty() || ts.isVehicleRecovery || ts.badge == TripBadgeKind::Accept;
     });
@@ -2932,6 +2938,11 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
                            hubZone->z - ctx.gs.position.z);
 
     // 2. Consolidate open cargo candidates stocked at the Bulk Hub onto this ONE hub stop.
+    //    If a multi-unit open job exceeds the truck's free slot capacity (e.g. 2-slot flatbed vs
+    //    3x Wooden Planks), trim this Bulk Hauling leg to a partial load that fits the rig so
+    //    smaller trucks still get an actionable 1-stop fill & drop plan instead of an empty bundle.
+    const int rigFreeForOpen =
+        (ctx.bundleBudget > 0) ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 0;
     std::set<std::string> seenQuestCargo;
     for (TripSuggestion& ts : tripCandidates) {
         seenQuestCargo.insert(ts.questId + "\n" + ts.cargoId);
@@ -2942,8 +2953,27 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
         }
         const auto sit = hubStock.find(ts.cargoId);
         if (sit == hubStock.end()) continue;
-        if (sit->second > 0 && sit->second < ts.countNeeded) continue;
+        if (sit->second == 0) continue;
         if (ts.dropoffZoneId == hubZone->name) continue;
+
+        const int perUnit = std::max(1, ctx.strings.CargoSlots(ts.cargoId));
+        int take = ts.countNeeded;
+        if (sit->second > 0) take = std::min(take, sit->second);
+        if (rigFreeForOpen > 0 && take * perUnit > rigFreeForOpen) {
+            const int maxFit = rigFreeForOpen / perUnit;
+            if (maxFit <= 0) continue;  // single unit exceeds rig capacity
+            take = std::min(take, maxFit);
+        }
+        if (take <= 0) continue;
+
+        const bool isPartialLoad = (take < ts.countNeeded);
+        ts.countNeeded = take;
+        ts.primaryPickupCount = take;
+        ts.slots = take * perUnit;
+        if (isPartialLoad) {
+            ts.completesQuest = false;
+            ts.actionHint = "Haul " + ts.cargoName + " x" + std::to_string(take) + " (load 1)";
+        }
 
         ts.pickupZoneId = hubZone->name;
         ts.pickupZoneName = ctx.bulkHubZoneName;
@@ -2995,7 +3025,8 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
                 int take = sd.count;
                 if (sit->second > 0) take = std::min(take, sit->second);
                 if (rigFree > 0) {
-                    const int maxFit = std::max(1, rigFree / unitSlots);
+                    const int maxFit = rigFree / unitSlots;
+                    if (maxFit <= 0) continue;
                     take = std::min(take, maxFit);
                 }
                 if (take <= 0) continue;
@@ -3264,7 +3295,10 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     std::set<std::string> overpackCounted;
     if (ctx.planner) {
         for (const TripSuggestion& ts : ctx.uniqueCandidates) {
-            if (ctx.planner->selectedKeys.count(ts.key)) ctx.activeBundledKeys.insert(ts.key);
+            if (ctx.planner->selectedKeys.count(ts.key) ||
+                ctx.planner->selectedKeys.count(ts.questId + "\n*")) {
+                ctx.activeBundledKeys.insert(ts.key);
+            }
         }
     }
 
@@ -3320,7 +3354,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
             if (autoAdded >= maxBundleLegs) return false;
             if (ctx.activeBundledKeys.count(ts.key)) return false;
-            if (ctx.planner != nullptr && ctx.planner->excludedKeys.count(ts.key) != 0) {
+            if (ctx.planner != nullptr &&
+                (ctx.planner->excludedKeys.count(ts.key) != 0 ||
+                 ctx.planner->excludedKeys.count(ts.questId + "\n*") != 0)) {
                 return false;
             }
             if (ts.hasLogs) return false;
@@ -3395,19 +3431,31 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     for (TripSuggestion& ts : ctx.uniqueCandidates) {
         ts.selected = ctx.activeBundledKeys.count(ts.key) != 0;
     }
-    // Surface bundled/selected legs first so auto-bundled backhauls or co-bundled sibling
-    // legs are always visible & toggleable in the 4-slot Quick Wins HUD, then fill with top unselected.
-    for (const TripSuggestion& ts : ctx.uniqueCandidates) {
-        if (!ts.selected) continue;
-        if (ctx.out.quickWins.size() >= 4) break;
-        TripSuggestion copy = ts;
-        copy.rank = static_cast<int>(ctx.out.quickWins.size()) + 1;
-        ctx.out.quickWins.push_back(std::move(copy));
+
+    // Build the 4-slot Quick Wins list in STABLE candidate rank order so toggling Alt+1..4
+    // never jumps an item from slot #3 into slot #1 (which caused mis-toggles in live play).
+    // Any selected candidate beyond index 3 replaces the lowest-priority unselected slot,
+    // while keeping all 4 items ordered by their deterministic uniqueCandidates index.
+    std::vector<size_t> qwIndices;
+    qwIndices.reserve(4);
+    const size_t baseN = std::min<size_t>(ctx.uniqueCandidates.size(), 4);
+    for (size_t i = 0; i < baseN; ++i) qwIndices.push_back(i);
+    for (size_t i = baseN; i < ctx.uniqueCandidates.size(); ++i) {
+        if (!ctx.uniqueCandidates[i].selected) continue;
+        // Find the last unselected slot in qwIndices to replace
+        int replacePos = -1;
+        for (int k = static_cast<int>(qwIndices.size()) - 1; k >= 0; --k) {
+            if (!ctx.uniqueCandidates[qwIndices[static_cast<size_t>(k)]].selected) {
+                replacePos = k;
+                break;
+            }
+        }
+        if (replacePos < 0) break;
+        qwIndices[static_cast<size_t>(replacePos)] = i;
     }
-    for (const TripSuggestion& ts : ctx.uniqueCandidates) {
-        if (ts.selected) continue;
-        if (ctx.out.quickWins.size() >= 4) break;
-        TripSuggestion copy = ts;
+    std::sort(qwIndices.begin(), qwIndices.end());
+    for (size_t idx : qwIndices) {
+        TripSuggestion copy = ctx.uniqueCandidates[idx];
         copy.rank = static_cast<int>(ctx.out.quickWins.size()) + 1;
         ctx.out.quickWins.push_back(std::move(copy));
     }

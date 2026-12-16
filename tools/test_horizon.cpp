@@ -5943,11 +5943,277 @@ int main(int argc, char** argv) {
                     renderVerifyPng(hLvl, hGs, hSave, cF12, lg0, plan0,
                                     "/tmp/verify_f12_routebuilder.png", false, &navF12);
                 }
-            }
 
-            std::cout << "[PASS] Suite 38: Live-playtest fixes & Route Builder verified "
-                         "(drill icon/5-slot cap, loose pass-by drop filter, pinned survival, "
-                         "HaulScope 0/1/2, hub override, Why This Load receipts, 3 PNGs)\n";
+                std::cout << "[PASS] Suite 38: Live-playtest fixes & Route Builder verified "
+                             "(drill icon/5-slot cap, loose pass-by drop filter, pinned survival, "
+                             "HaulScope 0/1/2, hub override, Why This Load receipts, 3 PNGs)\n";
+
+                // --- 39. Smithville Dam 2-slot Bulk Hauling + Off-Map Gateway WHY + Stable Alt+1..4
+                //         + F12 Missions Wildcard Pin + SyncHudPackedCargo Double-Count Fix ---
+                {
+                    LevelInfo smLvl;
+                    smLvl.id = "level_us_01_02";
+                    smLvl.loaded = true;
+                    smLvl.mapX = 2000.0f;
+                    smLvl.mapZ = 2000.0f;
+                    auto mkSmZone = [](const std::string& id, const std::string& lbl, float x,
+                                       float z, std::vector<std::string> types,
+                                       std::vector<ZoneCargo> loads = {},
+                                       const std::string& gwToMap = {}) {
+                        Zone zn;
+                        zn.name = id;
+                        zn.label = lbl;
+                        zn.x = x;
+                        zn.z = z;
+                        zn.types = std::move(types);
+                        zn.typeMask = ComputeZoneTypeMask(zn.types);
+                        zn.loads = std::move(loads);
+                        zn.gatewayToMap = gwToMap;
+                        return zn;
+                    };
+                    smLvl.zones = {
+                        mkSmZone("HUB_WAREHOUSE", "Warehouse - Farm", 180.0f, 40.0f, {"pickup"},
+                                 {{"CargoWoodenPlanks", -1}, {"CargoServiceSpareParts", -1}}),
+                        mkSmZone("DROP_FARM", "Local Farm", 520.0f, 80.0f, {"dropoff"}),
+                        mkSmZone("DROP_BRIDGE", "Dam Bridge", 690.0f, -60.0f, {"dropoff"}),
+                        mkSmZone("DROP_TOWN", "Smithville Town", 840.0f, 120.0f, {"dropoff"}),
+                        mkSmZone("DROP_QUARRY", "Quarry Overlook", 960.0f, -150.0f, {"dropoff"}),
+                        mkSmZone("GW_ISLAND_LAKE", "Island Lake", -420.0f, -380.0f, {"gateway"},
+                                 {}, "level_us_01_03"),
+                    };
+                    for (size_t i = 0; i < smLvl.zones.size(); ++i) {
+                        smLvl.zoneIndex[smLvl.zones[i].name] = i;
+                    }
+                    {
+                        // Multi-unit open Bulk Hub jobs (3x Wooden Planks > 2-slot flatbed!)
+                        Quest q1;
+                        q1.id = "Q_SM_FARM";
+                        q1.name = "Farm Barn Rebuild";
+                        q1.kind = "task";
+                        QuestStage s1;
+                        s1.deliveries.push_back(
+                            StageDelivery{smLvl.id, "DROP_FARM", "CargoWoodenPlanks", 3});
+                        q1.stages.push_back(s1);
+
+                        Quest q2;
+                        q2.id = "Q_SM_BRIDGE";
+                        q2.name = "Dam Bridge Planks";
+                        q2.kind = "task";
+                        QuestStage s2;
+                        s2.deliveries.push_back(
+                            StageDelivery{smLvl.id, "DROP_BRIDGE", "CargoWoodenPlanks", 2});
+                        q2.stages.push_back(s2);
+
+                        Quest q3;
+                        q3.id = "Q_SM_TOWN";
+                        q3.name = "Town Spare Parts";
+                        q3.kind = "task";
+                        QuestStage s3;
+                        s3.deliveries.push_back(
+                            StageDelivery{smLvl.id, "DROP_TOWN", "CargoServiceSpareParts", 2});
+                        q3.stages.push_back(s3);
+
+                        Quest q4;
+                        q4.id = "Q_SM_QUARRY";
+                        q4.name = "Quarry Supply Run";
+                        q4.kind = "task";
+                        QuestStage s4;
+                        s4.deliveries.push_back(
+                            StageDelivery{smLvl.id, "DROP_QUARRY", "CargoServiceSpareParts", 1});
+                        q4.stages.push_back(s4);
+
+                        smLvl.quests = {q1, q2, q3, q4};
+                        for (size_t i = 0; i < smLvl.quests.size(); ++i) {
+                            smLvl.questIndex[smLvl.quests[i].id] = i;
+                        }
+                    }
+
+                    // Off-map sibling level: Island Lake with tracked Instruments Of Development
+                    LevelInfo ilLvl;
+                    ilLvl.id = "level_us_01_03";
+                    ilLvl.loaded = true;
+                    ilLvl.zones = {
+                        mkSmZone("IL_WAREHOUSE", "Warehouse", 400.0f, 200.0f, {"dropoff"}),
+                    };
+                    ilLvl.zoneIndex["IL_WAREHOUSE"] = 0;
+                    {
+                        Quest qOff;
+                        qOff.id = "US_01_03_INSTRUMENTS";
+                        qOff.name = "Instruments Of Development";
+                        qOff.kind = "contract";
+                        QuestStage sOff;
+                        sOff.deliveries.push_back(
+                            StageDelivery{ilLvl.id, "IL_WAREHOUSE", "CargoDrillingEquipment", 3});
+                        qOff.stages.push_back(sOff);
+                        ilLvl.quests = {qOff};
+                        ilLvl.questIndex[qOff.id] = 0;
+                    }
+                    const std::vector<LevelInfo> smSiblings = {ilLvl};
+
+                    GameState smGs;
+                    smGs.valid = true;
+                    smGs.levelId = smLvl.id;
+                    smGs.position = {0.0f, 0.0f, 0.0f};
+                    smGs.forward = {1.0f, 0.0f, 0.0f};
+                    smGs.speedKmh = 28.0f;
+                    smGs.fuelValid = true;
+                    smGs.fuelCur = 340.0f;
+                    smGs.fuelMax = 380.0f;
+                    smGs.fuelRangeKm = 18.0f;
+
+                    SaveState smSave;
+                    smSave.valid = true;
+                    smSave.lastLevel = smLvl.id;
+                    smSave.revision = 910;
+                    smSave.cargoTelemetryValid = true;
+                    smSave.cargoCapacityValid = true;
+                    smSave.truckCargoCapacity = 2;  // 2-slot flatbed (exact Smithville Dam setup!)
+                    smSave.trailerCargoCapacity = 0;
+                    smSave.tracked = "US_01_03_INSTRUMENTS";
+                    smSave.trackedMap = ilLvl.id;
+                    smSave.trackedMaps.insert(ilLvl.id);
+                    {
+                        ObjectiveState offObj;
+                        offObj.id = "US_01_03_INSTRUMENTS";
+                        offObj.map = ilLvl.id;
+                        offObj.zones = {"IL_WAREHOUSE"};
+                        offObj.cargos.push_back(
+                            CargoNeed{ilLvl.id, "IL_WAREHOUSE", "CargoDrillingEquipment", 0, 3, 2});
+                        smSave.active.push_back(offObj);
+                    }
+
+                    // 39a. Bulk Hauling on 2-slot flatbed with off-map tracked quest MUST route locally!
+                    Config bulkCfg;
+                    bulkCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+                    bulkCfg.haulScope = 2;  // Map-Wide
+                    RoutePlannerState bulkPlan;
+                    bulkPlan.levelId = smLvl.id;
+                    bulkPlan.routeMode = RouteMode::Hauling;
+                    bulkPlan.slotBudget = 2;
+                    const MapLogistics lgBulk = BuildMapLogistics(
+                        smLvl, smGs, smSave, bulkCfg, strings, smSiblings, &bulkPlan);
+                    assert(lgBulk.route.active);
+                    assert(lgBulk.route.activeStopIndex >= 0);
+                    {
+                        const RouteStop& st0 =
+                            lgBulk.route.stops[static_cast<size_t>(lgBulk.route.activeStopIndex)];
+                        assert(!st0.isGateway);
+                        assert(st0.kind == RouteStopKind::Pickup);
+                        assert(st0.zoneId == "HUB_WAREHOUSE");
+                        for (const RouteStop& st : lgBulk.route.stops) {
+                            assert(!st.isGateway);  // Never force gateway to Island Lake in local Bulk Haul
+                        }
+                        assert(lgBulk.loadPlan.valid && lgBulk.loadPlan.units == 2);
+                    }
+
+                    // 39b. Mission Mode with off-map tracked quest:
+                    //      (i) No local pins -> Gateway stop MUST have isGateway=true + explicit WHY reason
+                    Config misCfg;
+                    misCfg.routeMode = static_cast<int>(RouteMode::Mission);
+                    RoutePlannerState misPlan;
+                    misPlan.levelId = smLvl.id;
+                    misPlan.routeMode = RouteMode::Mission;
+                    misPlan.slotBudget = 2;
+                    const MapLogistics lgOffMap = BuildMapLogistics(
+                        smLvl, smGs, smSave, misCfg, strings, smSiblings, &misPlan);
+                    assert(lgOffMap.route.active && !lgOffMap.route.stops.empty());
+                    assert(lgOffMap.route.stops[0].isGateway);
+                    assert(lgOffMap.route.stops[0].headline == "GATEWAY -> Island Lake");
+                    assert(lgOffMap.route.stops[0].reason.find("Drilling Equipment 0/3") !=
+                           std::string::npos);
+
+                    //      (ii) With a local pin -> routes local job WITHOUT unwanted Island Lake gateway
+                    assert(lgOffMap.quickWins.size() >= 4);
+                    const std::string thirdKey = lgOffMap.quickWins[2].key;
+                    RoutePlannerState misPinPlan = misPlan;
+                    misPinPlan.selectedKeys.insert(thirdKey);
+                    const MapLogistics lgMisPinned = BuildMapLogistics(
+                        smLvl, smGs, smSave, misCfg, strings, smSiblings, &misPinPlan);
+                    assert(lgMisPinned.route.active && !lgMisPinned.route.stops.empty());
+                    assert(!lgMisPinned.route.stops[0].isGateway);
+                    for (const RouteStop& st : lgMisPinned.route.stops) {
+                        assert(!st.isGateway);
+                    }
+
+                    // 39c. Stable Alt+1..4 slot ordering: selecting slot #3 keeps it at slot #3!
+                    assert(lgMisPinned.quickWins.size() >= 3);
+                    assert(lgMisPinned.quickWins[2].key == thirdKey);
+                    assert(lgMisPinned.quickWins[2].selected);
+
+                    // 39d. F12 MISSIONS wildcard pinning (questId + "\n*") pins mission in Bulk Mode too
+                    RoutePlannerState wildPlan = bulkPlan;
+                    wildPlan.selectedKeys.insert("Q_SM_TOWN\n*");
+                    const MapLogistics lgWild = BuildMapLogistics(
+                        smLvl, smGs, smSave, bulkCfg, strings, smSiblings, &wildPlan);
+                    bool townInRoute = false;
+                    for (const RouteStop& st : lgWild.route.stops) {
+                        if (st.zoneId == "DROP_TOWN") townInRoute = true;
+                    }
+                    assert(townInRoute);
+
+                    // 39e. SyncHudPackedCargo prevents 2.5s double-count (CargoBarrelsOil 3 -> 6 bug)
+                    {
+                        PackedCargoTracker trk;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        ObservePackedCargo(trk, "level_us_01_02", {{"CargoBarrelsOil", 12}}, {},
+                                           nullptr, t0);
+                        // Pack 3 barrels -> world drops 12 -> 9, arming pendingDrop
+                        ObservePackedCargo(trk, "level_us_01_02", {{"CargoBarrelsOil", 9}}, {},
+                                           nullptr, t0 + std::chrono::milliseconds(500));
+                        assert(!trk.pendingDrop.empty());
+                        // Authoritative HUD read reports 3 packed barrels -> clears pendingDrop
+                        SyncHudPackedCargo(trk, {{"CargoBarrelsOil", 3}});
+                        assert(trk.onTruck["CargoBarrelsOil"] == 3);
+                        assert(trk.pendingDrop.empty());
+                        // 3 seconds later (> 2.5s confirm window): count MUST remain 3, NEVER 6!
+                        ObservePackedCargo(trk, "level_us_01_02", {{"CargoBarrelsOil", 9}}, {},
+                                           nullptr, t0 + std::chrono::milliseconds(3500));
+                        assert(trk.onTruck["CargoBarrelsOil"] == 3);
+                        // Unpacking / empty HUD clears cleanly
+                        SyncHudPackedCargo(trk, {});
+                        assert(trk.onTruck.empty() && trk.pendingDrop.empty());
+                    }
+
+                    // 39f. Render 3 visual verification PNGs into the artifact directory
+                    const std::string artDir =
+                        ".aistudio/artifacts/brain/efdd8c64-1239-4b9d-abd8-2fa744fdd4be/";
+                    {
+                        Config c1 = bulkCfg;
+                        c1.hudScale = 1.0f;
+                        c1.minimapCorner = 2;
+                        c1.minimapZoomStep = 0;
+                        renderVerifyPng(smLvl, smGs, smSave, c1, lgBulk, bulkPlan,
+                                        (artDir + "verify_smithville_bulk.png").c_str(), true);
+                    }
+                    {
+                        Config c2 = misCfg;
+                        c2.hudScale = 1.0f;
+                        c2.minimapCorner = 2;
+                        c2.drawerTriggerMode = 0;
+                        GameState gStop = smGs;
+                        gStop.speedKmh = 0.0f;
+                        gStop.truckStateKnown = true;
+                        gStop.handbrakeEngaged = true;
+                        renderVerifyPng(smLvl, gStop, smSave, c2, lgOffMap, misPlan,
+                                        (artDir + "verify_smithville_gateway_why.png").c_str(),
+                                        true);
+                    }
+                    {
+                        Config c3 = misCfg;
+                        c3.showLogisticsBoard = true;
+                        c3.boardTab = 1;  // MISSIONS tab interactive picker!
+                        BoardNavState navM;
+                        navM.selectedRow = 1;
+                        renderVerifyPng(smLvl, smGs, smSave, c3, lgMisPinned, misPinPlan,
+                                        (artDir + "verify_f12_missions_picker.png").c_str(), false,
+                                        &navM);
+                    }
+
+                    std::cout << "[PASS] Suite 39: Smithville Dam 2-slot Bulk Hauling, Gateway WHY, "
+                                 "stable Alt+1..4 slots, F12 Missions picker, SyncHudPackedCargo "
+                                 "double-count fix & 3 verification PNGs verified\n";
+                }
+            }
         }
     }
 

@@ -87,6 +87,40 @@ void DrawDrawerDispatchSection(ImDrawList* dl, float& cy, const DrawerLayout& d,
         cy += d.subSz + 5.0f * d.uiScale;
     }
 
+    // Explicit WHY banner whenever the active stop is a Gateway or tracked quest is off-map
+    {
+        const RouteStop* activeStop =
+            (logi.route.active && logi.route.activeStopIndex >= 0 &&
+             logi.route.activeStopIndex < static_cast<int>(logi.route.stops.size()))
+                ? &logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)]
+                : nullptr;
+        std::string whyLine;
+        ImU32 whyCol = theme.warn;
+        if (activeStop && activeStop->isGateway) {
+            const bool hasCargo = !activeStop->items.empty() && !activeStop->items[0].cargoId.empty();
+            whyCol = hasCargo ? theme.slateBlue : theme.warn;
+            whyLine = !activeStop->reason.empty()
+                          ? ("GATEWAY · " + activeStop->reason)
+                          : ("GATEWAY -> " + activeStop->zoneName);
+        } else if (logi.tracked.hasTracked && !logi.tracked.onCurrentMap &&
+                   !logi.tracked.mapName.empty()) {
+            whyCol = theme.amber;
+            whyLine = "Off-map tracked: " + logi.tracked.title + " (" + logi.tracked.mapName + ")";
+        }
+        const float whySz = std::max(13.5f * d.uiScale, d.subSz - 1.5f * d.uiScale);
+        if (!whyLine.empty() && cy + whySz + 10.0f * d.uiScale < d.maxY - 40.0f * d.uiScale) {
+            const ImVec2 b0(d.lx, cy);
+            const ImVec2 b1(d.rx, cy + whySz + 6.0f * d.uiScale);
+            dl->AddRectFilled(b0, b1, ScaleAlpha(whyCol, 0.14f * d.ease), 2.5f);
+            dl->AddRectFilled(b0, ImVec2(b0.x + 3.0f * d.uiScale, b1.y),
+                              ScaleAlpha(whyCol, 0.85f * d.ease), 1.0f);
+            dl->AddText(fSmall, whySz, ImVec2(b0.x + 7.0f * d.uiScale, cy + 3.0f * d.uiScale),
+                        ScaleAlpha(whyCol, 0.96f * d.ease),
+                        FitText(fSmall, whySz, whyLine, (b1.x - b0.x) - 10.0f * d.uiScale).c_str());
+            cy = b1.y + 5.0f * d.uiScale;
+        }
+    }
+
     // Compact "Why this load?" 1-2 line receipt when in Bulk Hauling mode
     if (haulingMode && !logi.onboardHold && logi.loadPlan.valid && !logi.loadPlan.items.empty()) {
         const float recSz = std::max(13.5f * d.uiScale, d.subSz - 1.5f * d.uiScale);
@@ -116,7 +150,7 @@ void DrawDrawerDispatchSection(ImDrawList* dl, float& cy, const DrawerLayout& d,
     }
 
     if (useQW) {
-        const size_t n = std::min<size_t>(logi.quickWins.size(), 3);
+        const size_t n = std::min<size_t>(logi.quickWins.size(), 4);
         for (size_t i = 0; i < n; ++i) {
             const float rowH = d.titleSz + d.subSz + 13.0f * d.uiScale;
             if (cy + rowH > d.maxY - 32.0f * d.uiScale) break;
@@ -327,7 +361,10 @@ void DrawDrawerQueuedStopsSection(ImDrawList* dl, float& cy, const DrawerLayout&
                              : std::to_string(st.stepNumber);
         dl->AddText(fBold, d.subSz, ImVec2(d.lx + 15.0f * d.uiScale, cy), sc, numTxt.c_str());
         const float numW = fBold->CalcTextSizeA(d.subSz, 50.0f * d.uiScale, 0.0f, numTxt.c_str()).x;
-        std::string line = std::string(StopKindVerb(st)) + "  " + st.zoneName;
+        std::string line = st.isGateway
+                               ? (std::string("GATEWAY  ") + st.zoneName +
+                                  (!st.reason.empty() ? (" · " + st.reason) : std::string{}))
+                               : (std::string(StopKindVerb(st)) + "  " + st.zoneName);
         if (groupCount > 1) line += " (" + std::to_string(groupCount) + "x)";
         const float lineX = d.lx + 15.0f * d.uiScale + numW + 8.0f * d.uiScale;
         dl->AddText(fSmall, d.subSz, ImVec2(lineX, cy), ScaleAlpha(theme.textSecondary, d.ease),
@@ -425,7 +462,7 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d, co
         {boardCap.c_str(), "Board", 0},
     };
     float kx = d.lx;
-    const float keySz = std::max(13.5f * d.uiScale, d.subSz - 2.5f * d.uiScale);
+    const float keySz = std::max(12.5f * d.uiScale, d.subSz - 3.0f * d.uiScale);
     const float capH = keySz + 5.0f * d.uiScale;
     const float footMidY = cy + capH * 0.5f;
     for (int hi = 0; hi < 5; ++hi) {
@@ -436,8 +473,8 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d, co
             kh.activeCol ? ScaleAlpha(kh.activeCol, d.ease) : ScaleAlpha(theme.textMuted, d.ease);
         const ImVec2 kSz = fBold->CalcTextSizeA(keySz, 80.0f * d.uiScale, 0.0f, kh.cap);
         const ImVec2 aSz = fSmall->CalcTextSizeA(keySz, 80.0f * d.uiScale, 0.0f, kh.act);
-        const float capW = kSz.x + 6.5f * d.uiScale;
-        if (kx + capW + aSz.x + 4.0f * d.uiScale > d.rx + 2.0f) break;
+        const float capW = kSz.x + 5.0f * d.uiScale;
+        if (kx + capW + aSz.x + 2.0f * d.uiScale > d.rx + 2.0f) break;
         const ImVec2 c0(kx, cy);
         const ImVec2 c1(kx + capW, cy + capH);
         dl->AddRectFilled(c0, c1,
@@ -448,11 +485,11 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d, co
                     kh.activeCol ? ScaleAlpha(kh.activeCol, 0.68f * d.ease)
                                  : ScaleAlpha(theme.border, d.ease),
                     2.0f, 0, 1.0f);
-        dl->AddText(fBold, keySz, ImVec2(c0.x + 3.2f * d.uiScale, footMidY - kSz.y * 0.5f), keyCol,
+        dl->AddText(fBold, keySz, ImVec2(c0.x + 2.5f * d.uiScale, footMidY - kSz.y * 0.5f), keyCol,
                     kh.cap);
-        kx += capW + 3.5f * d.uiScale;
+        kx += capW + 2.5f * d.uiScale;
         dl->AddText(fSmall, keySz, ImVec2(kx, footMidY - aSz.y * 0.5f), actCol, kh.act);
-        kx += aSz.x + 6.5f * d.uiScale;
+        kx += aSz.x + 4.5f * d.uiScale;
     }
     cy += capH + d.pad;
 }
@@ -469,8 +506,9 @@ void DrawStoppedDrawer(ImDrawList* dl, float anim, float openTimeSec, const Save
     const bool haveGw = logi.gatewayAlert.active;
     const bool haveNearby = !logi.nearbyItems.empty();
     const bool haveStops = logi.route.active && logi.route.stops.size() > 1;
+    const bool haveOffMapTracked = logi.tracked.hasTracked && !logi.tracked.onCurrentMap;
     if (!haveWh && !haveGw && !haveNearby && logi.quickWins.empty() && !haveStops &&
-        !logi.hasNearbyUpgrade) {
+        !logi.hasNearbyUpgrade && !haveOffMapTracked) {
         return;
     }
 

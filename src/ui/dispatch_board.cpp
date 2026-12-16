@@ -121,9 +121,19 @@ ImU32 VehicleKindColor(const WorldVehicleEntry& v, const UiThemeColors& theme) n
     return theme.textSecondary;
 }
 
+bool IsQuestPinnedInPlanner(const RoutePlannerState* planner, const std::string& questId) {
+    if (!planner || questId.empty()) return false;
+    const std::string prefix = questId + "\n";
+    for (const std::string& k : planner->selectedKeys) {
+        if (k.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
 void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry*>& items,
                        size_t begin, size_t end, float x0, float x1, float yTop, float yMax,
-                       const SaveState& save, const BoardMetrics& bm, const UiThemeColors& theme) {
+                       const SaveState& save, const BoardMetrics& bm, const UiThemeColors& theme,
+                       int focusedIdx, const RoutePlannerState* planner) {
     const float s = bm.uiScale;
     float ry = yTop;
     bool haveSection = false;
@@ -140,12 +150,39 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
                         LifecycleSectionTitle(e.lifecycle));
             ry += bm.szSmall + 4.0f * s;
         }
-        if (ry + bm.szReg + bm.szSmall + 14.0f * s > yMax) break;
+        const float estRowH = bm.szReg + bm.szSmall + 14.0f * s;
+        if (ry + estRowH > yMax) break;
 
-        const ImU32 lc = LifecycleColor(e.lifecycle, theme);
+        const bool focused = (static_cast<int>(i) == focusedIdx);
+        const bool selectable = (e.lifecycle != MissionLifecycle::Locked &&
+                                 e.lifecycle != MissionLifecycle::Completed);
+        const bool pinned = IsQuestPinnedInPlanner(planner, e.questId);
+        const ImU32 lc = pinned ? theme.emerald : LifecycleColor(e.lifecycle, theme);
+
+        if (focused) {
+            dl->AddRectFilled(ImVec2(x0 - 6.0f * s, ry - 2.0f * s),
+                              ImVec2(x1 + 4.0f * s, ry + estRowH - 5.0f * s),
+                              ScaleAlpha(pinned ? theme.emerald : theme.amber, 0.16f), 3.0f);
+            dl->AddRectFilled(ImVec2(x0 - 6.0f * s, ry - 1.0f * s),
+                              ImVec2(x0 - 3.0f * s, ry + estRowH - 6.0f * s),
+                              pinned ? theme.emerald : theme.amber, 1.0f);
+        }
+
         float tx = x0;
-        dl->AddCircleFilled(ImVec2(tx + 4.0f * s, ry + bm.szReg * 0.5f), 3.5f * s, lc, 10);
-        tx += 14.0f * s;
+        if (selectable) {
+            const char* chk = (e.lifecycle == MissionLifecycle::Tracked)
+                                  ? "[T]"
+                                  : (pinned ? "[x]" : "[ ]");
+            const ImU32 chkCol = (e.lifecycle == MissionLifecycle::Tracked)
+                                     ? theme.amber
+                                     : (pinned ? theme.emerald : theme.textMuted);
+            const ImVec2 cSz = bm.fBold->CalcTextSizeA(bm.bsz, 48.0f * s, 0.0f, chk);
+            dl->AddText(bm.fBold, bm.bsz, ImVec2(tx, ry + (bm.szReg - bm.bsz) * 0.5f), chkCol, chk);
+            tx += cSz.x + 6.0f * s;
+        } else {
+            dl->AddCircleFilled(ImVec2(tx + 4.0f * s, ry + bm.szReg * 0.5f), 3.5f * s, lc, 10);
+            tx += 14.0f * s;
+        }
         float rowTopH = bm.szReg;
         if (!e.infraTag.empty()) {
             const ImU32 ic = InfraColor(e.infraTag, theme);
@@ -170,8 +207,9 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
                         ImVec2(x1 - rs.x, ry + (bm.szReg - bm.szSmall) * 0.5f), theme.textSecondary,
                         rightTxt.c_str());
         }
-        dl->AddText(bm.fReg, bm.szReg, ImVec2(tx, ry), theme.textPrimary,
-                    FitText(bm.fReg, bm.szReg, e.title, x1 - rightW - tx).c_str());
+        dl->AddText(focused ? bm.fBold : bm.fReg, bm.szReg, ImVec2(tx, ry),
+                    pinned ? theme.emerald : theme.textPrimary,
+                    FitText(focused ? bm.fBold : bm.fReg, bm.szReg, e.title, x1 - rightW - tx).c_str());
         ry += rowTopH + 4.0f * s;
 
         std::string detail;
@@ -795,7 +833,9 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
 BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm,
                                           const SaveState& save, const MapLogistics& logi,
                                           int boardPage, const UiThemeColors& theme,
-                                          const BoardNavState* boardNav = nullptr) {
+                                          const BoardNavState* boardNav = nullptr,
+                                          const RoutePlannerState* planner = nullptr,
+                                          OverlayFeedback* feedback = nullptr) {
     const float s = bm.uiScale;
     const float lx = bm.pmin.x + bm.pad;
     const float splitX = bm.pmin.x + bm.bw * 0.5f;
@@ -805,12 +845,19 @@ BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm
 
     const MissionFilter filter = boardNav ? boardNav->missionFilter : MissionFilter::All;
     float contentTopY = bm.bodyTopY;
-    if (boardNav && filter != MissionFilter::All) {
-        char fbuf[96];
-        std::snprintf(fbuf, sizeof(fbuf), "FILTER: %s   (F cycle · Backspace reset)",
-                      MissionFilterLabel(filter));
-        DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(lx, contentTopY), fbuf, theme.bgPill, theme.amber,
-                  ScaleAlpha(theme.amber, 0.55f));
+    {
+        char fbuf[112];
+        if (boardNav && filter != MissionFilter::All) {
+            std::snprintf(fbuf, sizeof(fbuf),
+                          "FILTER: %s  (F cycle · Backspace reset)  ·  Enter pin/unpin to route",
+                          MissionFilterLabel(filter));
+        } else {
+            std::snprintf(fbuf, sizeof(fbuf),
+                          "MISSION PICKER  ·  Up/Dn Select · Enter Pin to Route · F Filter");
+        }
+        DrawBadge(dl, bm.fSmall, bm.bsz, ImVec2(lx, contentTopY), fbuf, theme.bgPill,
+                  (filter != MissionFilter::All) ? theme.amber : theme.cyan,
+                  ScaleAlpha((filter != MissionFilter::All) ? theme.amber : theme.cyan, 0.55f));
         contentTopY += bm.bsz + 10.0f * s;
     }
 
@@ -853,11 +900,28 @@ BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm
     const size_t mEnd = std::min(filtered.size(), mStart + perPage);
     std::vector<const MissionBoardEntry*> items(filtered.begin() + static_cast<ptrdiff_t>(mStart),
                                                 filtered.begin() + static_cast<ptrdiff_t>(mEnd));
+    if (feedback) {
+        feedback->missionRowQuestIds.clear();
+        feedback->missionRowTitles.clear();
+        feedback->missionRowPinned.clear();
+        feedback->missionRowSelectable.clear();
+        for (const MissionBoardEntry* m : items) {
+            feedback->missionRowQuestIds.push_back(m->questId);
+            feedback->missionRowTitles.push_back(m->title);
+            feedback->missionRowPinned.push_back(IsQuestPinnedInPlanner(planner, m->questId));
+            feedback->missionRowSelectable.push_back(m->lifecycle != MissionLifecycle::Locked &&
+                                                     m->lifecycle != MissionLifecycle::Completed);
+        }
+    }
+    const int focusedIdx =
+        (boardNav && !items.empty())
+            ? std::clamp(boardNav->selectedRow, 0, static_cast<int>(items.size()) - 1)
+            : -1;
     const size_t mid = (items.size() + 1) / 2;
     DrawMissionColumn(dl, items, 0, mid, lx, lrx, contentTopY + 2.0f * s, bm.bodyMaxY, save, bm,
-                      theme);
+                      theme, focusedIdx, planner);
     DrawMissionColumn(dl, items, mid, items.size(), rx0, rx1, contentTopY + 2.0f * s, bm.bodyMaxY,
-                      save, bm, theme);
+                      save, bm, theme, focusedIdx, planner);
     return res;
 }
 
@@ -1200,7 +1264,7 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else if (tab == kBoardTabMissions) {
         std::snprintf(hintBuf, sizeof(hintBuf),
-                      "Page %d/%d  ·  F Filter  ·  [ ] Tab  ·  PgUp/PgDn  ·  %s / Esc Close",
+                      "Page %d/%d  ·  Up/Dn · Enter Pin to Route  ·  F Filter  ·  [ ] Tab  ·  %s Close",
                       pg.curPage + 1, pg.totalPages,
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else if (tab == kBoardTabCargoGrid) {
@@ -1273,7 +1337,7 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                        ImTextureID atlasTex, const UiContext& ctx,
                        const SessionHaulStats* session, const RoutePlannerState* planner,
                        HudRuntimeState::BoardState* boardState, const BoardNavState* boardNav,
-                       Config* mutableCfg) {
+                       Config* mutableCfg, OverlayFeedback* feedback) {
     const ImGuiIO& io = ImGui::GetIO();
     const UiLayoutMetrics& layout = ctx.layout;
     const UiThemeColors& theme = ctx.theme;
@@ -1347,7 +1411,8 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
         pg = DrawCargoGridTab(dl, bm, logi, cfg, boardPage, atlasTex, boardState, planner,
                               boardNav, ctx);
     } else if (tab == kBoardTabMissions) {
-        pg = DrawMissionProgressionTab(dl, bm, save, logi, boardPage, theme, boardNav);
+        pg = DrawMissionProgressionTab(dl, bm, save, logi, boardPage, theme, boardNav, planner,
+                                       feedback);
     } else if (tab == kBoardTabFleet) {
         pg = DrawWorldFleetTab(dl, bm, save, strings, logi, boardPage, theme);
     } else if (tab == kBoardTabSettings) {

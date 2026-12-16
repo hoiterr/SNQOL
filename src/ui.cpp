@@ -58,9 +58,14 @@ void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi
     if (!feedback) return;
     feedback->quickWinKeys.clear();
     feedback->quickWinTitles.clear();
+    feedback->quickWinSelected.clear();
     feedback->routeAllocKeys.clear();
     feedback->routeAllocTitles.clear();
     feedback->routeAllocSelected.clear();
+    feedback->missionRowQuestIds.clear();
+    feedback->missionRowTitles.clear();
+    feedback->missionRowPinned.clear();
+    feedback->missionRowSelectable.clear();
     feedback->bulkHubIds.clear();
     feedback->bulkHubNames.clear();
     feedback->activePickupKey.clear();
@@ -71,6 +76,7 @@ void PopulateOverlayFeedback(OverlayFeedback* feedback, const MapLogistics& logi
     for (const TripSuggestion& qw : logi.quickWins) {
         feedback->quickWinKeys.push_back(qw.key);
         feedback->quickWinTitles.push_back(qw.questTitle);
+        feedback->quickWinSelected.push_back(qw.selected);
     }
     for (const BulkHubOption& hub : logi.bulkHubOptions) {
         feedback->bulkHubIds.push_back(hub.zoneId);
@@ -179,8 +185,12 @@ void UpdateStoppedDrawerState(HudRuntimeState::DrawerState& dw, const GameState&
             dw.belowThreshSec = 0.0f;
         }
     } else {
-        // Legacy Speed < 3 km/h for 1.5s (also fallback when !gs.truckStateKnown).
-        if (gs.speedKmh < 3.0f) {
+        // Legacy Speed < 3 km/h (also fallback when TruckInputState is null while parked).
+        // Open quickly (0.65s) at full stop (< 1.5 km/h) so handbrake stops feel instant.
+        if (gs.speedKmh < 1.5f) {
+            dw.belowThreshSec += dt;
+            if (dw.belowThreshSec >= 0.65f) dw.stoppedOpen = true;
+        } else if (gs.speedKmh < 3.0f) {
             dw.belowThreshSec += dt;
             if (dw.belowThreshSec >= 1.5f) dw.stoppedOpen = true;
         }
@@ -360,7 +370,7 @@ void DrawOverlay(const OverlayFrame& frame) {
         const int totalPages = DrawLogisticsBoard(dl, *level, save, strings, logi, cfg, fonts,
                                                   boardPage, effBlur, hudAtlasTex, ctx,
                                                   &state.milestones.session, planner, &state.board,
-                                                  frame.boardNav, frame.mutableCfg);
+                                                  frame.boardNav, frame.mutableCfg, feedback);
         if (feedback) {
             feedback->maxBoardPage = std::max(0, totalPages - 1);
         }

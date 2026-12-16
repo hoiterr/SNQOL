@@ -1002,6 +1002,7 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
     }
     for (const TrackedCargoRow& row : ctx.out.tracked.cargoRows) {
         if (row.kind != TrackedRowKind::Cargo) continue;
+        if (ctx.routeMode == RouteMode::Hauling && row.slots < 0) continue;
         const int rem = std::max(0, row.aim - row.cur);
         if (rem <= 0) continue;
         int& availCarried = remainingCarried[row.cargoId];
@@ -1036,11 +1037,22 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         leg.item.questId = ctx.out.tracked.questId;
         leg.item.questTitle = ctx.out.tracked.title;
         leg.item.isTracked = true;
-        leg.item.note = "Haul -> " + ctx.out.tracked.mapName;
+        leg.item.note = "Haul " + std::to_string(stillNeeded) + " " + row.cargoName + " -> " +
+                        ctx.out.tracked.mapName;
         legs.push_back(std::move(leg));
         emittedCrossMap = true;
     }
     if (!emittedCrossMap) {
+        // If player explicitly pinned local jobs on this map (or is in Bulk Hauling mode with
+        // local cargo opportunities), do NOT force an unwanted gateway detour back to an off-map
+        // mission that has nothing to pick up on this map.
+        const bool hasLocalPins =
+            (ctx.planner != nullptr && !ctx.planner->selectedKeys.empty());
+        const bool haulingWithLocalWork =
+            (ctx.routeMode == RouteMode::Hauling) && !ctx.uniqueCandidates.empty();
+        if (hasLocalPins || haulingWithLocalWork) {
+            return;
+        }
         LegSpec leg;
         leg.hasPickup = false;
         leg.dropKind = RouteStopKind::Visit;
@@ -1051,7 +1063,21 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         leg.item.questId = ctx.out.tracked.questId;
         leg.item.questTitle = ctx.out.tracked.title;
         leg.item.isTracked = true;
-        leg.item.note = "Return to " + ctx.out.tracked.mapName;
+        const bool gwHasMap = !ctx.out.tracked.mapName.empty() &&
+                              gwName.find(ctx.out.tracked.mapName) != std::string::npos;
+        std::string offReason =
+            gwHasMap ? ("Tracked: " + ctx.out.tracked.title)
+                     : ("To " + ctx.out.tracked.mapName + " · " + ctx.out.tracked.title);
+        if (!ctx.out.tracked.cargoRows.empty()) {
+            const TrackedCargoRow& r0 = ctx.out.tracked.cargoRows.front();
+            if (r0.kind == TrackedRowKind::Cargo && !r0.cargoName.empty() && r0.aim > 0) {
+                const std::string prog =
+                    r0.cargoName + " " + std::to_string(r0.cur) + "/" + std::to_string(r0.aim);
+                offReason = gwHasMap ? ("Tracked: " + prog)
+                                     : ("To " + ctx.out.tracked.mapName + " · " + prog);
+            }
+        }
+        leg.item.note = std::move(offReason);
         legs.push_back(std::move(leg));
     }
 }
@@ -1211,21 +1237,34 @@ void EmitBundledSuggestionLegs(const LogisticsBuildContext& ctx,
 void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& legs,
                       bool& autoSuggestedRoute, std::string& autoSuggestedTitle) {
     // Zero-Planning "What's Next?" Seamless Auto-Pilot:
-    // When nothing is tracked on this map, nothing is manually selected, and the bed is
-    // empty, auto-guide to the best immediately-actionable local job so the player can
-    // just keep driving without opening the map menu.
-    if (!legs.empty() || ctx.out.tracked.hasTracked || ctx.out.onboardHold ||
-        ctx.uniqueCandidates.empty()) {
+    // When nothing is tracked on this map (or Bulk Hauling skipped an unrelated off-map tracked
+    // quest), nothing is manually selected, and the bed is empty, auto-guide to the best
+    // immediately-actionable local job so the player can keep driving without opening menus.
+    const bool allowOffMapHaulFallback =
+        (ctx.routeMode == RouteMode::Hauling) && ctx.out.tracked.hasTracked &&
+        !ctx.out.tracked.onCurrentMap;
+    if (!legs.empty() || (ctx.out.tracked.hasTracked && !allowOffMapHaulFallback) ||
+        ctx.out.onboardHold || ctx.uniqueCandidates.empty()) {
         return;
     }
     const TripSuggestion* bestAuto = nullptr;
     for (const TripSuggestion& cand : ctx.uniqueCandidates) {
         if (cand.dropoffZoneId.empty() && !cand.hasPickup) continue;
-        if (!cand.hasLogs) {
+        if (allowOffMapHaulFallback && cand.fromBulkHub && !cand.hasLogs) {
             bestAuto = &cand;
             break;
         }
-        if (!bestAuto) bestAuto = &cand;
+        if (!cand.hasLogs && !bestAuto) {
+            bestAuto = &cand;
+            if (!allowOffMapHaulFallback) break;
+        }
+    }
+    if (!bestAuto) {
+        for (const TripSuggestion& cand : ctx.uniqueCandidates) {
+            if (cand.dropoffZoneId.empty() && !cand.hasPickup) continue;
+            bestAuto = &cand;
+            break;
+        }
     }
     if (!bestAuto) return;
 
@@ -1746,23 +1785,31 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
     st.craftRecipeHint = rs.craftRecipeHint;
     st.items = rs.items;
 
+    if (rs.kind == RouteStopKind::Visit && !rs.isGateway) {
+        if (const Zone* vz = ctx.level.FindZone(rs.zoneId)) {
+            if (HasZoneBit(*vz, kZoneBitGateway, "gateway")) {
+                st.isGateway = true;
+            }
+        }
+    }
+
     const bool isVehStop = (rs.zoneId.rfind("__veh_", 0) == 0);
-    const char* verb = "VISIT";
+    const char* verb = st.isGateway ? "GATEWAY" : "VISIT";
     if (rs.kind == RouteStopKind::Pickup) {
         verb = isVehStop
                    ? (rs.completed ? "TOWED" : "TOW")
-                   : (rs.isGateway
+                   : (st.isGateway
                           ? "GATEWAY"
                           : (rs.isPreloadedTrailer
                                  ? (rs.completed ? "LOADED" : "TRAILER")
                                  : (rs.isCraft ? (rs.completed ? "CRAFTED" : "CRAFT")
                                                : (rs.completed ? "LOADED" : "PICK UP"))));
     } else if (rs.kind == RouteStopKind::Dropoff) {
-        verb = "DROP OFF";
+        verb = st.isGateway ? "GATEWAY" : "DROP OFF";
     } else if (rs.kind == RouteStopKind::Accept) {
         verb = "ACCEPT";
     }
-    st.headline = std::string(verb) + (rs.isGateway ? " -> " : " @ ") + rs.zoneName;
+    st.headline = std::string(verb) + (st.isGateway ? " -> " : " @ ") + rs.zoneName;
     {
         std::string why;
         const RouteStopItem* primaryItem = nullptr;

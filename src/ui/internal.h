@@ -302,7 +302,8 @@ int DrawLogisticsBoard(ImDrawList* dl, const LevelInfo& level, const SaveState& 
                        const RoutePlannerState* planner = nullptr,
                        HudRuntimeState::BoardState* boardState = nullptr,
                        const BoardNavState* boardNav = nullptr,
-                       Config* mutableCfg = nullptr);
+                       Config* mutableCfg = nullptr,
+                       OverlayFeedback* feedback = nullptr);
 
 void DrawMilestoneRibbon(ImDrawList* dl, const MilestoneBanner& banner, const Config& cfg,
                          const UiFonts& fonts, ImTextureID blurTex, ImTextureID atlasTex,

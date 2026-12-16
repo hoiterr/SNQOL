@@ -257,9 +257,20 @@ CoDriverCue ResolveCoDriverCue(const GameState& gs, const SaveState& save, const
     if (cue.hasRoute && gs.valid) {
         cue.drawPill = true;
         const RouteStop& st = logi.route.stops[static_cast<size_t>(logi.route.activeStopIndex)];
-        cue.accentCol = logi.route.autoSuggested ? theme.cyan : StopKindColor(st, theme);
-        cue.verbStr = logi.route.autoSuggested ? (std::string("NEXT · ") + StopKindVerb(st))
-                                               : std::string(StopKindVerb(st));
+        const bool haulingMode = (logi.route.routeMode == RouteMode::Hauling && !logi.onboardHold);
+        if (st.isGateway) {
+            const bool hasHaulCargo = !st.items.empty() && !st.items[0].cargoId.empty();
+            cue.accentCol = hasHaulCargo ? theme.slateBlue : theme.warn;
+            cue.verbStr = haulingMode ? "BULK · GATEWAY" : "GATEWAY";
+        } else if (haulingMode) {
+            cue.accentCol =
+                (st.kind == RouteStopKind::Pickup) ? theme.cyan : StopKindColor(st, theme);
+            cue.verbStr = std::string("BULK · ") + StopKindVerb(st);
+        } else {
+            cue.accentCol = logi.route.autoSuggested ? theme.cyan : StopKindColor(st, theme);
+            cue.verbStr = logi.route.autoSuggested ? (std::string("NEXT · ") + StopKindVerb(st))
+                                                   : std::string(StopKindVerb(st));
+        }
         cue.zoneStr = st.zoneName;
         cue.activeStopDist = st.distFromPlayer;
         cue.distStr = FormatDistCompact(st.distFromPlayer, metric);
@@ -289,7 +300,15 @@ CoDriverCue ResolveCoDriverCue(const GameState& gs, const SaveState& save, const
             }
             if (etaSec > 0.0f) cue.etaStr = "~" + RouteEtaEstimator::FormatCompact(etaSec);
         }
-        if (!st.items.empty()) {
+        if (st.isGateway) {
+            if (!st.reason.empty()) {
+                cue.cargoCountStr = Shorten(st.reason, 44);
+            } else if (!st.items.empty() && !st.items[0].note.empty()) {
+                cue.cargoCountStr = Shorten(st.items[0].note, 44);
+            } else if (!st.items.empty() && !st.items[0].questTitle.empty()) {
+                cue.cargoCountStr = Shorten(st.items[0].questTitle, 38);
+            }
+        } else if (!st.items.empty()) {
             const RouteStopItem& it = st.items[0];
             if (!it.cargoId.empty()) {
                 cue.hasSprite = true;
@@ -322,7 +341,12 @@ CoDriverCue ResolveCoDriverCue(const GameState& gs, const SaveState& save, const
             cue.accentCol = theme.warn;
             cue.verbStr = "SWITCH MAP";
             cue.zoneStr = logi.tracked.mapName;
-            cue.cargoCountStr = logi.tracked.title;
+            cue.cargoCountStr = "Tracked: " + Shorten(logi.tracked.title, 26);
+            if (!logi.tracked.cargoRows.empty() && logi.tracked.cargoRows.front().aim > 0) {
+                const TrackedCargoRow& r = logi.tracked.cargoRows.front();
+                cue.cargoCountStr +=
+                    " (" + std::to_string(r.cur) + "/" + std::to_string(r.aim) + ")";
+            }
         } else {
             cue.accentCol = theme.amber;
             cue.verbStr = logi.tracked.readyNow ? "DELIVER" : "TRACKED";
@@ -414,18 +438,18 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
     }
     const bool showMultiPips = cue.hasRoute && logi.route.stops.size() >= 2;
     const float pillH = std::max(43.0f * uiScale, szReg + 17.0f * uiScale);
-    const float maxPillW = std::min(760.0f * uiScale, layout.safeW * 0.60f);
+    const float maxPillW = std::min(820.0f * uiScale, layout.safeW * 0.64f);
     const float padX = 14.0f * uiScale;
     const float leftW = 34.0f * uiScale;
     const float spriteW = cue.hasSprite ? (38.0f * uiScale) : 0.0f;
     const float verbTextW =
-        fBold->CalcTextSizeA(microSz, 160.0f * uiScale, 0.0f, cue.verbStr.c_str()).x;
+        fBold->CalcTextSizeA(microSz, 210.0f * uiScale, 0.0f, cue.verbStr.c_str()).x;
     const float verbBoxW = verbTextW + 18.0f * uiScale;
     const float zoneW = fBold->CalcTextSizeA(szReg, 360.0f * uiScale, 0.0f, cue.zoneStr.c_str()).x;
     const float cntW =
         cue.cargoCountStr.empty()
             ? 0.0f
-            : fBold->CalcTextSizeA(szSmall, 180.0f * uiScale, 0.0f, cue.cargoCountStr.c_str()).x +
+            : fBold->CalcTextSizeA(szSmall, 340.0f * uiScale, 0.0f, cue.cargoCountStr.c_str()).x +
                   12.0f * uiScale + (!cue.hasSprite ? 12.0f * uiScale : 0.0f);
     const float lockW = logi.route.locked ? (22.0f * uiScale) : 0.0f;
     const float etaW =
@@ -525,7 +549,7 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
     }
 
     // Center verb ribbon + destination + cargo sprite + count
-    const ImVec2 vs = fBold->CalcTextSizeA(microSz, 160.0f * uiScale, 0.0f, cue.verbStr.c_str());
+    const ImVec2 vs = fBold->CalcTextSizeA(microSz, 210.0f * uiScale, 0.0f, cue.verbStr.c_str());
     const ImVec2 v0(cursorX, midY - (microSz + 7.0f * uiScale) * 0.5f);
     const ImVec2 v1(cursorX + verbBoxW, midY + (microSz + 7.0f * uiScale) * 0.5f);
     DrawSkewedRibbon(dl, v0, v1, 4.5f * uiScale, ScaleAlpha(cue.accentCol, 0.28f),
@@ -578,7 +602,7 @@ float DrawCoDriverPill(ImDrawList* dl, float y, const GameState& gs, const Level
             cursorX += 8.0f * uiScale;
         }
         const std::string fitCnt = FitText(fBold, szSmall, cue.cargoCountStr, rightX - cursorX);
-        const ImVec2 fcs = fBold->CalcTextSizeA(szSmall, 180.0f * uiScale, 0.0f, fitCnt.c_str());
+        const ImVec2 fcs = fBold->CalcTextSizeA(szSmall, 340.0f * uiScale, 0.0f, fitCnt.c_str());
         dl->AddText(fBold, szSmall, ImVec2(cursorX, midY - fcs.y * 0.5f), theme.textSecondary,
                     fitCnt.c_str());
     }

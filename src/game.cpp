@@ -3179,7 +3179,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         if (ctrlEnabled && !isHideMode && !isOnFadeOut) {
             for (auto& [id, rec] : out.carriedCargos) rec.packedCount = 0;
             if (allowClearTracker) {
-                g_packedCargo.onTruck.clear();
+                SyncHudPackedCargo(g_packedCargo, {});
             }
             out.totalCarriedUnits = 0;
             out.totalLooseUnits = 0;
@@ -3228,7 +3228,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         rec.packedCount = n;
     }
     if (allowClearTracker && unresolvedOccupied == 0) {
-        g_packedCargo.onTruck = packed;
+        SyncHudPackedCargo(g_packedCargo, packed);
     }
     out.totalCarriedUnits = 0;
     out.totalLooseUnits = 0;

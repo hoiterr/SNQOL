@@ -420,7 +420,7 @@ void DrawHairline(ImDrawList* dl, float x0, float x1, float y, const UiThemeColo
 
 ImVec2 DrawBadge(ImDrawList* dl, ImFont* font, float fontSize, const ImVec2& pos, const char* text,
                  ImU32 bg, ImU32 fg, ImU32 border) {
-    const ImVec2 ts = font->CalcTextSizeA(fontSize, 400.0f, 0.0f, text);
+    const ImVec2 ts = font->CalcTextSizeA(fontSize, 1600.0f, 0.0f, text);
     const float padX = 5.5f;
     const float padY = 1.5f;
     const ImVec2 bmax(pos.x + ts.x + padX * 2.0f, pos.y + ts.y + padY * 2.0f);
