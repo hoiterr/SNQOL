@@ -6212,6 +6212,236 @@ int main(int argc, char** argv) {
                     std::cout << "[PASS] Suite 39: Smithville Dam 2-slot Bulk Hauling, Gateway WHY, "
                                  "stable Alt+1..4 slots, F12 Missions picker, SyncHudPackedCargo "
                                  "double-count fix & 3 verification PNGs verified\n";
+
+                    // --- 40. Proactive Regression Suite: Full-truck Bulk cap, Onboard off-map
+                    //         cargo gateway, Bulk off-map sourcing isolation + cross-map slot cap,
+                    //         3-cargo wildcard pin survival, F12 Tab 1 active-route reflection ---
+                    {
+                        // 40a. Full-truck sentinel bug: 2/2 slots already occupied -> Bulk Hauling
+                        //      MUST NOT treat rigFree == 0 as unlimited and add Bulk Hub pickups.
+                        SaveState smSaveFull = smSave;
+                        smSaveFull.tracked.clear();
+                        smSaveFull.trackedMap.clear();
+                        smSaveFull.trackedMaps.clear();
+                        smSaveFull.active.clear();
+                        smSaveFull.carriedCargos["CargoMetalBeams"].packedCount = 1;  // 2 slots full
+                        const MapLogistics lgFull = BuildMapLogistics(
+                            smLvl, smGs, smSaveFull, bulkCfg, strings, smSiblings, &bulkPlan);
+                        for (const TripSuggestion& qw : lgFull.quickWins) {
+                            assert(!(qw.selected && qw.fromBulkHub));
+                        }
+                        for (const RouteStop& st : lgFull.route.stops) {
+                            assert(!(st.kind == RouteStopKind::Pickup &&
+                                     st.zoneId == "HUB_WAREHOUSE"));
+                        }
+
+                        // 40b & 40c fixture: Off-map tracked quest needing CargoWoodenPlanks
+                        // (which IS stocked locally at HUB_WAREHOUSE on Smithville Dam!).
+                        LevelInfo ilPlanks = ilLvl;
+                        ilPlanks.quests.clear();
+                        ilPlanks.questIndex.clear();
+                        {
+                            Quest qPlanks;
+                            qPlanks.id = "US_01_03_PLANKS";
+                            qPlanks.name = "Island Lake Lumber";
+                            qPlanks.kind = "contract";
+                            QuestStage sp;
+                            sp.deliveries.push_back(
+                                StageDelivery{ilPlanks.id, "IL_WAREHOUSE", "CargoWoodenPlanks", 3});
+                            qPlanks.stages.push_back(sp);
+                            ilPlanks.quests = {qPlanks};
+                            ilPlanks.questIndex[qPlanks.id] = 0;
+                        }
+                        const std::vector<LevelInfo> ilPlanksSiblings = {ilPlanks};
+
+                        SaveState saveCrossPlanks = smSave;
+                        saveCrossPlanks.tracked = "US_01_03_PLANKS";
+                        saveCrossPlanks.trackedMap = ilPlanks.id;
+                        saveCrossPlanks.trackedMaps = {ilPlanks.id};
+                        saveCrossPlanks.active.clear();
+                        {
+                            ObjectiveState offObj;
+                            offObj.id = "US_01_03_PLANKS";
+                            offObj.map = ilPlanks.id;
+                            offObj.zones = {"IL_WAREHOUSE"};
+                            offObj.cargos.push_back(CargoNeed{ilPlanks.id, "IL_WAREHOUSE",
+                                                              "CargoWoodenPlanks", 0, 3, 1});
+                            saveCrossPlanks.active.push_back(offObj);
+                        }
+
+                        // 40b. Already carrying 2x Wooden Planks onboard for off-map tracked quest:
+                        //      MUST emit direct Gateway stop with "Deliver 2 Wooden Planks -> Island Lake"
+                        //      in BOTH Mission mode and Bulk Hauling mode (and no redundant pickup).
+                        {
+                            SaveState saveOnboard = saveCrossPlanks;
+                            saveOnboard.carriedCargos["CargoWoodenPlanks"].packedCount = 2;
+                            const MapLogistics lgMisCarry = BuildMapLogistics(
+                                smLvl, smGs, saveOnboard, misCfg, strings, ilPlanksSiblings,
+                                &misPlan);
+                            assert(lgMisCarry.route.active && !lgMisCarry.route.stops.empty());
+                            bool foundDirectGw = false;
+                            bool hasRedundantPickup = false;
+                            for (const RouteStop& st : lgMisCarry.route.stops) {
+                                if (st.kind == RouteStopKind::Pickup &&
+                                    st.zoneId == "HUB_WAREHOUSE") {
+                                    hasRedundantPickup = true;
+                                }
+                                if (st.isGateway && st.kind == RouteStopKind::Visit) {
+                                    if (st.reason.find("Deliver 2 Wooden Planks -> Island Lake") !=
+                                        std::string::npos) {
+                                        foundDirectGw = true;
+                                    }
+                                    for (const RouteStopItem& it : st.items) {
+                                        if (it.note.find("Deliver 2 Wooden Planks -> Island Lake") !=
+                                            std::string::npos) {
+                                            foundDirectGw = true;
+                                        }
+                                    }
+                                }
+                            }
+                            assert(foundDirectGw);
+                            assert(!hasRedundantPickup);
+
+                            const MapLogistics lgBulkCarry = BuildMapLogistics(
+                                smLvl, smGs, saveOnboard, bulkCfg, strings, ilPlanksSiblings,
+                                &bulkPlan);
+                            bool bulkFoundGw = false;
+                            for (const RouteStop& st : lgBulkCarry.route.stops) {
+                                if (st.isGateway && st.kind == RouteStopKind::Visit) {
+                                    bulkFoundGw = true;
+                                }
+                            }
+                            assert(bulkFoundGw);
+                        }
+
+                        // 40c(i). Empty 2-slot truck + Bulk Hauling + off-map tracked quest whose
+                        //         cargo is stocked locally: MUST stay on local Bulk Hub (no gateway!).
+                        {
+                            const MapLogistics lgBulkNoHijack = BuildMapLogistics(
+                                smLvl, smGs, saveCrossPlanks, bulkCfg, strings, ilPlanksSiblings,
+                                &bulkPlan);
+                            assert(lgBulkNoHijack.route.active &&
+                                   !lgBulkNoHijack.route.stops.empty());
+                            for (const RouteStop& st : lgBulkNoHijack.route.stops) {
+                                assert(!st.isGateway);
+                            }
+                            assert(lgBulkNoHijack.route.stops[0].kind == RouteStopKind::Pickup);
+                            assert(lgBulkNoHijack.route.stops[0].zoneId == "HUB_WAREHOUSE");
+                        }
+
+                        // 40c(ii). Empty 2-slot truck + Mission mode + off-map tracked quest
+                        //          needing 3x Planks locally stocked: MUST cap pickup at 2 slots
+                        //          (never 3!) and then visit Island Lake gateway.
+                        {
+                            const MapLogistics lgMisCrossCap = BuildMapLogistics(
+                                smLvl, smGs, saveCrossPlanks, misCfg, strings, ilPlanksSiblings,
+                                &misPlan);
+                            assert(lgMisCrossCap.route.active &&
+                                   lgMisCrossCap.route.stops.size() >= 2);
+                            int pickedPlanks = 0;
+                            bool hasGw = false;
+                            for (const RouteStop& st : lgMisCrossCap.route.stops) {
+                                if (st.kind == RouteStopKind::Pickup &&
+                                    st.zoneId == "HUB_WAREHOUSE") {
+                                    for (const RouteStopItem& it : st.items) {
+                                        if (it.cargoId == "CargoWoodenPlanks") {
+                                            pickedPlanks += it.count;
+                                        }
+                                    }
+                                }
+                                if (st.isGateway) hasGw = true;
+                            }
+                            assert(pickedPlanks == 2);
+                            assert(hasGw);
+                        }
+
+                        // 40d(i). Wildcard pin ("Q_SM_THREE\n*") preserves ALL 3 cargos of a
+                        //         3-cargo quest (never truncated by perQuestCount >= 2).
+                        {
+                            LevelInfo smLvl3 = smLvl;
+                            smLvl3.zones[0].loads.push_back({"CargoConcreteBlocks", -1});
+                            Quest q3c;
+                            q3c.id = "Q_SM_THREE";
+                            q3c.name = "Three Cargo Mega Task";
+                            q3c.kind = "task";
+                            QuestStage s3c;
+                            s3c.deliveries.push_back(
+                                StageDelivery{smLvl3.id, "DROP_FARM", "CargoWoodenPlanks", 1});
+                            s3c.deliveries.push_back(
+                                StageDelivery{smLvl3.id, "DROP_FARM", "CargoServiceSpareParts", 1});
+                            s3c.deliveries.push_back(
+                                StageDelivery{smLvl3.id, "DROP_FARM", "CargoConcreteBlocks", 1});
+                            q3c.stages.push_back(s3c);
+                            smLvl3.quests.push_back(q3c);
+                            smLvl3.questIndex[q3c.id] = smLvl3.quests.size() - 1;
+
+                            SaveState sv3 = smSave;
+                            sv3.tracked.clear();
+                            sv3.trackedMap.clear();
+                            sv3.trackedMaps.clear();
+                            sv3.active.clear();
+                            sv3.truckCargoCapacity = 4;
+                            RoutePlannerState pl3 = misPlan;
+                            pl3.slotBudget = 4;
+                            pl3.selectedKeys.insert("Q_SM_THREE\n*");
+                            const MapLogistics lg3 = BuildMapLogistics(
+                                smLvl3, smGs, sv3, misCfg, strings, smSiblings, &pl3);
+                            bool hasPlanks = false, hasParts = false, hasBlocks = false;
+                            for (const RouteStop& st : lg3.route.stops) {
+                                if (st.kind != RouteStopKind::Dropoff) continue;
+                                for (const RouteStopItem& it : st.items) {
+                                    if (it.questId != "Q_SM_THREE") continue;
+                                    if (it.cargoId == "CargoWoodenPlanks") hasPlanks = true;
+                                    if (it.cargoId == "CargoServiceSpareParts") hasParts = true;
+                                    if (it.cargoId == "CargoConcreteBlocks") hasBlocks = true;
+                                }
+                            }
+                            assert(hasPlanks && hasParts && hasBlocks);
+                        }
+
+                        // 40d(ii). F12 Tab 1 (MISSIONS) reflects auto-bundled Bulk Hauling missions
+                        //          as pinned/active in OverlayFeedback::missionRowPinned so Enter
+                        //          unpins them on the very first press.
+                        {
+                            Config cTab1 = bulkCfg;
+                            cTab1.showLogisticsBoard = true;
+                            cTab1.boardTab = 1;
+                            HudRuntimeState st1;
+                            OverlayFeedback fb1;
+                            BoardNavState nav1;
+                            nav1.selectedRow = 0;
+                            OverlayFrame rf1;
+                            rf1.gs = &smGs;
+                            rf1.save = &smSave;
+                            rf1.cfg = &cTab1;
+                            rf1.level = &smLvl;
+                            rf1.mapTex = kMapId;
+                            rf1.strings = &strings;
+                            rf1.precomputedLogi = &lgBulk;
+                            rf1.fonts = &uiFonts;
+                            rf1.planner = &bulkPlan;
+                            rf1.feedback = &fb1;
+                            rf1.boardNav = &nav1;
+                            rf1.state = &st1;
+                            ImGuiIO& rio = ImGui::GetIO();
+                            rio.DisplaySize = ImVec2(1920, 1080);
+                            rio.DeltaTime = 0.05f;
+                            ImGui::NewFrame();
+                            DrawOverlay(rf1);
+                            ImGui::Render();
+                            assert(!fb1.missionRowPinned.empty());
+                            bool anyActiveMarked = false;
+                            for (bool pinned : fb1.missionRowPinned) {
+                                if (pinned) anyActiveMarked = true;
+                            }
+                            assert(anyActiveMarked);
+                        }
+
+                        std::cout << "[PASS] Suite 40: Proactive fixes verified (full-truck Bulk "
+                                     "cap, onboard off-map gateway, Bulk off-map isolation + "
+                                     "2-slot cross-map cap, 3-cargo wildcard pin, F12 Tab 1 "
+                                     "active-route pin sync)\n";
+                    }
                 }
             }
         }

@@ -734,14 +734,25 @@ void HandleHotkeys() {
                                 const bool curSel =
                                     idx < g_overlayFeedback.routeAllocSelected.size() &&
                                     g_overlayFeedback.routeAllocSelected[idx];
+                                const size_t nl = key.find('\n');
+                                const std::string qid =
+                                    (nl == std::string::npos) ? key : key.substr(0, nl);
+                                const std::string wildKey =
+                                    qid.empty() ? std::string{} : (qid + "\n*");
                                 if (curSel) {
                                     g_routePlanner.selectedKeys.erase(key);
+                                    if (!wildKey.empty()) {
+                                        g_routePlanner.selectedKeys.erase(wildKey);
+                                    }
                                     g_routePlanner.excludedKeys.insert(key);
                                     ++g_routePlanner.revision;
                                     PushToast("Route Builder: Excluded " + title,
                                               IM_COL32(190, 200, 214, 255));
                                 } else {
                                     g_routePlanner.excludedKeys.erase(key);
+                                    if (!wildKey.empty()) {
+                                        g_routePlanner.excludedKeys.erase(wildKey);
+                                    }
                                     g_routePlanner.selectedKeys.insert(key);
                                     ++g_routePlanner.revision;
                                     PushToast("Route Builder: Added " + title,
@@ -1122,6 +1133,20 @@ void DrawFrame() {
             g_lockedPlan = LockedPlan{};
             g_lockedPlanApplied = false;
             ++g_routePlanner.revision;
+        }
+        // Switching trucks on the same map clears per-truck "already loaded" pickup flags
+        // (while preserving pinned jobs and route mode) so a fresh empty truck never skips hubs.
+        static uintptr_t s_lastPlannerVehicle = 0;
+        if (gs.valid && gs.vehicle != 0) {
+            if (s_lastPlannerVehicle != 0 && gs.vehicle != s_lastPlannerVehicle) {
+                if (!g_routePlanner.visitedPickupKeys.empty() || !g_routePlanner.dwellKey.empty()) {
+                    g_routePlanner.visitedPickupKeys.clear();
+                    g_routePlanner.dwellKey.clear();
+                    g_routePlanner.dwellSeconds = 0.0f;
+                    ++g_routePlanner.revision;
+                }
+            }
+            s_lastPlannerVehicle = gs.vehicle;
         }
         // Region vehicle list: current map first, then siblings, so mission trailers that
         // live on another map resolve by task id without pretending they are on this one.

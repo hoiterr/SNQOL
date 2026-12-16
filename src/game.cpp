@@ -5553,6 +5553,14 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
             }
 
+            if (!readOnlyProbe && gs->vehicle != 0) {
+                static uintptr_t s_lastCargoVehicle = 0;
+                if (s_lastCargoVehicle != 0 && gs->vehicle != s_lastCargoVehicle) {
+                    SyncHudPackedCargo(g_packedCargo, {});
+                    g_heldCargo.Reset();
+                }
+                s_lastCargoVehicle = gs->vehicle;
+            }
             if (netMgr != 0) {
                 ReadLiveCarriedCargos(base, addrs.rigidBodyVtableRva, poolBase, netMgr,
                                       gs->position, overpackRadiusMeters, fresh);

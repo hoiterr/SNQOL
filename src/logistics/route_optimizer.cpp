@@ -1000,6 +1000,10 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
             if (!tn.delivered) emitCrossMapTruck(tn.truckId);
         }
     }
+    int freeCrossSlots =
+        (!ctx.allowOverpack && ctx.slotBudget > 0)
+            ? std::max(0, ctx.slotBudget - ctx.out.tracked.occupiedSlots)
+            : -1;
     for (const TrackedCargoRow& row : ctx.out.tracked.cargoRows) {
         if (row.kind != TrackedRowKind::Cargo) continue;
         if (ctx.routeMode == RouteMode::Hauling && row.slots < 0) continue;
@@ -1009,15 +1013,58 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         const int covered = std::min(rem, availCarried);
         availCarried -= covered;
         const int stillNeeded = rem - covered;
+        const bool isLogRow = (row.slots < 0);
+        const int unitSlots = isLogRow ? 0 : std::max(1, row.slots);
+
+        // Already carrying the off-map tracked cargo on this truck: route straight to the gateway!
+        if (covered > 0 && (stillNeeded <= 0 || !row.hasLocalSource ||
+                            (freeCrossSlots >= 0 && !isLogRow && freeCrossSlots < unitSlots))) {
+            LegSpec leg;
+            leg.hasPickup = false;
+            leg.dropKind = RouteStopKind::Visit;
+            leg.dropoffZoneId = gw->name;
+            leg.dropoffZoneName = gwName;
+            leg.dropoffX = gw->x;
+            leg.dropoffZ = gw->z;
+            leg.item.cargoId = row.cargoId;
+            leg.item.cargoName = row.cargoName;
+            leg.item.count = covered;
+            leg.item.baselineCarried = covered;
+            leg.item.hasLogs = isLogRow;
+            leg.item.slots = isLogRow ? 0 : (unitSlots * covered);
+            leg.item.questId = ctx.out.tracked.questId;
+            leg.item.questTitle = ctx.out.tracked.title;
+            leg.item.isTracked = true;
+            leg.item.note = "Deliver " + std::to_string(covered) + " " + row.cargoName + " -> " +
+                            ctx.out.tracked.mapName;
+            legs.push_back(std::move(leg));
+            emittedCrossMap = true;
+            continue;
+        }
         if (stillNeeded <= 0 || !row.hasLocalSource) continue;
+        // In Bulk Hauling mode with no off-map cargo onboard yet, stay on the current map's Bulk Hub
+        // instead of hijacking the local haul into a cross-map gateway trip.
+        if (ctx.routeMode == RouteMode::Hauling && covered == 0 && !ctx.uniqueCandidates.empty()) {
+            continue;
+        }
         const Zone* pz =
             row.sourceIsWorldCargo ? nullptr : ctx.level.FindZone(row.sourceZoneId);
         if (!row.sourceIsWorldCargo && (!pz || pz->name == gw->name)) continue;
+
+        int take = stillNeeded;
+        if (freeCrossSlots >= 0 && !isLogRow) {
+            const int maxFit = freeCrossSlots / unitSlots;
+            if (maxFit <= 0) continue;
+            take = std::min(take, maxFit);
+            freeCrossSlots = std::max(0, freeCrossSlots - take * unitSlots);
+        }
+        if (take <= 0) continue;
+
         LegSpec leg;
         leg.hasPickup = true;
         leg.isWorldCargoPickup = row.sourceIsWorldCargo;
         leg.isPreloadedTrailerPickup = row.sourceIsPreloadedTrailer;
-        leg.pickupCount = stillNeeded;
+        leg.pickupCount = take;
         leg.pickupZoneId = row.sourceIsWorldCargo ? row.sourceZoneId : pz->name;
         leg.pickupZoneName =
             row.sourceIsWorldCargo ? row.sourceZoneName : ctx.strings.ZoneName(*pz);
@@ -1030,14 +1077,14 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         leg.dropoffZ = gw->z;
         leg.item.cargoId = row.cargoId;
         leg.item.cargoName = row.cargoName;
-        leg.item.count = stillNeeded;
+        leg.item.count = take + covered;
         leg.item.baselineCarried = covered;
-        leg.item.hasLogs = (row.slots < 0);
-        leg.item.slots = leg.item.hasLogs ? 0 : (row.slots * stillNeeded);
+        leg.item.hasLogs = isLogRow;
+        leg.item.slots = isLogRow ? 0 : (unitSlots * (take + covered));
         leg.item.questId = ctx.out.tracked.questId;
         leg.item.questTitle = ctx.out.tracked.title;
         leg.item.isTracked = true;
-        leg.item.note = "Haul " + std::to_string(stillNeeded) + " " + row.cargoName + " -> " +
+        leg.item.note = "Haul " + std::to_string(take + covered) + " " + row.cargoName + " -> " +
                         ctx.out.tracked.mapName;
         legs.push_back(std::move(leg));
         emittedCrossMap = true;

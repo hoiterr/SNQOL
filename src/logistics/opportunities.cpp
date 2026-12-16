@@ -2941,8 +2941,9 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
     //    If a multi-unit open job exceeds the truck's free slot capacity (e.g. 2-slot flatbed vs
     //    3x Wooden Planks), trim this Bulk Hauling leg to a partial load that fits the rig so
     //    smaller trucks still get an actionable 1-stop fill & drop plan instead of an empty bundle.
+    const bool hasCapForOpen = (ctx.bundleBudget > 0);
     const int rigFreeForOpen =
-        (ctx.bundleBudget > 0) ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 0;
+        hasCapForOpen ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 0;
     std::set<std::string> seenQuestCargo;
     for (TripSuggestion& ts : tripCandidates) {
         seenQuestCargo.insert(ts.questId + "\n" + ts.cargoId);
@@ -2959,10 +2960,10 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
         const int perUnit = std::max(1, ctx.strings.CargoSlots(ts.cargoId));
         int take = ts.countNeeded;
         if (sit->second > 0) take = std::min(take, sit->second);
-        if (rigFreeForOpen > 0 && take * perUnit > rigFreeForOpen) {
+        if (hasCapForOpen) {
             const int maxFit = rigFreeForOpen / perUnit;
-            if (maxFit <= 0) continue;  // single unit exceeds rig capacity
-            take = std::min(take, maxFit);
+            if (maxFit <= 0) continue;  // truck bed full or single unit exceeds free capacity
+            if (take > maxFit) take = maxFit;
         }
         if (take <= 0) continue;
 
@@ -2990,10 +2991,12 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
     // 3. Emit future-stage & locked-quest pre-staging candidates stocked at this same Bulk Hub
     //    according to haulScope (0 = Open + Future Stages, 1 = Open Only, 2 = Include Locked).
     const int scope = std::clamp(ctx.haulScope, 0, 2);
+    const bool hasCapForPre = (ctx.bundleBudget > 0);
     const int rigFree =
-        (ctx.bundleBudget > 0) ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 8;
+        hasCapForPre ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 8;
     for (const Quest& q : ctx.level.quests) {
         if (scope == 1) break;
+        if (hasCapForPre && rigFree <= 0) break;
         if (ctx.save.HasFinishedQuest(q.id)) continue;
         if (q.kind == "contest") continue;
         const auto aIt = ctx.activeById.find(q.id);
@@ -3024,11 +3027,9 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
 
                 int take = sd.count;
                 if (sit->second > 0) take = std::min(take, sit->second);
-                if (rigFree > 0) {
-                    const int maxFit = rigFree / unitSlots;
-                    if (maxFit <= 0) continue;
-                    take = std::min(take, maxFit);
-                }
+                const int maxFit = rigFree / unitSlots;
+                if (maxFit <= 0) continue;
+                take = std::min(take, maxFit);
                 if (take <= 0) continue;
 
                 const float haul = Dist2D(dp->x - hubZone->x, dp->z - hubZone->z);
@@ -3129,7 +3130,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
             const std::string qckey = ts.questId + "\n" + subKey;
             if (!seenQuestCargo.insert(qckey).second) continue;
             const bool isPinned =
-                ctx.planner != nullptr && ctx.planner->selectedKeys.count(qckey) != 0;
+                ctx.planner != nullptr &&
+                (ctx.planner->selectedKeys.count(qckey) != 0 ||
+                 ctx.planner->selectedKeys.count(ts.questId + "\n*") != 0);
             if (!isPinned && ts.badge == TripBadgeKind::Accept && perQuestCount[ts.questId] > 0) {
                 continue;
             }

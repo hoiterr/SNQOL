@@ -130,10 +130,20 @@ bool IsQuestPinnedInPlanner(const RoutePlannerState* planner, const std::string&
     return false;
 }
 
+bool IsQuestActiveInRoute(const MapLogistics& logi, const std::string& questId) {
+    if (questId.empty() || !logi.route.active) return false;
+    for (const RouteStop& st : logi.route.stops) {
+        for (const RouteStopItem& it : st.items) {
+            if (!it.isTracked && it.questId == questId) return true;
+        }
+    }
+    return false;
+}
+
 void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry*>& items,
                        size_t begin, size_t end, float x0, float x1, float yTop, float yMax,
                        const SaveState& save, const BoardMetrics& bm, const UiThemeColors& theme,
-                       int focusedIdx, const RoutePlannerState* planner) {
+                       int focusedIdx, const RoutePlannerState* planner, const MapLogistics& logi) {
     const float s = bm.uiScale;
     float ry = yTop;
     bool haveSection = false;
@@ -156,7 +166,8 @@ void DrawMissionColumn(ImDrawList* dl, const std::vector<const MissionBoardEntry
         const bool focused = (static_cast<int>(i) == focusedIdx);
         const bool selectable = (e.lifecycle != MissionLifecycle::Locked &&
                                  e.lifecycle != MissionLifecycle::Completed);
-        const bool pinned = IsQuestPinnedInPlanner(planner, e.questId);
+        const bool pinned = IsQuestPinnedInPlanner(planner, e.questId) ||
+                            IsQuestActiveInRoute(logi, e.questId);
         const ImU32 lc = pinned ? theme.emerald : LifecycleColor(e.lifecycle, theme);
 
         if (focused) {
@@ -908,7 +919,8 @@ BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm
         for (const MissionBoardEntry* m : items) {
             feedback->missionRowQuestIds.push_back(m->questId);
             feedback->missionRowTitles.push_back(m->title);
-            feedback->missionRowPinned.push_back(IsQuestPinnedInPlanner(planner, m->questId));
+            feedback->missionRowPinned.push_back(IsQuestPinnedInPlanner(planner, m->questId) ||
+                                                 IsQuestActiveInRoute(logi, m->questId));
             feedback->missionRowSelectable.push_back(m->lifecycle != MissionLifecycle::Locked &&
                                                      m->lifecycle != MissionLifecycle::Completed);
         }
@@ -919,9 +931,9 @@ BoardPageResult DrawMissionProgressionTab(ImDrawList* dl, const BoardMetrics& bm
             : -1;
     const size_t mid = (items.size() + 1) / 2;
     DrawMissionColumn(dl, items, 0, mid, lx, lrx, contentTopY + 2.0f * s, bm.bodyMaxY, save, bm,
-                      theme, focusedIdx, planner);
+                      theme, focusedIdx, planner, logi);
     DrawMissionColumn(dl, items, mid, items.size(), rx0, rx1, contentTopY + 2.0f * s, bm.bodyMaxY,
-                      save, bm, theme, focusedIdx, planner);
+                      save, bm, theme, focusedIdx, planner, logi);
     return res;
 }
 
