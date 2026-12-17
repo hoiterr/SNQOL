@@ -391,10 +391,16 @@ void TestAllRegionsInvariants(const StringTable& strings,
             // above; scale the per-build budget with the sibling count (base 700 ms for 4 maps).
             // Sanitizer builds run 3-6x slower; the budget exists to catch algorithmic blowups,
             // not to police debug instrumentation.
-#ifdef __SANITIZE_ADDRESS__
+#if defined(__SANITIZE_ADDRESS__)
+            const double budgetScale = 4.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
             const double budgetScale = 4.0;
 #else
-            const double budgetScale = (sizeof(void*) <= 4) ? 2.0 : 1.0;
+            const double budgetScale = 1.0;
+#endif
+#else
+            const double budgetScale = 1.0;
 #endif
             const double budgetMs =
                 (700.0 + 150.0 * static_cast<double>(std::max<size_t>(0, ids.size() - 4))) *
