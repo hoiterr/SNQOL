@@ -1480,7 +1480,6 @@ RoadPathResult RoadNavGrid::FindPathWithClearedMask(float startX, float startZ, 
             if (softFallbackPossibleOut) *softFallbackPossibleOut = false;
             return false;
         }
-
         uint32_t openStamp = 0u, closedStamp = 0u;
         s_scratch.Prepare(total, openStamp, closedStamp);
         uint32_t* __restrict seenF = s_scratch.seenF.data();
@@ -1851,6 +1850,16 @@ const RoadPathResult& RoadRouteCache::InsertLru(const Key& k, RoadPathResult&& v
 const RoadPathResult& RoadRouteCache::GetOrComputeWithClearedMask(
     const RoadNavGrid& grid, float startX, float startZ, float goalX, float goalZ,
     uint64_t clearedMask, bool respectRoadblocks, bool staticEndpoints) {
+    // Grid identity guard: a different RoadNavGrid object (map reload, sibling level, or a
+    // synthetic grid in a test harness) or a reloaded grid with a new cell/stamp invalidates
+    // the whole cache so coordinates from one map can never alias another map's paths.
+    const uint64_t gridSignature = grid.CacheSignature();
+    if (gridPtr_ != &grid || gridSignature != gridStamp_) {
+        Clear();
+        gridPtr_ = &grid;
+        gridStamp_ = gridSignature;
+        gridId_ = nextGridId_++;
+    }
     Key k;
     const float startScale = staticEndpoints ? 0.25f : 0.125f;  // 4m static vs 8m moving truck
     k.sx = static_cast<int32_t>(std::lround(startX * startScale));
@@ -1861,6 +1870,7 @@ const RoadPathResult& RoadRouteCache::GetOrComputeWithClearedMask(
     k.blockerMask = masks.activeMask;
     k.builtMask = masks.builtMask;
     k.flags = static_cast<uint8_t>((respectRoadblocks ? 1u : 0u) | (staticEndpoints ? 2u : 0u));
+    k.gridId = gridId_;
 
     if (const auto it = index_.find(k); it != index_.end()) {
         ++hits_;

@@ -259,8 +259,27 @@ struct CargoDropBest {
 };
 
 struct QuestScanData {
-    std::unordered_map<std::string, ZoneAccum> zoneNeeds;
+    // Zone accumulation is only ever addressed by name via zoneOrder (one entry per unique
+    // zone), so an unordered map here was pure allocation overhead on large DLC maps.
+    // zoneIndex keeps lookup O(1) for the common case where a quest touches many zones.
+    std::vector<ZoneAccum> zones;
     std::vector<std::string> zoneOrder;
+    std::unordered_map<std::string, size_t> zoneIndex;
+    size_t ZoneIndex(const std::string& zn) const {
+        const auto it = zoneIndex.find(zn);
+        return it == zoneIndex.end() ? static_cast<size_t>(-1) : it->second;
+    }
+    ZoneAccum* FindZoneAccum(const std::string& zn) {
+        const size_t i = ZoneIndex(zn);
+        return i == static_cast<size_t>(-1) ? nullptr : &zones[i];
+    }
+    const ZoneAccum* FindZoneAccum(const std::string& zn) const {
+        const size_t i = ZoneIndex(zn);
+        return i == static_cast<size_t>(-1) ? nullptr : &zones[i];
+    }
+    bool HasZoneAccum(const std::string& zn) const {
+        return ZoneIndex(zn) != static_cast<size_t>(-1);
+    }
     std::vector<QuestTruckLeg> questTruckLegs;
     std::vector<QuestRepairLeg> questRepairLegs;
     std::vector<const Zone*> questVisitZones;
@@ -280,14 +299,15 @@ struct QuestScoreBonuses {
 void CollectQuestStageNeeds(LogisticsBuildContext& ctx, const Quest& q, bool isTracked,
                             const ObjectiveState* activeObj, QuestScanData& qd) {
     auto getAccum = [&](const std::string& zn) -> ZoneAccum* {
+        if (const size_t existing = qd.ZoneIndex(zn); existing != static_cast<size_t>(-1)) {
+            return &qd.zones[existing];
+        }
         const Zone* z = ctx.level.FindZone(zn);
         if (!z) return nullptr;
-        auto it = qd.zoneNeeds.find(zn);
-        if (it == qd.zoneNeeds.end()) {
-            qd.zoneOrder.push_back(zn);
-            it = qd.zoneNeeds.emplace(zn, ZoneAccum{z, {}, 0, false, {}}).first;
-        }
-        return &it->second;
+        qd.zoneIndex.emplace(zn, qd.zones.size());
+        qd.zoneOrder.push_back(zn);
+        qd.zones.push_back(ZoneAccum{z, {}, 0, false, {}});
+        return &qd.zones.back();
     };
 
     std::set<std::string> seenVisitZoneNames;
@@ -624,7 +644,7 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
                 }
                 if (stZones) {
                     for (const std::string& zn : *stZones) {
-                        if (zn == q.giver || qd.zoneNeeds.count(zn)) continue;
+                        if (zn == q.giver || qd.HasZoneAccum(zn)) continue;
                         if (const Zone* dz = ctx.level.FindZone(zn)) {
                             auto it = std::find_if(
                                 droppedSpots.begin(), droppedSpots.end(),
@@ -1061,9 +1081,9 @@ void EmitQuestNonCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
                     ts.actionHint = "Visit " + std::to_string(tour.size()) +
                                     " zones (1st: " + ts.dropoffZoneName + ")";
                 } else {
-                    const auto zit = qd.zoneNeeds.find(firstVz->name);
-                    ts.actionHint = (zit != qd.zoneNeeds.end() && !zit->second.nonCargo.empty())
-                                        ? zit->second.nonCargo
+                    const ZoneAccum* zit = qd.FindZoneAccum(firstVz->name);
+                    ts.actionHint = (zit != nullptr && !zit->nonCargo.empty())
+                                        ? zit->nonCargo
                                         : ("Visit " + ts.dropoffZoneName);
                     if (needsGiverStop) ts.actionHint += " (accept first)";
                 }
@@ -1238,8 +1258,8 @@ void ScanOpenQuests(LogisticsBuildContext& ctx, std::vector<TripSuggestion>& tri
         std::string questSummaryText;
         std::unordered_map<std::string, CargoDropBest> questCargoMap;
 
-        for (const std::string& zn : qd.zoneOrder) {
-            const ZoneAccum& za = qd.zoneNeeds[zn];
+        for (size_t zi = 0; zi < qd.zoneOrder.size(); ++zi) {
+            const ZoneAccum& za = qd.zones[zi];
             const float dx = za.zone->x - ctx.gs.position.x;
             const float dz = za.zone->z - ctx.gs.position.z;
             const float dist = Dist2D(dx, dz);

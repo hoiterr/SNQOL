@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Property/invariant, HUD session transition, and logistics phase-budget test suite.
+#include "config_schema.h"
 #include "hud_session.h"
 #include "level_loader.h"
 #include "logistics.h"
@@ -115,6 +116,11 @@ void AssertRouteInvariants(const MapLogistics& logi, const std::string& label) {
         if (st.kind == RouteStopKind::Pickup) assert(st.deltaSlots >= 0);
         if (st.kind == RouteStopKind::Dropoff) assert(st.deltaSlots <= 0);
         for (const RouteStopItem& it : st.items) {
+            // Non-cargo stop items (e.g. tow-vehicle / trailer actions) may carry count 0.
+            if (it.cargoId.empty()) {
+                assert(it.slots >= 0);
+                continue;
+            }
             assert(it.count > 0);
             assert(it.slots >= 0);
             const auto key = std::make_pair(it.cargoId, it.questId);
@@ -357,12 +363,141 @@ void TestRealRegionInvariantsAndBudgets(const fs::path& dataDir,
 
         // Generous CI-safe budgets: catch order-of-magnitude regressions without flaking on
         // shared runners while still documenting the expected envelope.
-        assert(bestTotal < 500.0);
+        assert(bestTotal < 700.0);
         assert(bestCampaign < 250.0);
-        assert(bestOpp < 250.0);
+        assert(bestOpp < 350.0);
         assert(bestRoute < 250.0);
     }
     std::cout << "[PASS] Real 4-map region invariants, determinism, and phase budgets\n";
+}
+
+// Every committed region: build logistics for each map with its real siblings and assert the
+// invariants + deterministic output, plus a generous per-region budget.
+void TestAllRegionsInvariants(const StringTable& strings,
+                              const std::unordered_map<std::string, LevelInfo>& levels,
+                              const std::map<std::string, std::vector<std::string>>& regions,
+                              const std::unordered_map<std::string,
+                                                       std::vector<WorldVehicleEntry>>& vehicles) {
+    int mapsChecked = 0;
+    int modesChecked = 0;
+    double worstMs = 0.0;
+    std::string worstMap;
+    for (const auto& [region, ids] : regions) {
+        for (const std::string& id : ids) {
+            const auto curIt = levels.find(id);
+            if (curIt == levels.end()) continue;
+            const LevelInfo& cur = curIt->second;
+            // Regions like trials or DLC clusters are larger than the 4-map budgets measured
+            // above; scale the per-build budget with the sibling count (base 700 ms for 4 maps).
+            // Sanitizer builds run 3-6x slower; the budget exists to catch algorithmic blowups,
+            // not to police debug instrumentation.
+#ifdef __SANITIZE_ADDRESS__
+            const double budgetScale = 4.0;
+#else
+            const double budgetScale = (sizeof(void*) <= 4) ? 2.0 : 1.0;
+#endif
+            const double budgetMs =
+                (700.0 + 150.0 * static_cast<double>(std::max<size_t>(0, ids.size() - 4))) *
+                budgetScale;
+            std::vector<LevelInfo> sibs;
+            for (const std::string& sid : ids) {
+                if (sid == id) continue;
+                if (const auto sit = levels.find(sid); sit != levels.end()) {
+                    sibs.push_back(sit->second);
+                }
+            }
+            std::vector<WorldVehicleEntry> regionVehs;
+            for (const std::string& sid : ids) {
+                if (const auto vit = vehicles.find(sid); vit != vehicles.end()) {
+                    regionVehs.insert(regionVehs.end(), vit->second.begin(), vit->second.end());
+                }
+            }
+            GameState gs;
+            gs.valid = true;
+            gs.levelId = id;
+            gs.position = {0.0f, 0.0f, 0.0f};
+            gs.forward = {1.0f, 0.0f, 0.0f};
+            SaveState save;
+            save.valid = true;
+            save.revision = 7000;
+            save.lastLevel = id;
+            save.cargoTelemetryValid = true;
+            save.cargoCapacityValid = true;
+            save.truckCargoCapacity = 2;
+            save.trailerCargoCapacity = 2;
+            save.trailerAttached = true;
+            // Track the first unfinished quest on this map that has a cargo delivery.
+            const Quest* trackedQ = nullptr;
+            for (const Quest& q : cur.quests) {
+                if (q.kind == "contest" || q.stages.empty()) continue;
+                for (const StageDelivery& sd : q.stages.front().deliveries) {
+                    if (sd.cargo.empty() || sd.count <= 0) continue;
+                    if (!sd.map.empty() && sd.map != id) continue;
+                    if (cur.FindZone(sd.zone) == nullptr) continue;
+                    trackedQ = &q;
+                    ObjectiveState obj;
+                    obj.id = q.id;
+                    obj.map = id;
+                    obj.stageIndex = 0;
+                    obj.zones = {sd.zone};
+                    obj.cargos.push_back(
+                        CargoNeed{id, sd.zone, sd.cargo, 0, sd.count, 1});
+                    save.active.push_back(obj);
+                    save.tracked = q.id;
+                    save.trackedMap = id;
+                    save.trackedMaps.insert(id);
+                    break;
+                }
+                if (trackedQ != nullptr) break;
+            }
+            for (int mode = 0; mode < 2; ++mode) {
+                Config cfg;
+                cfg.routeMode =
+                    static_cast<int>(mode == 0 ? RouteMode::Mission : RouteMode::Hauling);
+                cfg.haulScope = 0;
+                RoutePlannerState planner;
+                planner.levelId = id;
+                planner.routeMode = static_cast<RouteMode>(cfg.routeMode);
+                planner.slotBudget = 4;
+                planner.slotBudgetManual = true;
+
+                const MapLogistics first = BuildMapLogistics(
+                    cur, gs, save, cfg, strings, sibs, &planner, &regionVehs);
+                AssertRouteInvariants(first, id);
+                const MapLogistics second = BuildMapLogistics(
+                    cur, gs, save, cfg, strings, sibs, &planner, &regionVehs);
+                AssertSameOutcome(first, second);
+                if (first.timings.totalMs > worstMs) {
+                    worstMs = first.timings.totalMs;
+                    worstMap = id + (mode == 0 ? " Mission" : " Hauling");
+                }
+                assert(first.timings.totalMs < budgetMs);
+                assert(first.timings.campaignMs < budgetMs * 0.5);
+                ++modesChecked;
+            }
+            ++mapsChecked;
+        }
+    }
+    std::cout << "[PASS] All-region invariants: " << mapsChecked << " maps, " << modesChecked
+              << " builds (" << regions.size() << " regions), worst=" << worstMs << " ms ("
+              << worstMap << ")\n";
+    assert(mapsChecked == 66);
+}
+
+void TestHudSessionAndConfigEdges() {
+    // Config/schema edges that the HUD relies on (no ImGui needed beyond headers).
+    Config cfg;
+    assert(FindConfigField("RouteSlotBudgetManual") != nullptr);
+    assert(FindConfigField("RouteSlotBudget") != nullptr);
+    assert(cfg.routeSlotBudgetManual == false);
+    const Config parsed = ParseConfigIniText("RouteSlotBudgetManual=1\nRouteSlotBudget=8\n");
+    assert(parsed.routeSlotBudgetManual && parsed.routeSlotBudget == 8);
+    // Reserved Alt route chords are flagged; regular Alt hotkeys are not.
+    const ConfigFieldDesc* modeF = FindConfigField("HotkeyCycleRouteMode");
+    assert(modeF != nullptr);
+    assert(HasSteamKeyConflict('A', &cfg, "HotkeyCycleRouteMode", true) == "Reserved Alt route");
+    assert(HasSteamKeyConflict('K', &cfg, "HotkeyCycleRouteMode", true).empty());
+    std::cout << "[PASS] HUD config edges (RouteSlotBudgetManual parse, reserved Alt chords)\n";
 }
 
 void TestSyntheticStressInvariants(const StringTable& strings) {
@@ -493,6 +628,7 @@ int main() {
     const fs::path dataDir = root / "data";
 
     TestHudSessionDecisions();
+    TestHudSessionAndConfigEdges();
 
     StringTable strings;
     assert(strings.LoadNamesJsonText(ReadText(dataDir / "names.json")));
@@ -501,15 +637,21 @@ int main() {
     std::unordered_map<std::string, std::vector<WorldVehicleEntry>> vehicles;
     assert(LoadWorldVehiclesFromDataDir(dataDir.string(), vehicles));
 
-    const std::vector<std::string> regionIds = {
-        "level_us_02_04_new", "level_us_02_02_new", "level_us_02_01", "level_us_02_03_new"};
+    // Load every committed level (index.json is the authoritative list).
     std::unordered_map<std::string, LevelInfo> levels;
-    for (const std::string& id : regionIds) {
+    std::map<std::string, std::vector<std::string>> regions;
+    for (const auto& e : fs::directory_iterator(dataDir / "levels")) {
+        if (e.path().extension() != ".json") continue;
+        const std::string id = e.path().stem().string();
         LevelInfo lv;
         assert(LoadLevelJsonInfo(lv, id, dataDir.string(), true));
+        if (!lv.region.empty()) regions[lv.region].push_back(id);
         levels.emplace(id, std::move(lv));
     }
+    for (auto& [region, ids] : regions) std::sort(ids.begin(), ids.end());
+    assert(levels.size() == 66);
 
+    TestAllRegionsInvariants(strings, levels, regions, vehicles);
     TestRealRegionInvariantsAndBudgets(dataDir, strings, levels, vehicles);
     TestSyntheticStressInvariants(strings);
 

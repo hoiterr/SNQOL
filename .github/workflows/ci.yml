@@ -28,6 +28,33 @@ jobs:
       - name: Run host tests via CTest
         run: ctest --test-dir build-ci --output-on-failure
 
+  san-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake
+
+      - name: Configure CMake (ASan + UBSan + -Werror)
+        run: |
+          cmake -S . -B build-san -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build host test suites
+        run: cmake --build build-san --parallel
+
+      - name: Run host tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: ctest --test-dir build-san --output-on-failure
+
   windows-cross-build:
     runs-on: ubuntu-latest
     steps:

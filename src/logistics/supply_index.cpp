@@ -14,6 +14,7 @@ namespace {
 struct StaticRegionalMemo {
     std::string levelId;
     uint64_t saveRevision = 0;
+    uint64_t saveFingerprint = 0;
     size_t siblingCount = 0;
     const LevelInfo* siblingsPtr = nullptr;
     uint64_t siblingsFingerprint = 0;
@@ -303,7 +304,10 @@ void BuildActiveObjectiveIndex(LogisticsBuildContext& ctx) {
 void BuildRegionalMemo(LogisticsBuildContext& ctx) {
     // Event-driven memoization for position-independent regional data:
     // siblingSources, futureMapDemand, and regionFutureDemand only change when the save
-    // revision or active level changes (never on player movement).
+    // revision, active level, or level/sibling data changes (never on player movement).
+    // The save content and level data structure are mixed into the key: the game may not
+    // bump its save revision within one session, and unit harnesses reuse revision 7000
+    // across different saves/maps in a single process.
     uint64_t sibFp = 14695981039346656037ULL;
     auto mixSib = [&](uint64_t v) {
         sibFp ^= v + 0x9e3779b97f4a7c15ULL + (sibFp << 6) + (sibFp >> 2);
@@ -319,10 +323,46 @@ void BuildRegionalMemo(LogisticsBuildContext& ctx) {
         mixSib(sib.zones.size());
         mixSib(sib.quests.size());
     }
+    // Save-content fingerprint (finished/active/blocked quests + gateway unlocks). Cheap:
+    // the save lists are small relative to the region scan and make the cache exact even
+    // when SaveState.revision is stale or shared between distinct saves.
+    uint64_t saveFp = 14695981039346656037ULL;
+    auto mixStr = [&](const std::string& s) {
+        for (unsigned char c : s) {
+            saveFp ^= c;
+            saveFp *= 1099511628211ULL;
+        }
+        saveFp ^= 0xff;
+        saveFp *= 1099511628211ULL;
+    };
+    mixStr(ctx.level.id);
+    mixStr(ctx.save.tracked);
+    mixStr(ctx.save.trackedMap);
+    mixStr(ctx.save.lastLevel);
+    for (const std::string& s : ctx.save.finished) mixStr(s);
+    for (const std::string& s : ctx.save.trackedMaps) mixStr(s);
+    for (const std::string& s : ctx.save.discovered) mixStr(s);
+    for (const std::string& s : ctx.save.trackedZones) mixStr(s);
+    mixStr(ctx.save.trackedProgress);
+    mixSib(static_cast<uint64_t>(ctx.save.liveCurrStageIdx));
+    mixStr(ctx.save.liveCurrObjId);
+    for (const ObjectiveState& o : ctx.save.active) {
+        mixStr(o.id);
+        mixStr(o.map);
+        mixSib(static_cast<uint64_t>(o.stageIndex));
+        for (const CargoNeed& cn : o.cargos) {
+            mixStr(cn.cargo);
+            mixStr(cn.zone);
+            mixStr(cn.map);
+            mixSib(static_cast<uint64_t>(cn.cur));
+            mixSib(static_cast<uint64_t>(cn.aim));
+        }
+    }
 
     thread_local StaticRegionalMemo s_regionalMemo;
     const bool regionalCacheHit =
         (ctx.save.revision != 0 && s_regionalMemo.saveRevision == ctx.save.revision &&
+         s_regionalMemo.saveFingerprint == saveFp &&
          s_regionalMemo.levelId == ctx.level.id &&
          s_regionalMemo.siblingCount == ctx.siblings.size() &&
          s_regionalMemo.siblingsPtr == ctx.siblings.data() &&
@@ -330,6 +370,7 @@ void BuildRegionalMemo(LogisticsBuildContext& ctx) {
     if (!regionalCacheHit) {
         s_regionalMemo.levelId = ctx.level.id;
         s_regionalMemo.saveRevision = ctx.save.revision;
+        s_regionalMemo.saveFingerprint = saveFp;
         s_regionalMemo.siblingCount = ctx.siblings.size();
         s_regionalMemo.siblingsPtr = ctx.siblings.data();
         s_regionalMemo.siblingsFingerprint = sibFp;
@@ -908,6 +949,59 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
 
     const LocalSource* bestSrc = nullptr;
     float bestCost = 1e30f;
+    // Road haul estimates dominate the cost when many warehouses compete for one cargo, and
+    // full A* per (warehouse, dropoff) pair was the single biggest cost in region builds on
+    // large maps. Bound the number of road evaluations per call: keep Euclidean screening for
+    // every candidate, and only run road paths for the best few straight-line candidates.
+    if (useRoadHaul && hasDrop && ctx.haveRoadGrid && ctx.routeCache && cands.size() > 3) {
+        std::vector<size_t> order;
+        order.reserve(cands.size());
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].zone) order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const float da = Dist2D(dropX - cands[a].zone->x, dropZ - cands[a].zone->z) +
+                             cands[a].dist;
+            const float db = Dist2D(dropX - cands[b].zone->x, dropZ - cands[b].zone->z) +
+                             cands[b].dist;
+            if (da != db) return da < db;
+            return a < b;
+        });
+        const size_t kRoadEvalLimit = 4;
+        std::vector<float> roadEst(cands.size(), -1.0f);
+        for (size_t k = 0; k < std::min(order.size(), kRoadEvalLimit); ++k) {
+            const LocalSource& src = cands[order[k]];
+            const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);
+            if (straight <= 25.0f) {
+                roadEst[order[k]] = straight;
+                continue;
+            }
+            const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
+                *ctx.level.roadGrid, src.zone->x, src.zone->z, dropX, dropZ,
+                ctx.levelClearedMask, true, true);
+            roadEst[order[k]] = (rp.valid && rp.roadMeters > 0.0f) ? rp.roadMeters : straight;
+        }
+        const LocalSource* bestSrc = nullptr;
+        float bestCost = 1e30f;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const LocalSource& src = cands[i];
+            if (!src.zone) continue;
+            const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);
+            const float haulEst = roadEst[i] >= 0.0f ? roadEst[i] : straight;
+            float cost = src.dist + haulEst;
+            if (!preferredZones.empty() && preferredZones.count(src.zone->name)) cost -= 450.0f;
+            if (src.isCraft) cost += 420.0f;
+            if (neededCount > 0 && src.stock > 0) {
+                if (src.stock < neededCount) cost += 1450.0f;
+                else if (src.stock <= neededCount) cost += 45.0f;
+            }
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestSrc = &src;
+            }
+        }
+        return bestSrc;
+    }
     for (const LocalSource& src : cands) {
         if (!src.zone) continue;
         float haulEst = 0.0f;

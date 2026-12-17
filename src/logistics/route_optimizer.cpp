@@ -2467,6 +2467,47 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
         if (!extraReloadHints.empty()) {
             ctx.out.route.reloadNeeded = std::move(extraReloadHints);
         }
+        // The legacy leg pipeline may have produced no legs while Bulk Hauling already
+        // materialized the chosen hub's pickup/dropoffs in ctx.out.route. Keep them and
+        // recompute the active stop from completion state instead of returning a route with
+        // active=true and activeStopIndex=-1.
+        if (ctx.routeMode == RouteMode::Hauling && !ctx.out.route.stops.empty()) {
+            RoutePlan& plan = ctx.out.route;
+            plan.active = true;
+            int firstPending = -1;
+            for (size_t i = 0; i < plan.stops.size(); ++i) {
+                if (!plan.stops[i].completed) {
+                    firstPending = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (firstPending >= 0) {
+                plan.activeStopIndex = firstPending;
+            } else if (plan.activeStopIndex < 0 ||
+                       plan.activeStopIndex >= static_cast<int>(plan.stops.size())) {
+                plan.activeStopIndex = 0;
+            }
+            float prevX = ctx.gs.position.x;
+            float prevZ = ctx.gs.position.z;
+            int carried = ctx.out.tracked.occupiedSlots;
+            int peak = carried;
+            plan.totalMeters = 0.0f;
+            for (size_t k = 0; k < plan.stops.size(); ++k) {
+                RouteStop& st = plan.stops[k];
+                st.stepNumber = static_cast<int>(k) + 1;
+                st.distFromPrev = Dist2D(st.x - prevX, st.z - prevZ);
+                plan.totalMeters += st.distFromPrev;
+                carried = std::max(0, carried + st.deltaSlots);
+                peak = std::max(peak, carried);
+                st.overpackSlots =
+                    (ctx.slotBudget > 0 && carried > ctx.slotBudget)
+                        ? (carried - ctx.slotBudget)
+                        : 0;
+                prevX = st.x;
+                prevZ = st.z;
+            }
+            plan.peakSlots = peak;
+        }
         return;
     }
 
@@ -2506,6 +2547,26 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
 
     if (!bulkStops.empty()) {
         RoutePlan& plan = ctx.out.route;
+        // The legacy optimizer may have produced a route with every stop already completed,
+        // giving activeStopIndex == -1. Appended bulk stops are pending, so recompute the
+        // active stop from completion state after the merge.
+        auto refreshActiveStop = [&]() {
+            int firstPending = -1;
+            for (size_t i = 0; i < plan.stops.size(); ++i) {
+                if (!plan.stops[i].completed) {
+                    firstPending = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (firstPending >= 0) {
+                plan.activeStopIndex = firstPending;
+            } else if (plan.stops.empty()) {
+                plan.activeStopIndex = -1;
+            } else if (plan.activeStopIndex < 0 ||
+                       plan.activeStopIndex >= static_cast<int>(plan.stops.size())) {
+                plan.activeStopIndex = 0;
+            }
+        };
         // Same-zone pickups merge into one load stop (one visit loads everything sold there).
         // Dropoffs/accepts are only skipped when an existing stop already covers their exact
         // cargo/quest items; two different jobs at one delivery zone keep separate stops.
@@ -2617,6 +2678,7 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
         plan.peakSlots = peak;
         plan.hasBundled = true;
         plan.active = !plan.stops.empty();
+        refreshActiveStop();
     } else {
         return;
     }
