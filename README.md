@@ -126,8 +126,10 @@ or game files, and it performs **no game-memory writes**.
   - **Select along-the-way pickups & quick wins**: press `Alt+1`..`Alt+4` to
     toggle Quick Win / On-Route suggestions into your active route, `Alt+A` to
     auto-bundle optimal pickups within your slot budget, `Alt+N` to mark the
-    current pickup as loaded, `Alt+S` to cycle slot budget (`2s / 4s / 6s / 8s /
-    ANY`), `Alt+R` to reset loaded pickups, and `Alt+C` to clear bundled stops.
+    current pickup as loaded, `Alt+S` to cycle slot budget (`2 / 4 / 5 / 6 / 8 /
+    Unlimited`), `Alt+R` to reset loaded pickups, `Alt+C` to clear bundled stops,
+    `Alt+K` to toggle Mission Completion vs Bulk Hauling, `Alt+O` to toggle
+    overpack allowance, and `Alt+L` to lock/unlock the active route plan.
     Every hotkey shows a crisp fading top-center confirmation toast.
   - **Precedence-constrained route optimization**: merges shared pickup/dropoff
     zones, automatically inserts task-giver `ACCEPT` prerequisites before dropoff
@@ -144,6 +146,9 @@ or game files, and it performs **no game-memory writes**.
   - **Future stage & regional demand**: shows how much more of each cargo will
     be needed in later stages, locked contracts, and sibling maps (`+N LATER`,
     `R+N`) across the Tracked card, Nearby Supply alerts, and `F12` manifest.
+  - **Campaign horizon planner**: forecasts open/future/locked quest stages and
+    regional gateway paths (including locked-gateway prerequisites), and feeds
+    the Bulk Hauling hub selector, load banner, and planned route stops.
 - **Save waypoints** from `waypoints` in `CompleteSave*.cfg`, drawn as flags on
   the current map. `WaypointScale` maps the save's small units to metres
   (default 100; adjust if the flags do not align).
@@ -282,9 +287,13 @@ required), with optional read-only XInput gamepad `LB` chords
 | `0` / `+` / `-` | cycle 3-level minimap zoom / zoom in / zoom out |
 | `Alt+1`..`Alt+4` | toggle Quick Win / On-Route suggestion into the active route |
 | `Alt+B` | bundle the recommended **Repair Bridge / Roadblock First** job into the route |
-| `Alt+A` / `Alt+N` / `Alt+S` / `Alt+R` / `Alt+C` | auto-bundle / mark loaded / cycle slot budget / reset loaded / clear bundle |
+| `Alt+K` | toggle routing mode: Mission Completion vs Bulk Hauling |
+| `Alt+L` | lock / unlock the active route plan |
+| `Alt+O` | toggle overpack allowance for route bundling |
+| `Alt+A` / `Alt+N` / `Alt+S` / `Alt+R` / `Alt+C` | auto-bundle / mark loaded / cycle slot budget (`Auto / 2 / 4 / 5 / 6 / 8 / Unlimited`) / reset loaded / clear bundle |
 | `[` / `]` (board open) | cycle Dispatch Board tabs (`Tab` / `1`–`6` jump Settings categories; `↑`/`↓`/`←`/`→`/`Enter`/`Backspace`/`Delete` adjust or rebind keys; `F` cycles Mission filters; `Esc` closes) |
-| `LB` + `D-Pad` / `Back` (optional gamepad) | `D-Up` cycle HUD density, `D-Down` zoom, `D-Left` toggle minimap, `D-Right` toggle drawer peek, `Back` toggle Dispatch Board |
+| Cargo Grid board keys | `H` / `←`/`→` cycle Auto → each Bulk Hub → Auto, `S` cycles haul scope, `↑`/`↓` + `Enter` toggle a load leg; `RouteSlotBudgetManual=1` keeps a fixed `RouteSlotBudget` across restarts |
+| `LB` + `D-Pad` / `Back` (optional gamepad) | `D-Up` cycle minimap zoom, `D-Down` cycle HUD density, `D-Left` toggle drawer peek, `D-Right` toggle plan lock, `Back` toggle Dispatch Board |
 
 Hotkeys and the winch assist are ignored while another application has the
 foreground window.
@@ -311,7 +320,7 @@ clutter is suppressed without changing save data or contract state.
 ```
 src/types.h                pure C++20 shared structs & StringTable interface
 src/text.cpp               PrettifyName + data/strings.json & data/names.json lookup
-src/config_schema.*        declarative 86-field INI schema, validation & hotkey conflict checks
+src/config_schema.*        declarative 90-field INI schema, validation & hotkey conflict checks
 src/level_loader.*         unified pure C++20 level/quest/world-vehicle JSON loader
 src/runtime_safety.h       atomic ConfigStore, ThrottledErrorGuard, SafeVtableHook
 src/common.*               Win32 paths, atomic INI save, logging, SHA-256
@@ -323,9 +332,10 @@ src/road_graph.*           binary .rnav road-network A* router & blocker layers
 src/progression.*          5-state mission dependency DAG & unlock-impact solver
 src/copilot_advisors.*     Bridge-First detour advisor, Route Hazard scanner & Recovery advisor
 src/logistics.* +          modular spatial logistics engine (supply_index, onboard_ledger,
-  src/logistics/*.cpp        tracked_solver, opportunities, route_optimizer)
+  src/logistics/*.cpp        tracked_solver, opportunities, route_optimizer, campaign_planner)
 src/ui_theme.*             DPI/ultrawide UiMetrics, 3 WCAG colorblind/snow themes, text cache
 src/board_nav.*            keyboard-only 5-tab Dispatch Board & Settings controller/renderer
+src/hud_session.h          pure HUD session decisions (slot budget, hub cycle, lock, peek)
 src/gamepad_input.*        read-only XInput LB-chord tracker & dynamic DLL poller
 src/ui.* + src/ui/*.cpp    modular ImGui HUD (primitives, minimap, compass_bar, cargo_bay,
                              stopped_drawer, dispatch_board, toasts)
@@ -336,7 +346,7 @@ src/dinput8_proxy.cpp, dinput8.def   proxy + ASI loader
 CMakeLists.txt             host CMake/CTest build for all 7 test suites
 tools/build_data.py        dataset + strings.json builder
 tools/snapshot.cpp         headless Linux ImGui rasterizer & layout regression suite
-tools/test_*.cpp           horizon, safety, ui_theme, config_keyboard, game_resolvers, copilot_advisors
+tools/test_*.cpp           horizon, invariants, safety, ui_theme, config_keyboard, game_resolvers, copilot_advisors
 data/                      66 levels (maps + enriched JSON + strings.json)
 data/names.json            level id -> display name ("Pedro Bay"), user-editable
 ```

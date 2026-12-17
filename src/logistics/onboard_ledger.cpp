@@ -14,12 +14,14 @@ void PopulateRigCapacitySummary(TrackedJobSummary& tracked, const SaveState& sav
     if (save.cargoTelemetryValid) {
         int occ = 0;
         for (const auto& [cid, cc] : save.carriedCargos) {
-            const int tot = cc.total();
+            if (cc.total() <= 0) continue;
+            const CarriedCargo eff = SanitizeOnboardCarriedCargo(cc);
+            const int tot = eff.total();
             if (tot <= 0) continue;
             const int sl = strings.CargoSlots(cid);
             if (sl > 0) {
                 occ += tot * sl;
-                if (cc.packedCount > 0) packedSlots += cc.packedCount * sl;
+                if (eff.packedCount > 0) packedSlots += eff.packedCount * sl;
             }
         }
         tracked.occupiedSlots = occ;
@@ -99,36 +101,24 @@ std::string FormatOnboardSummary(const std::map<std::string, CarriedCargo>& carr
 }
 
 void BuildOnboardLedger(LogisticsBuildContext& ctx) {
-    // Cargo physically on/near the truck right now (packed bed slots + loose/overpacked
-    // crates within OverpackRadiusMeters). Guard against warehouse yard stock: when the
-    // truck is parked stationary next to a loading zone that supplies this cargo and all
-    // detected crates are unpacked and sitting off-bed (>6.5m away), ignore them so an
-    // empty truck parked at a warehouse does not trigger false onboard-hold mode.
-    auto isStationaryYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
-        if (!ctx.gs.valid || ctx.gs.speedKmh >= 3.0f) return false;
-        if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
-        if (cc.minDistMeters <= 6.5f) return false;
-        const auto sit = ctx.sources.all.find(cid);
-        if (sit == ctx.sources.all.end()) return false;
-        for (const LocalSource& src : sit->second) {
-            if (src.zone && src.dist <= 35.0f) return true;
-        }
-        return false;
-    };
-
+    // Packed bed slots plus loose cargo that is actually within the rig's onboard envelope.
+    // Loose world cargo outside that envelope (yard stock, log piles, roadside crates) is not
+    // onboard cargo, even when the truck is moving or already has another packed unit.
     ctx.effectiveCarried.clear();
     ctx.carriedCargoIds.clear();
     ctx.filteredYardStock = false;
     ctx.carriedTotalUnits = 0;
     for (const auto& [cid, cc] : ctx.save.carriedCargos) {
         if (cc.total() <= 0) continue;
-        if (isStationaryYardStock(cid, cc)) {
+        const CarriedCargo eff = SanitizeOnboardCarriedCargo(cc);
+        if (eff.total() <= 0) {
             ctx.filteredYardStock = true;
             continue;
         }
-        ctx.effectiveCarried.emplace(cid, cc);
+        if (eff.total() != cc.total()) ctx.filteredYardStock = true;
+        ctx.effectiveCarried.emplace(cid, eff);
         ctx.carriedCargoIds.insert(cid);
-        ctx.carriedTotalUnits += cc.total();
+        ctx.carriedTotalUnits += eff.total();
     }
 
     ctx.out.onboardHold = ctx.save.cargoTelemetryValid && !ctx.carriedCargoIds.empty();

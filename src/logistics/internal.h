@@ -141,7 +141,8 @@ inline void AccumulateSlotTotals(int count, int slotSize, int& totalSlots, bool&
 }
 
 inline int LogTrunksPerLoadFor(const std::string& cid) {
-    if (cid == "CargoLogsShort" || cid == "CargoLogsMedium" || cid == "CargoLogsLong") {
+    if (cid == "CargoLogsShort" || cid == "CargoLogsMedium" || cid == "CargoLogsLong" ||
+        cid == "CargoLogsMedium_Burnt") {
         return 3;
     }
     return 1;
@@ -433,6 +434,13 @@ void ComputeRigCapacityAndBudget(LogisticsBuildContext& ctx);
 // --- Stage 3: tracked_solver.cpp ---
 void SolveTrackedMission(LogisticsBuildContext& ctx);
 void BuildAfterDropPreview(LogisticsBuildContext& ctx);
+
+// --- Stage 3.5: campaign_planner.cpp ---
+// Full region/stage quest forecast, map/gateway graph, unlock chain, and mode-specific
+// multi-trip / campaign itinerary planning.
+void BuildCampaignHorizon(LogisticsBuildContext& ctx);
+void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx);
+bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx);
 
 // --- Stage 4: opportunities.cpp ---
 void EvaluateOpportunities(LogisticsBuildContext& ctx);

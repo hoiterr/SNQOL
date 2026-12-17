@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -79,6 +80,27 @@ public:
 
     bool loaded() const { return loaded_; }
     uint16_t gridW() const { return gridW_; }
+    // Identity of the loaded grid contents (dims, cell size, map bounds, cost-pointer). Used by
+    // RoadRouteCache to invalidate when the grid object is reused for different map data.
+    uint64_t CacheSignature() const {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(loaded_ ? 1u : 0u);
+        mix(static_cast<uint64_t>(gridW_) << 16 | gridH_);
+        float cm = cellMeters_, mx = mapX_, mz = mapZ_;
+        uint32_t b[3];
+        std::memcpy(b, &cm, 4);
+        std::memcpy(b + 1, &mx, 4);
+        std::memcpy(b + 2, &mz, 4);
+        mix(b[0]);
+        mix(b[1]);
+        mix(b[2]);
+        mix(reinterpret_cast<uintptr_t>(cells_.data()));
+        mix(cells_.size());
+        return h;
+    }
     uint16_t gridH() const { return gridH_; }
     float cellMeters() const { return cellMeters_; }
     float mapX() const { return mapX_; }
@@ -276,10 +298,12 @@ private:
         uint64_t blockerMask = 0;
         uint64_t builtMask = 0;
         uint8_t flags = 0;  // bit 0: respectBlockers, bit 1: staticEndpoints
+        uint32_t gridId = 0;
 
         bool operator==(const Key& o) const {
             return sx == o.sx && sz == o.sz && gx == o.gx && gz == o.gz &&
-                   blockerMask == o.blockerMask && builtMask == o.builtMask && flags == o.flags;
+                   blockerMask == o.blockerMask && builtMask == o.builtMask && flags == o.flags &&
+                   gridId == o.gridId;
         }
     };
 
@@ -297,12 +321,21 @@ private:
             mix(k.blockerMask);
             mix(k.builtMask);
             mix(k.flags);
+            mix(k.gridId);
             return static_cast<size_t>(h);
         }
     };
 
     using Entry = std::pair<Key, RoadPathResult>;
     using EntryList = std::list<Entry>;
+
+    // Identity of the RoadNavGrid the cached entries were computed against. Two grids can
+    // share a level id (reloaded map, sibling with same id, synthetic harness) without sharing
+    // a coordinate space; -- see EnsureGrid().
+    const RoadNavGrid* gridPtr_ = nullptr;
+    uint64_t gridStamp_ = 0;
+    uint32_t gridId_ = 0;
+    uint32_t nextGridId_ = 1;
 
     size_t maxEntries_ = 512;
     std::string levelId_;

@@ -85,6 +85,7 @@ bool ConfigsEqual(const Config& a, const Config& b) {
            FloatEq(a.gatewayAlertMeters, b.gatewayAlertMeters) &&
            FloatEq(a.overpackRadiusMeters, b.overpackRadiusMeters) &&
            a.routeSlotBudget == b.routeSlotBudget &&
+           a.routeSlotBudgetManual == b.routeSlotBudgetManual &&
            a.hotkeyToggleMinimap == b.hotkeyToggleMinimap &&
            a.hotkeyToggleStatus == b.hotkeyToggleStatus &&
            a.hotkeyToggleQuest == b.hotkeyToggleQuest &&
@@ -130,7 +131,7 @@ bool ConfigsEqual(const Config& a, const Config& b) {
 
 void TestSchemaIntegrity() {
     const auto& fields = GetConfigFields();
-    CHECK(fields.size() == 89);
+    CHECK(fields.size() == 90);
     CHECK(Config{}.hotkeyCycleRouteMode == 'K');
 
     std::set<std::string> seenKeys;
@@ -181,7 +182,7 @@ void TestSchemaIntegrity() {
 }
 
 void TestIniRoundTripParity() {
-    // Mutate EVERY SINGLE ONE of the 86 Config fields away from default!
+    // Mutate EVERY SINGLE ONE of the 90 Config fields away from default!
     Config mutated;
     mutated.minimapEnabled = false;
     mutated.minimapSize = 464;
@@ -233,6 +234,7 @@ void TestIniRoundTripParity() {
     mutated.gatewayAlertMeters = 510.0f;
     mutated.overpackRadiusMeters = 44.0f;
     mutated.routeSlotBudget = 8;
+    mutated.routeSlotBudgetManual = true;
 
     mutated.hotkeyToggleMinimap = 0x51;  // 'Q'
     mutated.hotkeyToggleStatus = 0x57;   // 'W'
@@ -280,8 +282,8 @@ void TestIniRoundTripParity() {
     mutated.haulScope = 2;
     mutated.hotkeyCycleRouteMode = 'H';
 
-    // Confirm every single one of the 89 fields differs from default.
-    CHECK(CountTotalModifiedFields(mutated) == 89);
+    // Confirm every single one of the 90 fields differs from default.
+    CHECK(CountTotalModifiedFields(mutated) == 90);
 
     const std::string iniText = SerializeConfigIniText(mutated);
     const Config parsed = ParseConfigIniText(iniText);
@@ -293,7 +295,7 @@ void TestIniRoundTripParity() {
     CHECK(ConfigsEqual(def, defParsed));
     CHECK(CountTotalModifiedFields(defParsed) == 0);
 
-    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 89 defaults.
+    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 90 defaults.
     std::ifstream exFile("VXNQRQoL.ini.example", std::ios::binary);
     if (exFile.is_open()) {
         const std::string exText((std::istreambuf_iterator<char>(exFile)),
@@ -309,7 +311,7 @@ void TestIniRoundTripParity() {
                 ++matchedKeys;
             }
         }
-        CHECK(matchedKeys == 89);
+        CHECK(matchedKeys == 90);
     }
 }
 
@@ -424,6 +426,16 @@ void TestFormattingSteppingAndConflicts() {
     cfg.hotkeyToggleMinimap = 0;
     cfg.hotkeyToggleStatus = 0;
     CHECK(HasSteamKeyConflict(0, &cfg, "HotkeyToggleMinimap").empty());
+
+    // Fixed Alt+ route chords are reserved and cannot be bound as Alt hotkeys.
+    CHECK(HasSteamKeyConflict('A', &cfg, "HotkeyBundleBridge", true) == "Reserved Alt route");
+    CHECK(HasSteamKeyConflict('S', &cfg, "HotkeyCycleRouteMode", true) == "Reserved Alt route");
+    CHECK(HasSteamKeyConflict('K', &cfg, "HotkeyCycleRouteMode", true).empty());
+    CHECK(HasSteamKeyConflict('A', &cfg, "HotkeyBundleBridge", false).empty());
+
+    // Unbound Alt chords render cleanly without an "ALT+UNBOUND" prefix.
+    CHECK(FormatAltChordName(0) == "UNBOUND");
+    CHECK(FormatAltChordName('K') == "ALT+K");
 
     // Stepping tests
     cfg = Config{};
@@ -686,6 +698,41 @@ void TestGamepadChordTracker() {
     poller.Shutdown();
 }
 
+void TestHotkeyCaptureEdgeDetector() {
+    HotkeyCaptureEdgeDetector det;
+    bool down[256]{};
+    // Enter is still physically held when capture mode opens (the normal Enter->capture path).
+    down[0x0D] = true;
+    CHECK(det.Poll(down) == 0);  // first poll primes from held keys
+    CHECK(det.Poll(down) == 0);  // held Enter must not be captured
+    down[0x0D] = false;
+    CHECK(det.Poll(down) == 0);  // release clears the edge tracker
+    down[0x0D] = true;
+    CHECK(det.Poll(down) == 0x0D);  // deliberate re-press is captured
+
+    // Any key held while entering capture (e.g. 'W' while driving) is ignored until re-pressed.
+    det.Reset();
+    bool heldW[256]{};
+    heldW['W'] = true;
+    CHECK(det.Poll(heldW) == 0);
+    CHECK(det.Poll(heldW) == 0);
+    bool pressK[256]{};
+    pressK[0x12] = true;  // Alt held
+    pressK['K'] = true;   // new key pressed while another key remains held
+    CHECK(det.Poll(pressK) == 'K');
+
+    // Non-bindable modifier edges are ignored but still consumed.
+    det.Reset();
+    bool modOnly[256]{};
+    CHECK(det.Poll(modOnly) == 0);
+    modOnly[0x12] = true;
+    CHECK(det.Poll(modOnly) == 0);
+    bool modAndF9[256]{};
+    modAndF9[0x12] = true;
+    modAndF9[0x78] = true;
+    CHECK(det.Poll(modAndF9) == 0x78);
+}
+
 void TestBoardKeySwallowPredicates() {
     // Board closed: never swallow
     CHECK(!ShouldSwallowBoardKey(true, 0x1B, false, kBoardTabSettings, false, false, false));
@@ -710,9 +757,17 @@ void TestBoardKeySwallowPredicates() {
     CHECK(ShouldSwallowBoardChar('3', true, kBoardTabSettings, false, false, false));
     CHECK(!ShouldSwallowBoardChar('w', true, kBoardTabSettings, false, false, false));
 
-    // Missions tab: swallow 'F' filter key & Backspace, pass '1'
+    // Missions tab: swallow 'F' filter key, Backspace, Enter, Space and arrow navigation,
+    // pass '1' (driving keys must only be swallowed when the board actually consumes them)
     CHECK(ShouldSwallowBoardKey(true, 'F', true, kBoardTabMissions, false, false, false));
     CHECK(ShouldSwallowBoardChar('f', true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x26, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x28, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x25, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x27, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x0D, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardKey(true, 0x20, true, kBoardTabMissions, false, false, false));
+    CHECK(ShouldSwallowBoardChar(' ', true, kBoardTabMissions, false, false, false));
     CHECK(!ShouldSwallowBoardKey(true, '1', true, kBoardTabMissions, false, false, false));
 
     // Tab 0 (Route & Cargo Builder): swallow Up/Down/Left/Right/Enter/Space/H/S, pass W/A/D
@@ -763,6 +818,7 @@ int main() {
     TestBoardKeyboardNavigation();
     TestSettingsOffscreenImGuiRender();
     TestGamepadChordTracker();
+    TestHotkeyCaptureEdgeDetector();
     TestBoardKeySwallowPredicates();
 
     if (g_failures > 0) {

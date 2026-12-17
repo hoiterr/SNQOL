@@ -980,8 +980,8 @@ int main(int argc, char** argv) {
         assert(pickCnt == 4 && dropCnt == 6);
         std::cout << "[PASS] Onboard + planned pickup credits dropoff (carry 2 + pickup 4 -> drop 6)\n";
 
-        // 5. P0 #2: Stationary truck at warehouse ignores loose yard stock (>6.5m away) while
-        // keeping loose bed-stacked crates (<=6.5m) and moving trailer cargo.
+        // 5. P0 #2: Off-bed loose cargo (>6.5m) is never onboard cargo, even while moving or
+        // when packed cargo is also present. Bed-local loose cargo (<=6.5m) still counts.
         GameState parked = tgs;
         parked.position = {110.0f, 0.0f, 0.0f};  // 10m from WH_BEAMS
         parked.speedKmh = 0.0f;
@@ -1001,8 +1001,32 @@ int main(int argc, char** argv) {
         GameState moving = parked;
         moving.speedKmh = 12.0f;
         MapLogistics lMov = BuildMapLogistics(lv, moving, yardSv, cfg, strings, {});
-        assert(lMov.onboardHold && lMov.onboardUnits == 2);
-        std::cout << "[PASS] Warehouse yard loose stock filtered when parked; bed & moving kept\n";
+        assert(!lMov.onboardHold && lMov.onboardUnits == 0);  // off-bed pile passing by
+        MapLogistics lBedMov = BuildMapLogistics(lv, moving, bedSv, cfg, strings, {});
+        assert(lBedMov.onboardHold && lBedMov.onboardUnits == 2);
+
+        // Live-log replay: 1 packed beam + 2 loose beams 10m away must plan the missing 5 beams,
+        // never a single DROP OFF x6. (Old bug counted nearby yard/pile cargo as onboard.)
+        SaveState packedPlusLoose = yardSv;
+        packedPlusLoose.carriedCargos["CargoMetalPlanks"] =
+            CarriedCargo{"CargoMetalPlanks", 1, 2, 10.0f};
+        packedPlusLoose.totalCarriedUnits = 3;
+        packedPlusLoose.totalLooseUnits = 2;
+        MapLogistics lPackedLoose = BuildMapLogistics(lv, moving, packedPlusLoose, cfg, strings, {});
+        assert(lPackedLoose.onboardHold && lPackedLoose.onboardUnits == 1);
+        int offPick = 0, offDrop = 0;
+        for (const RouteStop& s : lPackedLoose.route.stops) {
+            if (s.kind == RouteStopKind::Pickup && !s.completed && s.zoneId == "WH_BEAMS") {
+                for (const auto& it : s.items)
+                    if (it.cargoId == "CargoMetalPlanks") offPick += it.count;
+            }
+            if (s.kind == RouteStopKind::Dropoff && s.zoneId == "DROP_BEAMS") {
+                for (const auto& it : s.items)
+                    if (it.cargoId == "CargoMetalPlanks") offDrop += it.count;
+            }
+        }
+        assert(offPick == 5 && offDrop == 6);
+        std::cout << "[PASS] Off-bed loose cargo filtered (stationary/moving/packed mix); bed-local kept\n";
     }
 
     // 6. P2 #10: Log cargo (slots == -1) does not consume flatbed slots in LoadPlan.

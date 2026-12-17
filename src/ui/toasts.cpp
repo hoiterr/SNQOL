@@ -248,11 +248,11 @@ void DrawFirstRunShortcutHint(ImDrawList* dl, const Config& cfg, const UiFonts& 
     ImFont* fSmall = fonts.small ? fonts.small : (fonts.regular ? fonts.regular : ImGui::GetFont());
     const float sz = std::max(13.0f * s, layout.ScaleFont(fSmall->FontSize > 0 ? fSmall->FontSize : 19.0f) - 3.5f * s);
 
+    const std::string modeCap = FormatAltChordName(cfg.hotkeyCycleRouteMode);
     char buf[160];
-    std::snprintf(buf, sizeof(buf), "%s Preset · %s Zoom · Alt+%s Mode · %s Board · %s Drawer",
+    std::snprintf(buf, sizeof(buf), "%s Preset · %s Zoom · %s Mode · %s Board · %s Drawer",
                   FormatVirtualKeyName(cfg.hotkeyCyclePreset).c_str(),
-                  FormatVirtualKeyName(cfg.hotkeyCycleZoom).c_str(),
-                  FormatVirtualKeyName(cfg.hotkeyCycleRouteMode).c_str(),
+                  FormatVirtualKeyName(cfg.hotkeyCycleZoom).c_str(), modeCap.c_str(),
                   FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str(),
                   FormatVirtualKeyName(cfg.hotkeyDrawerPeek).c_str());
     const ImVec2 ts = fSmall->CalcTextSizeA(sz, 620.0f * s, 0.0f, buf);

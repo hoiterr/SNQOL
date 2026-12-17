@@ -87,6 +87,7 @@ MOD_SRCS=(
     src/logistics/tracked_solver.cpp
     src/logistics/opportunities.cpp
     src/logistics/route_optimizer.cpp
+    src/logistics/campaign_planner.cpp
     src/ui_theme.cpp
     src/board_nav.cpp
     src/gamepad_input.cpp

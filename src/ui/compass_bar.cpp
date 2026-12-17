@@ -727,8 +727,8 @@ float DrawCompassAlertStrips(ImDrawList* dl, float y, const GameState& gs, const
         }
         if (advisories->bridgeFirst.active && !advisories->bridgeFirst.headline.empty()) {
             std::string bmsg = advisories->bridgeFirst.headline;
-            if (advisories->bridgeFirst.questUnblocked) {
-                bmsg += " · Alt+" + FormatVirtualKeyName(cfg.hotkeyBundleBridge);
+            if (advisories->bridgeFirst.questUnblocked && cfg.hotkeyBundleBridge > 0) {
+                bmsg += " · " + FormatAltChordName(cfg.hotkeyBundleBridge);
             }
             const float bAng =
                 gs.valid ? RelativeBearingRad(gs, cfg,

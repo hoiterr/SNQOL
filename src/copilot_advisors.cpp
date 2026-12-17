@@ -1134,21 +1134,27 @@ RecoveryAdvice EvaluateRecoveryAdvice(
     }
     auto resolveVehicle = [&](const WorldVehicleEntry& raw) -> WorldVehicleEntry {
         WorldVehicleEntry v = raw;
-        if (!v.task.empty()) {
-            if (const auto it = livePosLower.find(LowerAscii(v.task)); it != livePosLower.end()) {
+        auto applyLiveLevel = [&](const std::string& key) {
+            if (key.empty()) return;
+            if (const auto lit = save.liveObjectiveTruckLevels.find(key);
+                lit != save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
+                v.levelId = lit->second;
+            }
+        };
+        applyLiveLevel(v.task);
+        if (v.task.empty() || v.levelId.empty()) applyLiveLevel(v.id);
+        auto applyLivePos = [&](const std::string& key) -> bool {
+            if (key.empty()) return false;
+            if (!v.levelId.empty() && v.levelId != level.id) return false;
+            if (const auto it = livePosLower.find(LowerAscii(key)); it != livePosLower.end()) {
                 v.x = it->second.x;
                 v.z = it->second.z;
                 v.levelId = level.id;
-                return v;
+                return true;
             }
-        }
-        if (!v.id.empty()) {
-            if (const auto it = livePosLower.find(LowerAscii(v.id)); it != livePosLower.end()) {
-                v.x = it->second.x;
-                v.z = it->second.z;
-                v.levelId = level.id;
-            }
-        }
+            return false;
+        };
+        if (!applyLivePos(v.task)) applyLivePos(v.id);
         return v;
     };
 

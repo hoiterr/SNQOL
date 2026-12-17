@@ -417,8 +417,12 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
 
     fields.push_back(MakeIntField<&Config::routeSlotBudget>(
         "RouteSlotBudget", {}, C::LogisticsRouting, "Default Cargo Slot Budget",
-        "Target cargo bed + trailer slots for route bundling (0 = Unlimited).",
+        "Fixed cargo bed + trailer slots for route bundling when RouteSlotBudgetManual=1 (0 = Unlimited).",
         0, 16, 1, F::Slots));
+
+    fields.push_back(MakeBoolField<&Config::routeSlotBudgetManual>(
+        "RouteSlotBudgetManual", {}, C::LogisticsRouting, "Manual Slot Budget Override",
+        "Use the fixed RouteSlotBudget value instead of auto-adopting live rig capacity."));
 
     fields.push_back(MakeEnumField<&Config::routeMode>(
         "RouteMode", {}, C::LogisticsRouting, "Routing Optimization Mode",
@@ -857,6 +861,10 @@ std::string HasSteamKeyConflict(int vk, const Config* cfg, std::string_view excl
                                 bool isAltChord) {
     if (vk <= 0) return {};
     const bool steamConflict = (vk == 0x7B && !isAltChord);  // VK_F12 (Steam screenshot default)
+    // Fixed Alt+ route chords handled by overlay.cpp cannot be rebound as Alt hotkeys.
+    const bool reservedAlt =
+        isAltChord && ((vk >= '1' && vk <= '4') || vk == 'A' || vk == 'L' || vk == 'O' ||
+                       vk == 'S' || vk == 'N' || vk == 'R' || vk == 'C');
     bool duplicateConflict = false;
     if (cfg) {
         for (const auto& f : GetConfigFields()) {
@@ -872,6 +880,7 @@ std::string HasSteamKeyConflict(int vk, const Config* cfg, std::string_view excl
     if (steamConflict && duplicateConflict) return "Steam + duplicate";
     if (steamConflict) return "Steam conflict";
     if (duplicateConflict) return "Duplicate key";
+    if (reservedAlt) return "Reserved Alt route";
     return {};
 }
 

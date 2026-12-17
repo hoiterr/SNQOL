@@ -253,15 +253,37 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     //   3. Tracked mission resolution + rig capacity/budget accounting
     //   4. Route corridor, open jobs, proximity alerts, demand manifest & quick wins
     //   5. Precedence-constrained multi-stop route optimization & after-drop preview
+    auto nowMs = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    const double tStart = nowMs();
     BuildSupplyAndRegionIndex(ctx);
+    const double tSupply = nowMs();
     BuildOnboardLedger(ctx);
     SolveTrackedMission(ctx);
     ComputeRigCapacityAndBudget(ctx);
+    const double tTracked = nowMs();
+    BuildCampaignHorizon(ctx);
+    const double tCampaign = nowMs();
     EvaluateOpportunities(ctx);
+    const double tOpportunities = nowMs();
     OptimizeRoutePlan(ctx);
+    const double tRoute = nowMs();
     BuildAfterDropPreview(ctx);
+    const double tAfterDrop = nowMs();
 
     out.progression = BuildMapProgression(level, gs, save, strings, siblings, worldVehicles);
+    const double tEnd = nowMs();
+    out.timings.supplyMs = tSupply - tStart;
+    out.timings.onboardTrackedMs = tTracked - tSupply;
+    out.timings.campaignMs = tCampaign - tTracked;
+    out.timings.opportunitiesMs = tOpportunities - tCampaign;
+    out.timings.routeMs = tRoute - tOpportunities;
+    out.timings.afterDropMs = tAfterDrop - tRoute;
+    out.timings.progressionMs = tEnd - tAfterDrop;
+    out.timings.totalMs = tEnd - tStart;
     return out;
 }
 
@@ -477,39 +499,22 @@ MapLogistics BuildMinimalLogistics(const LevelInfo* level, const SaveState& save
         logi.tracked.fallbackSummary = save.trackedProgress;
     }
     if (save.cargoTelemetryValid) {
-        auto isMinimalYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
-            if (!level || !level->loaded) return false;
-            if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
-            if (cc.minDistMeters <= 6.5f) return false;
-            if (gs && gs->valid && gs->speedKmh > 3.5f) return false;
-            for (const Zone& z : level->zones) {
-                bool supplies = false;
-                for (const ZoneCargo& ld : z.loads) {
-                    if (ld.cargo == cid && ld.count != 0) {
-                        supplies = true;
-                        break;
-                    }
-                }
-                if (!supplies) continue;
-                if (!gs || !gs->valid ||
-                    Dist2D(z.x - gs->position.x, z.z - gs->position.z) <= 35.0f) {
-                    return true;
-                }
-            }
-            return false;
-        };
+        (void)level;
+        (void)gs;
         std::vector<std::pair<std::string, CarriedCargo>> filtered;
         filtered.reserve(save.carriedCargos.size());
         int totalUnits = 0;
         bool droppedAny = false;
         for (const auto& [cid, cc] : save.carriedCargos) {
             if (cc.total() <= 0) continue;
-            if (isMinimalYardStock(cid, cc)) {
+            const CarriedCargo eff = SanitizeOnboardCarriedCargo(cc);
+            if (eff.total() <= 0) {
                 droppedAny = true;
                 continue;
             }
-            totalUnits += cc.total();
-            filtered.emplace_back(cid, cc);
+            if (eff.total() != cc.total()) droppedAny = true;
+            totalUnits += eff.total();
+            filtered.emplace_back(cid, eff);
         }
         if (!filtered.empty()) {
             logi.onboardHold = true;

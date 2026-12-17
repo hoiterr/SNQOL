@@ -514,8 +514,243 @@ struct RoutePlannerState {
     uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations
 };
 
+// ---------------------------------------------------------------------------
+// Campaign Horizon Plan: full future-aware forecast and mode-specific itinerary
+// across the current map and its connected region siblings.
+// ---------------------------------------------------------------------------
+enum class HorizonNeedPhase : uint8_t {
+    Now = 0,        // active/open current-stage work deliverable now
+    NextStage = 1,  // immediate next stage of an active/open quest
+    FutureStage = 2,// later stage of an unlocked/active/open quest
+    Locked = 3,     // quest gated by unfinished prerequisites
+};
+
+struct HorizonCargoNeed {
+    std::string questId;
+    std::string questTitle;
+    std::string questKind;
+    std::string mapId;
+    std::string mapName;
+    std::string zoneId;
+    std::string zoneName;
+    std::string cargoId;
+    std::string cargoName;
+    int stageIndex = 0;
+    int stageCount = 0;
+    HorizonNeedPhase phase = HorizonNeedPhase::Now;
+    int completedUnits = 0;
+    int totalUnits = 0;
+    int remainingUnits = 0;
+    int slotsPerUnit = 1;
+    int remainingSlots = 0;
+    bool isLog = false;
+    bool tracked = false;
+    bool activeQuest = false;
+    bool currentStage = false;
+    bool needsAccept = false;
+    bool needsGiver = false;
+    bool sourceAvailableHere = false;
+    bool sourceAvailableRegion = false;
+    bool sourceLocked = false;
+    bool needsCraft = false;
+    std::string sourceUnlockQuestId;
+    std::string sourceUnlockTitle;
+    std::string craftZoneId;
+    std::vector<ZoneCargo> craftInputs;
+    int craftOutCount = 1;
+    int actionId = 0;
+    int mapHops = 0;
+};
+
+struct HorizonQuestForecast {
+    std::string questId;
+    std::string title;
+    std::string kind;
+    std::string infraTag;
+    std::string employer;
+    std::string region;
+    MissionLifecycle lifecycle = MissionLifecycle::Locked;
+    std::string giverZoneId;
+    std::string giverZoneName;
+    std::vector<std::string> mapIds;
+    int stageIndex = 0;
+    int stageCount = 0;
+    int remainingStages = 0;
+    int remainingCargoUnits = 0;
+    int remainingSlots = 0;
+    int remainingLogUnits = 0;
+    bool tracked = false;
+    bool active = false;
+    bool locked = false;
+    bool needsAccept = false;
+    bool needsGiver = false;
+    bool blocksTracked = false;
+    bool unlocksTrackedCargo = false;
+    bool unlocksGateway = false;
+    bool unlocksTrailer = false;
+    bool unlocksGarage = false;
+    int dependencyDepth = 0;
+    int priorityScore = 0;
+    std::vector<std::string> missingBlockers;
+    std::vector<HorizonCargoNeed> cargoNeeds;
+};
+
+struct HorizonMapForecast {
+    std::string mapId;
+    std::string mapName;
+    bool isCurrent = false;
+    bool reachable = false;
+    int hops = 0;
+    std::vector<std::string> gatewayZonePath;
+    std::vector<std::string> gatewayMapPath;
+    std::vector<std::string> lockedGatewayQuestIds;
+    int cargoUnitsNow = 0;
+    int cargoUnitsFuture = 0;
+    int cargoUnitsLocked = 0;
+    int cargoSlotsNow = 0;
+    int cargoSlotsFuture = 0;
+    int logUnitsNow = 0;
+    int logUnitsFuture = 0;
+    int openQuests = 0;
+    int futureQuests = 0;
+    int lockedQuests = 0;
+    bool hasTrailerStore = false;
+    std::string trailerStoreZoneId;
+    std::string trailerStoreName;
+    float trailerStoreX = 0.0f;
+    float trailerStoreZ = 0.0f;
+    std::string trailerStoreLockedByQuestId;
+    bool hasGarage = false;
+    bool hasFuel = false;
+};
+
+struct HorizonTripItem {
+    std::string cargoId;
+    std::string cargoName;
+    int count = 0;
+    int slotsPerUnit = 1;
+    int slots = 0;
+    bool isLog = false;
+    HorizonNeedPhase phase = HorizonNeedPhase::Now;
+    bool preStage = false;
+    bool locked = false;
+    bool tracked = false;
+    bool needsAccept = false;
+    bool needsGiver = false;
+    bool isCraftInput = false;
+    std::string craftTargetZoneId;
+    std::string questId;
+    std::string questTitle;
+    std::string dropoffMapId;
+    std::string dropoffZoneId;
+    std::string dropoffZoneName;
+    int stageIndex = 0;
+    std::string note;
+};
+
+struct HorizonTripStop {
+    RouteStopKind kind = RouteStopKind::Pickup;
+    std::string mapId;
+    std::string zoneId;
+    std::string zoneName;
+    float x = 0.0f;
+    float z = 0.0f;
+    bool isGateway = false;
+    bool isCraft = false;
+    bool needsTrailer = false;
+    std::vector<HorizonTripItem> items;
+    std::string reason;
+};
+
+struct HorizonTrip {
+    int index = 0;
+    std::string hubZoneId;
+    std::string hubZoneName;
+    std::string pickupMapId;
+    std::string pickupMapName;
+    float pickupX = 0.0f;
+    float pickupZ = 0.0f;
+    int capacitySlots = 0;
+    int loadSlots = 0;
+    int loadUnits = 0;
+    int preStageUnits = 0;
+    int lockedUnits = 0;
+    bool hasLogs = false;
+    bool needsTrailer = false;
+    bool overCapacity = false;
+    std::string trailerName;
+    bool hasTrailerPos = false;
+    float trailerX = 0.0f;
+    float trailerZ = 0.0f;
+    float trailerDist = 0.0f;
+    std::string targetMapId;
+    std::vector<std::string> gatewayPath;
+    std::vector<HorizonTripItem> load;
+    std::vector<HorizonTripStop> stops;
+    float estimatedMeters = 0.0f;
+    std::string summary;
+};
+
+struct HorizonUnlockStep {
+    std::string questId;
+    std::string questTitle;
+    std::string reason;
+    std::string cargoId;
+    std::string forQuestId;
+    int depth = 0;
+    bool trackedNeed = false;
+    bool openNow = false;
+};
+
+struct CampaignHorizonPlan {
+    bool valid = false;
+    RouteMode mode = RouteMode::Mission;
+    int haulScope = 0;
+    std::string currentMapId;
+    std::string currentMapName;
+    int capacitySlots = 0;
+    int freeSlots = 0;
+    bool capacityKnown = false;
+    std::vector<HorizonMapForecast> maps;
+    std::vector<HorizonQuestForecast> quests;
+    std::vector<HorizonTrip> trips;
+    std::vector<HorizonUnlockStep> unlockSteps;
+    std::vector<BulkHubOption> hubOptions;
+    int totalRemainingCargoUnits = 0;
+    int totalRemainingSlots = 0;
+    int totalRemainingLogUnits = 0;
+    int totalNowUnits = 0;
+    int totalFutureUnits = 0;
+    int totalLockedUnits = 0;
+    bool needsTrailer = false;
+    std::string trailerReason;
+    std::string trailerMapId;
+    std::string trailerZoneId;
+    std::string trailerName;
+    float trailerX = 0.0f;
+    float trailerZ = 0.0f;
+    float trailerDist = 0.0f;
+    std::string summary;
+};
+
+// Per-build phase timings (milliseconds) for profiling and budget tests.
+struct LogisticsBuildTimings {
+    double totalMs = 0.0;
+    double supplyMs = 0.0;
+    double onboardTrackedMs = 0.0;
+    double campaignMs = 0.0;
+    double campaignForecastMs = 0.0;
+    double campaignPlanMs = 0.0;
+    double opportunitiesMs = 0.0;
+    double routeMs = 0.0;
+    double afterDropMs = 0.0;
+    double progressionMs = 0.0;
+};
+
 struct MapLogistics {
     TrackedJobSummary tracked;
+    CampaignHorizonPlan campaign;
+    LogisticsBuildTimings timings;
     WarehouseAlert warehouseAlert;
     GatewayAlert gatewayAlert;
     RoutePlan route;

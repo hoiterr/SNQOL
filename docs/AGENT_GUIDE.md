@@ -15,6 +15,7 @@ offset and field the mod reads.
 |---|---|---|
 | `src/game.cpp` | Process memory readers (SSL VM, cargo, vehicle, save/objectives) | **Yes** for live verification; logic can be reviewed statically |
 | `src/logistics.cpp/.h` | Pure route/load/cargo planning (no Win32) | No — covered by `tools/snapshot.cpp` |
+| `src/logistics/*.cpp` | Supply index, onboard ledger, tracked solver, opportunities, route optimizer, campaign horizon planner | No — covered by `snapshot` + `test_horizon` |
 | `src/progression.cpp/.h` | Mission graph, unlock inference, world vehicles | No — covered by snapshot + horizon tests |
 | `src/road_graph.cpp/.h` | `.rnav` road grid, A* routing, LRU cache | No — covered by horizon test |
 | `src/ui.cpp`, `src/overlay.cpp` | ImGui HUD, hotkeys, rendering | No — snapshot renders the real HUD offscreen |
@@ -31,21 +32,21 @@ write game memory.
 
 ## 2. Build and test
 
-Host tests (Linux clang, no game):
+Host tests (Linux clang, no game): build everything through CMake/CTest so the split
+`src/logistics/*.cpp` translation units stay linked correctly.
 
 ```bash
-clang++ -std=c++20 -O1 -Ithird_party -Ithird_party/imgui -Isrc \
-  tools/snapshot.cpp src/text.cpp src/logistics.cpp src/road_graph.cpp src/progression.cpp \
-  src/ui.cpp third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp \
-  third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp -o /tmp/snapshot
-/tmp/snapshot /tmp/sr/snapshots        # expect 23 PASS, 0 FAIL
-
-clang++ -std=c++20 -O1 -Ithird_party -Ithird_party/imgui -Isrc \
-  tools/test_horizon.cpp src/text.cpp src/logistics.cpp src/road_graph.cpp src/progression.cpp \
-  src/ui.cpp third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp \
-  third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp -o /tmp/test_horizon
-/tmp/test_horizon                      # expect 7 PASS, 0 FAIL
+cmake -S . -B /tmp/vxnqr-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build /tmp/vxnqr-cmake --parallel
+ctest --test-dir /tmp/vxnqr-cmake --output-on-failure   # expect 8/8 suites passing
 ```
+
+Test binaries: `snapshot`, `test_horizon`, `test_safety`, `test_ui_theme`,
+`test_config_keyboard`, `test_game_resolvers`, `test_copilot_advisors`, `test_invariants`.
+`test_horizon` writes verification PNGs under `/tmp` and expects the repo root as cwd
+(CTest sets this). `test_invariants` runs HUD session decisions, real 4-map region
+determinism/invariant checks, and logistics phase timing budgets.
 
 Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-mingw` or
 `tools/toolchain`):
@@ -54,6 +55,9 @@ Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-min
 ./build.sh        # -> dist/VXNQRQoL.asi + dist/dinput8.dll
 ./install.sh      # copies into the local Steam install; not needed by other agents
 ```
+
+Existing `VXNQRQoL.ini` files are preserved by `install.sh`; it migrates only the legacy
+default `HotkeyCycleRouteMode=77` (Alt+M) to `75` (Alt+K) and keeps a backup.
 
 `dist/` binaries are committed. Rebuild and re-commit them with source changes that affect
 the ASI, so the repo is runnable without a toolchain.

@@ -263,6 +263,11 @@ inline std::string FormatVirtualKeyName(int vk) {
     return std::string(buf);
 }
 
+inline std::string FormatAltChordName(int vk) {
+    if (vk <= 0) return "UNBOUND";
+    return "ALT+" + FormatVirtualKeyName(vk);
+}
+
 // Smooth entrance slide + exit fade envelope + progress hairline for HUD confirmation toasts.
 struct ToastVisual {
     float alpha = 0.0f;
@@ -1072,19 +1077,18 @@ struct CargoLossDetector {
     static constexpr float kWorldCrateMatchRadius = 145.0f;
     static constexpr float kAutoDismissDistMeters = 260.0f;
     static constexpr float kAutoDismissAgeSec = 90.0f;
-    static constexpr float kLooseCarryQualifySec = 4.0f;
-    static constexpr float kLooseCloseLoadMeters = 6.5f;
-    static constexpr float kLooseCloseLoadMaxKmh = 12.0f;
 
     bool primed = false;
     int lastSlot = -2;
     std::string lastLevelId;
+    uintptr_t lastVehicle = 0;
+    std::string lastTruckId;
+    std::string lastTrailerName;
+    bool lastTrailerAttached = false;
     bool hasLastPos = false;
     Vec3 lastPos{};
-    std::unordered_map<std::string, int> lastCarriedTotals;  // cargoId -> qualified packed + loose
+    std::unordered_map<std::string, int> lastCarriedTotals;  // cargoId -> authoritative packed units
     std::unordered_map<std::string, int> curCarriedScratch;  // reused across frames (0 malloc)
-    std::unordered_map<std::string, float> looseDwellSec;    // continuous time loose crate stayed near truck
-    std::unordered_map<std::string, bool> looseQualified;    // true once loose crate proved to be riding on rig
     int lastTotalDeliveredCur = 0;
     DroppedCargoAlert alert;
 
@@ -1100,51 +1104,16 @@ struct CargoLossDetector {
         return sum;
     }
 
-    void FillQualifiedCarriedSnapshot(const SaveState& save, float speedKmh, float dtSec,
-                                      std::unordered_map<std::string, int>& out) {
+    // Loss alerts use authoritative HUD packed-slot counts only. Loose/unpacked logs on a
+    // non-logging trailer (strapped cargo, 3 trunks per load) enter/leave proximity envelopes as
+    // the rig moves, articulates or switches active vehicles; treating those bookkeeping changes
+    // as "dropped" produces false CARGO DROPPED alerts while the logs are still on the trailer.
+    static void FillPackedCarriedSnapshot(const SaveState& save,
+                                          std::unordered_map<std::string, int>& out) {
         out.clear();
-        const float spd = std::isfinite(speedKmh) ? std::max(0.0f, speedKmh) : 0.0f;
         for (const auto& [cid, cc] : save.carriedCargos) {
             const int packed = std::max(0, cc.packedCount);
-            const int loose = std::max(0, cc.looseCount);
-            int qualifiedLoose = 0;
-            if (loose > 0) {
-                float& dwell = looseDwellSec[cid];
-                dwell += dtSec;
-                bool& qual = looseQualified[cid];
-                // Loose cargo is proven to be riding on the truck if:
-                //  - We already have packed cargo of this type (or previously qualified it), OR
-                //  - It is right on/next to the bed (<= 6.5m) while slow/loading (< 12 km/h), OR
-                //  - It stayed continuously within detection radius for >= 4.0s (not a roadside pass-by).
-                if (packed > 0 ||
-                    (cc.minDistMeters <= kLooseCloseLoadMeters && spd < kLooseCloseLoadMaxKmh) ||
-                    dwell >= kLooseCarryQualifySec) {
-                    qual = true;
-                }
-                if (qual) qualifiedLoose = loose;
-            } else {
-                looseDwellSec.erase(cid);
-                if (packed == 0) {
-                    looseQualified.erase(cid);
-                } else {
-                    // Packed cargo stays qualified if it unpacks/tips off the bed on the next tick.
-                    looseQualified[cid] = true;
-                }
-            }
-            const int tot = packed + qualifiedLoose;
-            if (tot > 0) out[cid] = tot;
-        }
-        // Prune dwell entries for cargos no longer present near the truck.
-        for (auto it = looseDwellSec.begin(); it != looseDwellSec.end();) {
-            const auto cit = save.carriedCargos.find(it->first);
-            if (cit == save.carriedCargos.end() || cit->second.looseCount <= 0) {
-                if (cit == save.carriedCargos.end() || cit->second.packedCount <= 0) {
-                    looseQualified.erase(it->first);
-                }
-                it = looseDwellSec.erase(it);
-            } else {
-                ++it;
-            }
+            if (packed > 0) out[cid] = packed;
         }
     }
 
@@ -1177,18 +1146,40 @@ struct CargoLossDetector {
             primed = true;
             lastLevelId = curLevelId;
             lastSlot = save.slotIndex;
+            lastVehicle = gs.vehicle;
+            lastTruckId = gs.truckId;
+            lastTrailerName = save.attachedTrailerName;
+            lastTrailerAttached = save.trailerAttached;
             lastPos = gs.position;
             hasLastPos = true;
-            looseDwellSec.clear();
-            looseQualified.clear();
-            FillQualifiedCarriedSnapshot(save, gs.speedKmh, safeDt, curCarriedScratch);
+            FillPackedCarriedSnapshot(save, curCarriedScratch);
             lastCarriedTotals = curCarriedScratch;
             lastTotalDeliveredCur = curDelivered;
             alert = DroppedCargoAlert{};
             return;
         }
 
-        FillQualifiedCarriedSnapshot(save, gs.speedKmh, safeDt, curCarriedScratch);
+        // Switching the active vehicle or hitch state changes which HUD slots are visible.
+        // Never treat that UI transition as spilled cargo; re-prime cleanly instead.
+        const bool rigChanged =
+            gs.vehicle != lastVehicle || gs.truckId != lastTruckId ||
+            save.trailerAttached != lastTrailerAttached ||
+            save.attachedTrailerName != lastTrailerName;
+        if (rigChanged) {
+            lastVehicle = gs.vehicle;
+            lastTruckId = gs.truckId;
+            lastTrailerName = save.attachedTrailerName;
+            lastTrailerAttached = save.trailerAttached;
+            lastPos = gs.position;
+            hasLastPos = true;
+            FillPackedCarriedSnapshot(save, curCarriedScratch);
+            lastCarriedTotals = curCarriedScratch;
+            lastTotalDeliveredCur = curDelivered;
+            alert = DroppedCargoAlert{};
+            return;
+        }
+
+        FillPackedCarriedSnapshot(save, curCarriedScratch);
 
         const float jumpDist =
             hasLastPos ? std::hypot(gs.position.x - lastPos.x, gs.position.z - lastPos.z) : 0.0f;
@@ -1197,8 +1188,6 @@ struct CargoLossDetector {
 
         if (teleported) {
             alert = DroppedCargoAlert{};
-            looseDwellSec.clear();
-            looseQualified.clear();
         } else if (!nearDropoffZone && !deliveredIncreased) {
             std::string lostId;
             int lostDelta = 0;
@@ -1391,6 +1380,7 @@ struct HudRuntimeState {
     struct DrawerState {
         std::string tier2Level;
         bool stoppedOpen = false;
+        bool manualPeek = false;  // opened via Home/gamepad; stays open at speed until closed
         float belowThreshSec = 0.0f;
         float drawerAnim = 0.0f;
         float drawerOpenSec = 0.0f;

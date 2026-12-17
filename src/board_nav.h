@@ -88,6 +88,42 @@ struct BoardActionResult {
 // and standalone modifier keys like Shift/Ctrl/Alt/Win).
 bool IsBindableHotkeyVk(int vk) noexcept;
 
+// Edge detector for the Settings hotkey-capture modal. The first Poll snapshots all keys that
+// are already held and returns 0, so entering capture with Enter (or any key held while opening
+// the board) never binds that held key immediately. The key must be released and pressed again.
+struct HotkeyCaptureEdgeDetector {
+    bool prevDown[256]{};
+    bool primed = false;
+
+    void Reset() noexcept {
+        for (int i = 0; i < 256; ++i) prevDown[i] = false;
+        primed = false;
+    }
+
+    void Prime(const bool* downNow) noexcept {
+        for (int i = 0; i < 256; ++i) prevDown[i] = downNow ? downNow[i] : false;
+        primed = true;
+    }
+
+    int Poll(const bool* downNow) noexcept {
+        if (downNow == nullptr) return 0;
+        if (!primed) {
+            Prime(downNow);
+            return 0;
+        }
+        int captured = 0;
+        for (int vk = 0; vk < 256; ++vk) {
+            const bool down = downNow[vk];
+            const bool edge = down && !prevDown[vk];
+            prevDown[vk] = down;
+            if (captured == 0 && vk >= 0x08 && vk <= 0xDF && edge && IsBindableHotkeyVk(vk)) {
+                captured = vk;
+            }
+        }
+        return captured;
+    }
+};
+
 // Returns the currently focused ConfigFieldDesc in the Settings tab (or nullptr if invalid).
 const ConfigFieldDesc* GetSelectedSettingsField(const BoardNavState& nav);
 
@@ -141,7 +177,9 @@ inline bool ShouldSwallowBoardKey(bool isKeyDown, int vk, bool boardOpen, int bo
             return true;
         }
     } else if (boardTab == kBoardTabMissions) {
-        if (vk == 'F' || vk == 0x08 /*BACK*/) {
+        if (vk == 'F' || vk == 0x08 /*BACK*/ || vk == 0x0D /*RETURN*/ || vk == 0x20 /*SPACE*/ ||
+            vk == 0x25 /*LEFT*/ || vk == 0x26 /*UP*/ || vk == 0x27 /*RIGHT*/ ||
+            vk == 0x28 /*DOWN*/) {
             return true;
         }
     }
@@ -159,7 +197,7 @@ inline bool ShouldSwallowBoardChar(uint32_t ch, bool boardOpen, int boardTab, bo
     } else if (boardTab == kBoardTabSettings) {
         if (ch == 0x0D || ch == 0x08 || (ch >= '1' && ch <= '6')) return true;
     } else if (boardTab == kBoardTabMissions) {
-        if (ch == 'f' || ch == 'F' || ch == 0x08) return true;
+        if (ch == 'f' || ch == 'F' || ch == 0x08 || ch == 0x0D || ch == ' ') return true;
     }
     return false;
 }

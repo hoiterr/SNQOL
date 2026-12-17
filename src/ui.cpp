@@ -154,6 +154,7 @@ void UpdateStoppedDrawerState(HudRuntimeState::DrawerState& dw, const GameState&
     if (!haveLevel || level->id != dw.tier2Level) {
         dw.tier2Level = haveLevel ? level->id : std::string{};
         dw.stoppedOpen = false;
+        dw.manualPeek = false;
         dw.belowThreshSec = 0.0f;
         dw.drawerAnim = 0.0f;
         dw.drawerOpenSec = 0.0f;
@@ -161,7 +162,14 @@ void UpdateStoppedDrawerState(HudRuntimeState::DrawerState& dw, const GameState&
     }
 
     const int mode = std::clamp(cfg.drawerTriggerMode, 0, 2);
-    if (mode == 2) {
+    if (dw.manualPeek) {
+        // Explicit Home/gamepad peek stays open at any speed until closed or invalidated.
+        dw.belowThreshSec = 0.0f;
+        if (!gs.valid || logi.route.locked) {
+            dw.stoppedOpen = false;
+            dw.manualPeek = false;
+        }
+    } else if (mode == 2) {
         // Manual Peek only: never auto-open; preserve hotkey-toggled stoppedOpen while valid.
         dw.belowThreshSec = 0.0f;
         if (!gs.valid || logi.route.locked) {
@@ -196,7 +204,8 @@ void UpdateStoppedDrawerState(HudRuntimeState::DrawerState& dw, const GameState&
         }
     }
 
-    const bool craneSuppressed = (mode == 0 && gs.truckStateKnown && gs.isCraneMode);
+    const bool craneSuppressed =
+        (mode == 0 && !dw.manualPeek && gs.truckStateKnown && gs.isCraneMode);
     const bool tier2Open = showNearby && haveLevel && gs.valid && !logi.route.locked &&
                            dw.stoppedOpen && !cfg.showLogisticsBoard && !craneSuppressed;
     const float targetAnim = tier2Open ? 1.0f : 0.0f;
@@ -278,7 +287,8 @@ void DrawOverlay(const OverlayFrame& frame) {
     // Context-aware auto-hide in SnowRunner Map / Pause / Garage / Loading / Photo Mode / HUD-off screens.
     const bool autoHiddenByGameUi = ShouldAutoHideHud(cfg, gs);
     if (autoHiddenByGameUi && !cfg.showLogisticsBoard) {
-        if (feedback) feedback->maxBoardPage = 0;
+        if (feedback) *feedback = OverlayFeedback{};
+        state.cargoLoss.Reset();
         state.board.wasOpen = false;
         state.board.openSpring.Snap(0.0f);
         const bool allowFeedbackUi = !gs.inPhotoMode && !gs.inLoadingScreen && gs.hudVisibleInGame;
@@ -291,6 +301,10 @@ void DrawOverlay(const OverlayFrame& frame) {
     }
 
     if (!showMinimap && !showStatus && !showQuest && !showNearby && !cfg.showLogisticsBoard) {
+        if (feedback) *feedback = OverlayFeedback{};
+        state.cargoLoss.Reset();
+        state.board.wasOpen = false;
+        state.board.openSpring.Snap(0.0f);
         UpdateOrDrawToastOnly(dl, toast, cfg, fonts, effBlur, hudAtlasTex, ctx, state, dt, true);
         return;
     }
