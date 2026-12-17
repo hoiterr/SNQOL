@@ -482,6 +482,9 @@ int main() {
         gsPedro.levelId = "level_us_02_04_new";
         gsPedro.position = Vec3{zStart->x, 0.0f, zStart->z};
 
+        // Real terrain layers from the level pak rasters must be present on this grid.
+        assert(pGrid.HasTerrainLayers());
+
         RouteHazardSummary hz = AnalyzeRouteHazards(pedro, gsPedro, pedroPlan);
         std::cout << "[INFO] Pedro Bay hazards: valid=" << hz.valid
                   << " count=" << hz.hazards.size()
@@ -499,21 +502,56 @@ int main() {
                       << " sev=" << h.severity << " pos=(" << h.x << "," << h.z << ")\n";
         }
 
+        // Winter map (snow present): the road itself is extrudable ground -> must NOT be
+        // reported as DeepMud from the extrude layer (only real deep water/snow/slope).
         assert(hz.valid);
-        assert(!hz.hazards.empty());
         assert(hz.hazards.size() <= 6);
-        assert(hz.nearestHazardMeters >= 0.0f);
-        assert(std::fabs(hz.nearestHazardMeters - hz.hazards.front().distAlongRouteMeters) < 0.01f);
-        assert(!hz.prepTag.empty() && hz.prepTag != "CLEAN ROAD");
-        assert(!hz.adviceBadge.empty());
-        assert(hz.worstCost >= 2.35f);
+        assert(!hz.hasMud);
+        if (hz.hazards.empty()) {
+            assert(hz.prepTag == "CLEAN ROAD");
+            assert(hz.nearestHazardMeters < 0.0f);
+        } else {
+            assert(hz.nearestHazardMeters >= 0.0f);
+            assert(std::fabs(hz.nearestHazardMeters - hz.hazards.front().distAlongRouteMeters) <
+                   0.01f);
+            assert(hz.prepTag != "CLEAN ROAD" && !hz.adviceBadge.empty());
+        }
         for (size_t i = 0; i < hz.hazards.size(); ++i) {
+            assert(hz.hazards[i].kind != HazardKind::DeepMud);  // winter map: no extrude mud
             assert(hz.hazards[i].severity > 0.0f && hz.hazards[i].severity <= 1.0f);
             assert(hz.hazards[i].spanMeters >= 8.0f);
             if (i > 0) {
                 assert(hz.hazards[i].distAlongRouteMeters >=
                        hz.hazards[i - 1].distAlongRouteMeters);
             }
+        }
+
+        // Real DeepWater: a polyline crossing a cell with real water depth > 1.6 m
+        // (water_height_map - height_map) must report a DeepWater hazard and the WATER badge.
+        {
+            const float halfX = pGrid.mapX() * 0.5f;
+            const float halfZ = pGrid.mapZ() * 0.5f;
+            bool foundDeep = false;
+            float dwx = 0.0f, dwz = 0.0f;
+            for (int iz = 10; iz < pGrid.gridH() - 10 && !foundDeep; iz += 2) {
+                for (int ix = 20; ix < pGrid.gridW() - 20 && !foundDeep; ix += 2) {
+                    const float wx = (static_cast<float>(ix) + 0.5f) * pGrid.cellMeters() - halfX;
+                    const float wz = (static_cast<float>(iz) + 0.5f) * pGrid.cellMeters() - halfZ;
+                    if (pGrid.SampleWaterClassAt(wx, wz) == 2 &&
+                        pGrid.SampleWaterClassAt(wx + 8.0f, wz) == 2 &&
+                        pGrid.SampleWaterClassAt(wx + 16.0f, wz) == 2) {
+                        dwx = wx;
+                        dwz = wz;
+                        foundDeep = true;
+                    }
+                }
+            }
+            assert(foundDeep);
+            RouteHazardSummary wzHz = AnalyzeRouteHazards(
+                {Vec2{dwx, dwz}, Vec2{dwx + 16.0f, dwz}}, dwx, dwz, true, pGrid, 0ULL, 0ULL, true);
+            assert(wzHz.valid && wzHz.hasWater && !wzHz.hazards.empty());
+            assert(wzHz.hazards.front().kind == HazardKind::DeepWater);
+            assert(wzHz.adviceBadge == "WATER / SNORKEL");
         }
 
         // Verify trimming ahead of player: moving forward along leg1 reduces distance to hazards
@@ -585,6 +623,38 @@ int main() {
             assert(!ilHz.hasSnow);
             std::cout << "[INFO] Island Lake cross-swamp hazards: count=" << ilHz.hazards.size()
                       << " prepTag=\"" << ilHz.prepTag << "\" badge=\"" << ilHz.adviceBadge << "\"\n";
+        }
+
+        // Real summer-map mud: a straight line through a real deep-mud field (extrude_map 255)
+        // on Black River must report DeepMud with the MUD / WINCH badge.
+        {
+            LevelInfo blackRiver;
+            assert(LoadLevelWithRoads(dataDir, "level_us_01_01", blackRiver));
+            const RoadNavGrid& brGrid = *blackRiver.roadGrid;
+            const float halfX = brGrid.mapX() * 0.5f;
+            const float halfZ = brGrid.mapZ() * 0.5f;
+            bool foundMud = false;
+            float mx0 = 0.0f, mz0 = 0.0f;
+            for (int iz = 10; iz < brGrid.gridH() - 10 && !foundMud; iz += 2) {
+                for (int ix = 10; ix < brGrid.gridW() - 12 && !foundMud; ix += 2) {
+                    const float wx = (static_cast<float>(ix) + 0.5f) * brGrid.cellMeters() - halfX;
+                    const float wz = (static_cast<float>(iz) + 0.5f) * brGrid.cellMeters() - halfZ;
+                    if (brGrid.SampleMudClassAt(wx, wz) == 2 &&
+                        brGrid.SampleMudClassAt(wx + 12.0f, wz) == 2 &&
+                        brGrid.SampleMudClassAt(wx + 24.0f, wz) == 2) {
+                        mx0 = wx;
+                        mz0 = wz;
+                        foundMud = true;
+                    }
+                }
+            }
+            assert(foundMud);
+            RouteHazardSummary mudHz = AnalyzeRouteHazards(
+                {Vec2{mx0, mz0}, Vec2{mx0 + 24.0f, mz0}}, mx0, mz0, true, brGrid, 0ULL, 0ULL,
+                false);
+            assert(mudHz.valid && mudHz.hasMud && !mudHz.hazards.empty());
+            assert(mudHz.hazards.front().kind == HazardKind::DeepMud);
+            assert(mudHz.adviceBadge == "MUD / WINCH");
         }
 
         std::cout << "[PASS] Pedro Bay & Island Lake Route Terrain Hazard Scanner\n";

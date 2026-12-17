@@ -125,6 +125,8 @@ int main() {
         RoadNavGrid grid;
         assert(grid.LoadFromFile(p.string()));
         assert(grid.loaded());
+        // v2 real terrain layers (snow/water/mud) must be present on every shipped map.
+        assert(grid.HasTerrainLayers());
         ++rnavCount;
     }
     assert(rnavCount == static_cast<int>(allLevels.size()));

@@ -107,6 +107,25 @@ public:
     float mapZ() const { return mapZ_; }
     const std::vector<RoadBlocker>& blockers() const { return blockers_; }
 
+    // ---- Real terrain-physics layers (rnav v2, from level pak *_map.pct rasters) ----
+    // snow_/water_ store quantized per-cell classes; empty when the map grid is v1 or the
+    // raster is absent. `HasTerrainLayers()` is true only when real data was loaded.
+    bool HasTerrainLayers() const { return hasTerrainLayers_; }
+    // Snow depth class at world (x, z): 0 none, 1 light (<64), 2 medium (<128), 3 deep (>=128).
+    uint8_t SampleSnowClassAt(float wx, float wz) const;
+    // Water class from real (water_height - height) depth: 0 dry, 1 shallow ford (<=1.6 m),
+    // 2 deep water (>1.6 m). Returns 0 when layers are absent.
+    uint8_t SampleWaterClassAt(float wx, float wz) const;
+    // Water depth in metres at world (x, z); 0 when dry or layers absent.
+    float SampleWaterDepthAt(float wx, float wz) const;
+    // Real mud/extrude depth class at world (x, z): 0 none/hard, 1 light, 2 deep mud.
+    // Summer maps: real mud depth (extrude_map). Winter maps: soft-deformable ground mask
+    // (snow-covered material), not beach-mud.
+    uint8_t SampleMudClassAt(float wx, float wz) const;
+    // True when the grid was built from a winter/snow map (snow_map.pct present at build time);
+    // supplied by the caller (IsSnowRegionOrLevel) for hazard interpretation.
+    std::vector<uint8_t>& mutableSnowClassRef() { return snowClass_; }
+
     // Single-pass bitmask of blockers cleared by `finishedQuests` or `extraClearedMask` in O(B log F).
     // Compute once per logistics tick and pass to `MasksFromCleared` / `GetOrComputeWithClearedMask`
     // for O(1) route cache lookups and frame-rate-safe minimap rendering.
@@ -203,6 +222,11 @@ private:
     float minPassableCost_ = 1.0f;
     float cellCostLut_[256]{};
     std::vector<uint8_t> cells_;            // row-major [iz * gridW_ + ix], 0=impassable, >=10 = cost * 10
+    // Real terrain layers (empty for v1 .rnav): quantized classes per cell.
+    bool hasTerrainLayers_ = false;
+    std::vector<uint8_t> snowClass_;        // 0..3
+    std::vector<uint8_t> waterClass_;       // 0..2
+    std::vector<uint8_t> mudClass_;         // 0..2
     std::vector<uint16_t> baseComponentId_; // 4-connected passable terrain component ID (0=impassable)
     std::vector<float> baseCosts_;          // unscaled float terrain cost per cell
     std::vector<float> searchBaseCosts_;    // A* search base costs (off-road >30 scaled 8.0x)

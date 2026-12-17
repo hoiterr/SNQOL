@@ -12,9 +12,9 @@ Output:
   - data/roads/<level>.rnav   compact binary RLE cost grid + roadblock anchors (<35 KB/map)
   - data/roads/trucks.json    world vehicles & free fuel/cargo trailers across all 66 maps
 
-Binary .rnav v1 layout (little-endian):
+Binary .rnav layout (little-endian). v1 is the prefix of v2:
   char     magic[4]       = "RNAV"
-  uint32   version        = 1
+  uint32   version        = 2  (v1 loaders still parse the prefix)
   uint16   gridW, gridH
   float32  cellMeters, mapX, mapZ
   uint16   blockerCount
@@ -23,10 +23,19 @@ Binary .rnav v1 layout (little-endian):
     float32 x, z, radius
     uint16  questIdLen
     char    questId[questIdLen]
-  [rleByteLen bytes]:
+  [rleByteLen bytes]: base terrain cost RLE
     pairs of (uint8 runLen [1..255], uint8 costCode)
     where costCode == 0 => impassable (deep water / cliff),
           costCode >= 10 => traversal cost * 10 (10 = 1.0x paved, 14 = 1.4x dirt, 105+ = offroad).
+  --- v2 extension (present when version >= 2) ---
+  uint32   snowRleLen, waterRleLen, mudRleLen
+  [snowRleLen bytes]:  RLE of real snow depth per cell (level pak *snow_map.pct)
+       value 0 = none, 1 = light (<64), 2 = medium (<128), 3 = deep (>=128)
+  [waterRleLen bytes]: RLE of real water depth per cell (water_height - height)
+       value 0 = none, 1 = ford shallow (<=1.6 m), 2 = deep water (>1.6 m)
+  [mudRleLen bytes]:   RLE of real extrude/mud depth (level pak *extrude_map.pct)
+       value 0 = none/hard (paved road, rock, water), 1 = light/shallow, 2 = deep mud
+  Missing layer (no *_map.pct) => empty RLE (len 0) => all zero.
 """
 
 from __future__ import annotations
@@ -115,10 +124,16 @@ def rle_encode_u8(flat: np.ndarray) -> bytes:
 
 def load_pak_rasters(
     pak_path: Path, level: str, map_height: float
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Read real terrain-physics rasters from the level .pak (0.5 m/texel .pct textures).
+
+    Returns (height_m, water_height_m, snow_u8, extrude_u8).
+    - snow_u8:     R8 snow depth (0..255, game units)
+    - extrude_u8:  R8 mud/extrude mask (0 = none/reserved, 128 = light, 255 = deep/ground)
+    """
     if not pak_path.exists():
-        return None, None, None
-    hm = wm = sm = None
+        return None, None, None, None
+    hm = wm = sm = em = None
     try:
         with zipfile.ZipFile(pak_path) as zf:
             names = set(zf.namelist())
@@ -156,7 +171,8 @@ def load_pak_rasters(
                         .copy()
                     )
 
-            sp = f"[textures]\\pct\\{level}_snow_map.pct"
+            sp = f"[textures]/pct/{level}_snow_map.pct"
+            sp = sp.replace("/", "\\")
             sh = sp + "_header"
             if sp in names and sh in names:
                 hdr = zf.read(sh)
@@ -168,9 +184,22 @@ def load_pak_rasters(
                         .reshape(h, w)
                         .astype(np.float32)
                     )
+
+            ep = f"[textures]\\pct\\{level}_extrude_map.pct"
+            eh = ep + "_header"
+            if ep in names and eh in names:
+                hdr = zf.read(eh)
+                raw = zf.read(ep)
+                w, h = struct.unpack_from("<II", hdr, 16)
+                if len(raw) >= 82 + w * h:
+                    em = (
+                        np.frombuffer(raw, dtype=np.uint8, count=w * h, offset=82)
+                        .reshape(h, w)
+                        .astype(np.float32)
+                    )
     except Exception:
         pass
-    return hm, wm, sm
+    return hm, wm, sm, em
 
 
 def collect_blockers(level: str, level_data_path: Path, contracts_dir: Path) -> list[tuple[str, float, float, float]]:
@@ -289,7 +318,7 @@ def build_one_level(level: str, pak_dir: Path, cell_meters: float = 4.0) -> tupl
         im1 = im_full
     h1, w1, _ = im1.shape
 
-    hm, wm, sm = load_pak_rasters(pak_dir / f"{level}.pak", level, map_h)
+    hm, wm, sm, em = load_pak_rasters(pak_dir / f"{level}.pak", level, map_h)
     if hm is None:
         # Fallback to heightMapList from pak.bin
         pts_x = int(ms.get("pointsX") or 0)
@@ -370,6 +399,30 @@ def build_one_level(level: str, pak_dir: Path, cell_meters: float = 4.0) -> tupl
     else:
         snow_d = np.zeros((gh, gw), dtype=np.float32)
 
+    # ---- Real terrain-physics layers (level pak *_map.pct, 0.5 m/texel) ----
+    # snow: 0 none / 1 light (<64) / 2 medium (<128) / 3 deep (>=128)
+    snow_cls = np.zeros((gh, gw), dtype=np.uint8)
+    if sm is not None:
+        # 0 = no snow, 1 = light (1..63), 2 = medium (64..127), 3 = deep (>=128)
+        snow_cls = np.digitize(snow_d, [1.0, 64.0, 128.0]).astype(np.uint8)
+    # mud (extrude depth): 0 = none/hard (paved road, rock, water), 1 = shallow/light (128),
+    # 2 = deep deformable mud (255). On summer maps (no snow_map) extrude_map is the real mud
+    # depth; on winter maps it is a soft-deformable-ground mask (snow bog).
+    mud_cls = np.zeros((gh, gw), dtype=np.uint8)
+    if em is not None:
+        em_ds = em[
+            np.ix_(
+                np.linspace(0, em.shape[0] - 1, gh).astype(int),
+                np.linspace(0, em.shape[1] - 1, gw).astype(int),
+            )
+        ]
+        mud_cls = np.digitize(em_ds, [1.0, 200.0]).astype(np.uint8)  # 0 / 1 (mid) / 2 (deep)
+    # water depth: 0 none / 1 shallow ford (<=1.6 m) / 2 deep water (>1.6 m).
+    # Real depth = water_height_map - height_map (both in metres); a negative depth is dry land.
+    water_cls = np.zeros((gh, gw), dtype=np.uint8)
+    if wm is not None and hm is not None:
+        water_cls = np.where(wdepth > 1.6, 2, np.where(wdepth > 0.25, 1, 0)).astype(np.uint8)
+
     # Bridges are painted as solid road strokes across water on map.png
     deep_water = ((wdepth > 1.35) | wvis_f) & (~paved_f) & (~dirt_f)
 
@@ -400,16 +453,23 @@ def build_one_level(level: str, pak_dir: Path, cell_meters: float = 4.0) -> tupl
     codes = np.where(deep_water | (grade > 0.72), np.uint8(0), codes)
 
     rle_bytes = rle_encode_u8(codes.ravel())
+    snow_rle = rle_encode_u8(snow_cls.ravel())
+    water_rle = rle_encode_u8(water_cls.ravel())
+    mud_rle = rle_encode_u8(mud_cls.ravel())
     blockers = collect_blockers(level, DATA / "levels" / f"{level}.json", DATA / "contracts")
 
     buf = bytearray()
     buf.extend(b"RNAV")
-    buf.extend(struct.pack("<IHHfffHI", 1, gw, gh, cell_meters, map_x, map_z, len(blockers), len(rle_bytes)))
+    buf.extend(struct.pack("<IHHfffHI", 2, gw, gh, cell_meters, map_x, map_z, len(blockers), len(rle_bytes)))
     for qid, bx, bz, brad in blockers:
         qb = qid.encode("utf-8")
         buf.extend(struct.pack("<fffH", bx, bz, brad, len(qb)))
         buf.extend(qb)
     buf.extend(rle_bytes)
+    buf.extend(struct.pack("<III", len(snow_rle), len(water_rle), len(mud_rle)))
+    buf.extend(snow_rle)
+    buf.extend(water_rle)
+    buf.extend(mud_rle)
 
     ROADS_OUT.mkdir(parents=True, exist_ok=True)
     out_file = ROADS_OUT / f"{level}.rnav"

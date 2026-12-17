@@ -69,10 +69,14 @@ The `_header` file is 82 bytes; dims at `+0x10` (`<II`), format at `+0x26` (`<I`
 ### Raster statistics observed on `level_us_02_04_new` (Fact)
 
 - `extrude_map`: unique values `{0: 38.3%, 128: 4.4%, 255: 57.3%}` — quantized to 3 levels by the
-  editor's terrain compiler. **0 = no mud**, higher = deeper mud. Visualised at
-  `/tmp/extrude.png`: lakes/water are 0 (black), dry land 255 (white), roads cut thin dark
-  lines through the white (ApplyOffset ruts), and mid-tone 128 forms strips at the
-  shoreline/forks (Inference: shallow / shoreline/transition mud).
+  editor's terrain compiler. **It is the mud "extrudes" depth layer**: on a summer map
+  (`level_us_01_02`, Black River) the 255/128 mask shows exactly the known mud fields (the farm
+  swamp, the central diagonal mud band, the quarry rings on `level_ru_13_01`); 0 = no
+  extrudable mud. On a winter map (`level_us_02_04_new`) the same layer is the
+  *deformable-ground* mask: 255 = soft snow-covered ground, 0 = hard/non-extrudable surfaces,
+  **which is exactly the asphalt/rock/water (the paved roads appear as thin black lines
+  through the white)** — so on winter maps 0 ⇒ hard surface (paved), 255 ⇒ soft. `snow_map`
+  is the snow **depth** on winter maps.
 - `snow_map`: min 0, max 248, median 14, mean 29.9 — snow depth.
 - `height_map`: u16 0..65534, scale = `mapHeight` (150 m on this map) / 65535.
 - `water_height_map`: 225x185 floats; `-3.4028e38` (`NODATA`) where there is no water.
@@ -185,8 +189,20 @@ Evidence: the above offsets/fields were printed from the real archive on 2026-12
   water; the `.rnav` cost itself is the luminance guess. So the "big mud pile" notification is
   a dark-pixel artifact — confirmed by reading the code.
 - What ground truth we can already use without new decoding:
-  `extrude_map` (mud depth) texel → world via §2; `snow_map` for HeavySnow; `height_map` +
-  `water_height_map` for water depth; `tint_map/blend_map` (BC7) for PBR material masks.
+  `extrude_map` (mud/extrude depth; hard-surface mask on winter maps) texel → world via §2;
+  `snow_map` for HeavySnow; `height_map` + `water_height_map` for water depth
+  (`water_height - height`, negative = dry); `tint_map/blend_map` (BC7) for PBR material masks.
+  `blend_map__cmp` alpha channel on `level_us_02_04_new` is a crisp road-overlay mask for the
+  overlay layer in use (aligned to the map image roads) — but the channel meaning (which
+  PBR layer) differs per map: `level_ru_02_02` / `level_us_01_02` have alpha saturated ~99 %,
+  so blend alpha is NOT a generic road mask.
+- Integration done on 2026-12-17: `.rnav` v2 carries three real per-cell RLE layers —
+  snow class (`snow_map`, 0..3), water class (`water_height - height`: 0 dry / 1 shallow
+  <=1.6 m / 2 deep), mud class (`extrude_map`, 0..2). `tools/build_roads.py` builds them from the
+  level paks; `RoadNavGrid::SampleSnowClassAt / SampleWaterClassAt / SampleMudClassAt` expose
+  them; `AnalyzeRouteHazards` uses them so **only real deep water (>1.6 m), real deep snow
+  (class 3) and real deep mud (extrude class 2, summer maps only) are alerted** — the old
+  luminance/cost DeepMud guess is gone (legacy v1 grids keep the old behaviour).
 
 ## 7. Instructions: exact extraction to run (Linux or Windows)
 
