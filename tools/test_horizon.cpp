@@ -1579,7 +1579,8 @@ int main(int argc, char** argv) {
         ApplyLockedPlan(lockedPacked, locked, packedSave, &lpPlanner, &synth, &strings, &parkedGs);
         assert(lockedPacked.route.stops[0].completed);
 
-        // Moving away from the yard (>3.5 km/h) with loose cargo on crane/flatbed also completes
+        // Moving away from the yard with off-bed loose cargo 11m away must NOT complete the
+        // pickup; bed-local loose cargo (<=6.5m) still counts while moving.
         GameState movingGs = parkedGs;
         movingGs.speedKmh = 8.0f;
         SaveState looseHaulSave = lpBaseSave;
@@ -1588,7 +1589,14 @@ int main(int argc, char** argv) {
         looseHaulSave.carriedCargos["CargoPipesSmall"] = CarriedCargo{"CargoPipesSmall", 0, 1, 11.0f};
         MapLogistics lockedMoving = initialPlan;
         ApplyLockedPlan(lockedMoving, locked, looseHaulSave, &lpPlanner, &synth, &strings, &movingGs);
-        assert(lockedMoving.route.stops[0].completed);
+        assert(!lockedMoving.route.stops[0].completed);
+        SaveState bedLooseSave = lpBaseSave;
+        bedLooseSave.revision = 434;
+        bedLooseSave.cargoTelemetryValid = true;
+        bedLooseSave.carriedCargos["CargoPipesSmall"] = CarriedCargo{"CargoPipesSmall", 0, 1, 3.0f};
+        MapLogistics lockedBedMoving = initialPlan;
+        ApplyLockedPlan(lockedBedMoving, locked, bedLooseSave, &lpPlanner, &synth, &strings, &movingGs);
+        assert(lockedBedMoving.route.stops[0].completed);
 
         std::cout << "[PASS] C++20 P1+P2+P3 (Onboard-aware GatewayAlert dedup, WarehouseAlert "
                      "depleted skip & finite-stock cap, case-insensitive watchpoints/upgrades & "
@@ -5501,6 +5509,414 @@ int main(int argc, char** argv) {
                           "/tmp/audit_mode_mission.png");
             renderModePng(logiHaul, planHaul, RouteMode::Hauling, "/tmp/audit_mode_hauling.png");
 
+            // 37e. Bulk Hauling must keep the tracked mission's off-hub cargo pickup and its
+            // non-cargo objective even when a hub-sourced job is auto-bundled as filler.
+            {
+                LevelInfo keepLvl;
+                keepLvl.id = "level_syn_bulk_keep";
+                keepLvl.loaded = true;
+                auto mkKeepZone = [](const std::string& id, const std::string& lbl, float x, float z,
+                                     std::vector<std::string> types,
+                                     std::vector<ZoneCargo> loads = {},
+                                     const std::string& gwTo = {}) {
+                    Zone zn;
+                    zn.name = id;
+                    zn.label = lbl;
+                    zn.x = x;
+                    zn.z = z;
+                    zn.types = std::move(types);
+                    zn.typeMask = ComputeZoneTypeMask(zn.types);
+                    zn.loads = std::move(loads);
+                    zn.gatewayToMap = gwTo;
+                    return zn;
+                };
+                keepLvl.zones = {
+                    mkKeepZone("KEEP_HUB", "Bulk Hub", 100.0f, 0.0f, {"pickup"},
+                               {{"CargoWoodenPlanks", -1}}),
+                    mkKeepZone("KEEP_OFFHUB", "Off Hub Depot", 800.0f, 0.0f, {"pickup"},
+                               {{"CargoBricks", -1}}),
+                    mkKeepZone("KEEP_DROP_A", "Tracked Drop", 1000.0f, 80.0f, {"dropoff"}),
+                    mkKeepZone("KEEP_DROP_B", "Bulk Drop", 450.0f, -40.0f, {"dropoff"}),
+                    mkKeepZone("KEEP_VISIT", "Tracked Visit", 700.0f, 220.0f, {"visit"}),
+                };
+                for (size_t i = 0; i < keepLvl.zones.size(); ++i)
+                    keepLvl.zoneIndex[keepLvl.zones[i].name] = i;
+
+                Quest qTracked;
+                qTracked.id = "KEEP_Q_TRACKED";
+                qTracked.name = "Tracked Off-Hub Repair";
+                qTracked.kind = "contract";
+                QuestStage stT;
+                stT.zones = {"KEEP_DROP_A"};
+                stT.deliveries.push_back(
+                    StageDelivery{keepLvl.id, "KEEP_DROP_A", "CargoBricks", 2});
+                stT.visits.push_back(StageZoneRef{keepLvl.id, "KEEP_VISIT"});
+                qTracked.stages.push_back(stT);
+
+                Quest qBulk;
+                qBulk.id = "KEEP_Q_BULK";
+                qBulk.name = "Bulk Planks";
+                qBulk.kind = "task";
+                QuestStage stB;
+                stB.deliveries.push_back(
+                    StageDelivery{keepLvl.id, "KEEP_DROP_B", "CargoWoodenPlanks", 2});
+                qBulk.stages.push_back(stB);
+
+                keepLvl.quests = {qTracked, qBulk};
+                keepLvl.questIndex[qTracked.id] = 0;
+                keepLvl.questIndex[qBulk.id] = 1;
+
+                GameState kGs;
+                kGs.valid = true;
+                kGs.levelId = keepLvl.id;
+                kGs.position = {0.0f, 0.0f, 0.0f};
+                kGs.forward = {1.0f, 0.0f, 0.0f};
+                kGs.speedKmh = 0.0f;
+
+                SaveState kSave;
+                kSave.valid = true;
+                kSave.revision = 3799;
+                kSave.lastLevel = keepLvl.id;
+                kSave.cargoTelemetryValid = true;
+                kSave.cargoCapacityValid = true;
+                kSave.truckCargoCapacity = 4;
+                kSave.trailerCargoCapacity = 0;
+                kSave.tracked = qTracked.id;
+                kSave.trackedMap = keepLvl.id;
+                kSave.trackedMaps.insert(keepLvl.id);
+                ObjectiveState kObj;
+                kObj.id = qTracked.id;
+                kObj.map = keepLvl.id;
+                kObj.stageIndex = 0;
+                kObj.zones = {"KEEP_DROP_A"};
+                kObj.cargos.push_back(
+                    CargoNeed{keepLvl.id, "KEEP_DROP_A", "CargoBricks", 0, 2, 1});
+                kObj.visits.push_back(VisitNeed{keepLvl.id, "KEEP_VISIT", false});
+                kSave.active.push_back(kObj);
+
+                Config kCfg;
+                kCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+                kCfg.haulScope = 1;  // Open Only
+                RoutePlannerState kPlan;
+                kPlan.levelId = keepLvl.id;
+                kPlan.routeMode = RouteMode::Hauling;
+                const MapLogistics kLogi =
+                    BuildMapLogistics(keepLvl, kGs, kSave, kCfg, strings, {}, &kPlan);
+      assert(kLogi.route.active);
+      assert(!kLogi.route.bulkHubName.empty());
+      assert(kLogi.campaign.valid);
+      assert(kLogi.campaign.trips.size() >= 2);
+      bool sawOffhubTrip = false, sawBulkTrip = false;
+      for (const auto& ht : kLogi.campaign.trips) {
+          if (ht.hubZoneId == "KEEP_OFFHUB") {
+              for (const auto& hs : ht.stops)
+                  if (hs.zoneId == "KEEP_DROP_A") sawOffhubTrip = true;
+          }
+          if (ht.hubZoneId == "KEEP_HUB") {
+              for (const auto& hs : ht.stops)
+                  if (hs.zoneId == "KEEP_DROP_B") sawBulkTrip = true;
+          }
+      }
+      assert(sawOffhubTrip && sawBulkTrip);
+      bool sawTrackedPickup = false, sawTrackedDrop = false, sawTrackedVisit = false;
+                bool sawBulkPickup = false, sawBulkDrop = false;
+                for (const RouteStop& st : kLogi.route.stops) {
+                    if (st.kind == RouteStopKind::Pickup && st.zoneId == "KEEP_OFFHUB")
+                        sawTrackedPickup = true;
+                    if (st.kind == RouteStopKind::Dropoff && st.zoneId == "KEEP_DROP_A")
+                        sawTrackedDrop = true;
+                    if (st.kind == RouteStopKind::Visit && st.zoneId == "KEEP_VISIT")
+                        sawTrackedVisit = true;
+                    if (st.kind == RouteStopKind::Pickup && st.zoneId == "KEEP_HUB")
+                        sawBulkPickup = true;
+                    if (st.kind == RouteStopKind::Dropoff && st.zoneId == "KEEP_DROP_B")
+                        sawBulkDrop = true;
+                }
+                assert(sawTrackedPickup && sawTrackedDrop && sawTrackedVisit);
+                assert(sawBulkPickup && sawBulkDrop);
+            }
+            // 37f. Multi-hop remote source must pick the gateway leading toward the source map,
+            // not the nearest gateway on the current map.
+            {
+                auto mkGwZone = [](const std::string& id, const std::string& lbl, float x,
+                                   float z, std::vector<std::string> types,
+                                   std::vector<ZoneCargo> loads = {},
+                                   const std::string& gwTo = {}) {
+                    Zone zn;
+                    zn.name = id;
+                    zn.label = lbl;
+                    zn.x = x;
+                    zn.z = z;
+                    zn.types = std::move(types);
+                    zn.typeMask = ComputeZoneTypeMask(zn.types);
+                    zn.loads = std::move(loads);
+                    zn.gatewayToMap = gwTo;
+                    return zn;
+                };
+                LevelInfo gwCur;
+                gwCur.id = "level_gw_cur";
+                gwCur.loaded = true;
+                gwCur.zones = {
+                    mkGwZone("GW_TO_B", "North Passage", 300.0f, 0.0f, {"gateway"}, {},
+                             "level_gw_b"),
+                    mkGwZone("GW_TO_C", "South Passage", 40.0f, 0.0f, {"gateway"}, {},
+                             "level_gw_c"),
+                    mkGwZone("GW_DROP", "Repair Site", 10.0f, 0.0f, {"dropoff"}),
+                };
+                for (size_t i = 0; i < gwCur.zones.size(); ++i)
+                    gwCur.zoneIndex[gwCur.zones[i].name] = i;
+
+                LevelInfo gwB;
+                gwB.id = "level_gw_b";
+                gwB.loaded = true;
+                gwB.zones = {mkGwZone("GW_B_TO_D", "Tunnel B-D", 10.0f, 0.0f, {"gateway"}, {},
+                                      "level_gw_d")};
+                gwB.zoneIndex["GW_B_TO_D"] = 0;
+
+                LevelInfo gwC;
+                gwC.id = "level_gw_c";
+                gwC.loaded = true;
+                gwC.zones = {mkGwZone("GW_C_BACK", "Road Back", 10.0f, 0.0f, {"gateway"}, {},
+                                      "level_gw_cur")};
+                gwC.zoneIndex["GW_C_BACK"] = 0;
+
+                LevelInfo gwD;
+                gwD.id = "level_gw_d";
+                gwD.loaded = true;
+                gwD.zones = {mkGwZone("GW_D_WAREHOUSE", "D Warehouse", 10.0f, 0.0f, {"pickup"},
+                                      {{"CargoBricks", -1}})};
+                gwD.zoneIndex["GW_D_WAREHOUSE"] = 0;
+
+                Quest qGw;
+                qGw.id = "GW_Q_TRACKED";
+                qGw.name = "Remote Bricks";
+                qGw.kind = "contract";
+                QuestStage sGw;
+                sGw.deliveries.push_back(
+                    StageDelivery{gwCur.id, "GW_DROP", "CargoBricks", 2});
+                qGw.stages.push_back(sGw);
+                gwCur.quests = {qGw};
+                gwCur.questIndex[qGw.id] = 0;
+
+                GameState gwGs;
+                gwGs.valid = true;
+                gwGs.levelId = gwCur.id;
+                gwGs.position = {0.0f, 0.0f, 0.0f};
+                gwGs.forward = {1.0f, 0.0f, 0.0f};
+
+                SaveState gwSave;
+                gwSave.valid = true;
+                gwSave.revision = 3797;
+                gwSave.lastLevel = gwCur.id;
+                gwSave.tracked = qGw.id;
+                gwSave.trackedMap = gwCur.id;
+                gwSave.trackedMaps.insert(gwCur.id);
+                gwSave.cargoTelemetryValid = true;
+                ObjectiveState gwObj;
+                gwObj.id = qGw.id;
+                gwObj.map = gwCur.id;
+                gwObj.stageIndex = 0;
+                gwObj.zones = {"GW_DROP"};
+                gwObj.cargos.push_back(
+                    CargoNeed{gwCur.id, "GW_DROP", "CargoBricks", 0, 2, 1});
+                gwSave.active.push_back(gwObj);
+
+                Config gwCfg;
+                RoutePlannerState gwPlan;
+                gwPlan.levelId = gwCur.id;
+                const std::vector<LevelInfo> gwSibs = {gwB, gwC, gwD};
+                const MapLogistics gwLogi = BuildMapLogistics(
+                    gwCur, gwGs, gwSave, gwCfg, strings, gwSibs, &gwPlan);
+                const TrackedCargoRow* gwRow = nullptr;
+                for (const auto& row : gwLogi.tracked.cargoRows) {
+                    if (row.kind == TrackedRowKind::Cargo && row.cargoId == "CargoBricks")
+                        gwRow = &row;
+                }
+                assert(gwRow != nullptr);
+                assert(gwRow->hasGateway);
+                assert(gwRow->gatewayZoneId == "GW_TO_B");
+                assert(gwRow->remoteMapName == strings.LevelName(gwD.id));
+            }
+            // 37g. Static pre-loaded trailer stock is consumed by cargo already delivered on a
+            // map even when that map also has a warehouse (warehouse still covers later demand).
+            {
+                auto mkTcZone = [](const std::string& id, const std::string& lbl, float x,
+                                   float z, std::vector<std::string> types,
+                                   std::vector<ZoneCargo> loads = {}) {
+                    Zone zn;
+                    zn.name = id;
+                    zn.label = lbl;
+                    zn.x = x;
+                    zn.z = z;
+                    zn.types = std::move(types);
+                    zn.typeMask = ComputeZoneTypeMask(zn.types);
+                    zn.loads = std::move(loads);
+                    return zn;
+                };
+                LevelInfo tcLvl;
+                tcLvl.id = "level_trailer_consume";
+                tcLvl.loaded = true;
+                tcLvl.zones = {
+                    mkTcZone("TRAILER_WH", "Warehouse", 500.0f, 0.0f, {"pickup"},
+                             {{"CargoBricks", -1}}),
+                    mkTcZone("TRAILER_DROP", "Dropoff", 10.0f, 0.0f, {"dropoff"}),
+                };
+                for (size_t i = 0; i < tcLvl.zones.size(); ++i)
+                    tcLvl.zoneIndex[tcLvl.zones[i].name] = i;
+
+                Quest tcQ;
+                tcQ.id = "TC_Q";
+                tcQ.name = "Trailer Consumption";
+                tcQ.kind = "task";
+                QuestStage tcSt;
+                tcSt.deliveries.push_back(
+                    StageDelivery{tcLvl.id, "TRAILER_DROP", "CargoBricks", 3});
+                tcQ.stages.push_back(tcSt);
+                tcLvl.quests = {tcQ};
+                tcLvl.questIndex[tcQ.id] = 0;
+
+                GameState tcGs;
+                tcGs.valid = true;
+                tcGs.levelId = tcLvl.id;
+                tcGs.position = {0.0f, 0.0f, 0.0f};
+                tcGs.forward = {1.0f, 0.0f, 0.0f};
+
+                SaveState tcSave;
+                tcSave.valid = true;
+                tcSave.revision = 3798;
+                tcSave.lastLevel = tcLvl.id;
+                tcSave.tracked = tcQ.id;
+                tcSave.trackedMap = tcLvl.id;
+                tcSave.trackedMaps.insert(tcLvl.id);
+                tcSave.cargoTelemetryValid = true;
+                tcSave.cargoCapacityValid = true;
+                tcSave.truckCargoCapacity = 2;
+                ObjectiveState tcObj;
+                tcObj.id = tcQ.id;
+                tcObj.map = tcLvl.id;
+                tcObj.stageIndex = 0;
+                tcObj.zones = {"TRAILER_DROP"};
+                tcObj.cargos.push_back(
+                    CargoNeed{tcLvl.id, "TRAILER_DROP", "CargoBricks", 2, 3, 1});
+                tcSave.active.push_back(tcObj);
+
+                WorldVehicleEntry tr;
+                tr.id = "trailer_flatbed_2";
+                tr.displayName = "Flatbed Trailer";
+                tr.kind = "trailer";
+                tr.x = 5.0f;
+                tr.z = 0.0f;
+                tr.cargo = {"CargoBricks", "CargoBricks"};
+                const std::vector<WorldVehicleEntry> tcVehs = {tr};
+
+                Config tcCfg;
+                RoutePlannerState tcPlan;
+                tcPlan.levelId = tcLvl.id;
+                tcPlan.slotBudget = 4;
+                const MapLogistics tcLogi = BuildMapLogistics(
+                    tcLvl, tcGs, tcSave, tcCfg, strings, {}, &tcPlan, &tcVehs);
+                const TrackedCargoRow* tcRow = nullptr;
+                for (const auto& row : tcLogi.tracked.cargoRows) {
+                    if (row.kind == TrackedRowKind::Cargo && row.cargoId == "CargoBricks")
+                        tcRow = &row;
+                }
+                assert(tcRow != nullptr);
+                assert(tcRow->hasLocalSource);
+                assert(!tcRow->sourceIsPreloadedTrailer);
+                assert(tcRow->sourceZoneId == "TRAILER_WH");
+            }
+            // 37h. Six strapped medium logs on semi-trailer = 2 loads (1 packed + 1 loose).
+            // Rig trunks must not leak back as a bogus "Loose Cargo" world pickup.
+            {
+                auto mkLogZone = [](const std::string& id, const std::string& lbl, float x,
+                                    float z, std::vector<std::string> types,
+                                    std::vector<ZoneCargo> loads = {}) {
+                    Zone zn;
+                    zn.name = id;
+                    zn.label = lbl;
+                    zn.x = x;
+                    zn.z = z;
+                    zn.types = std::move(types);
+                    zn.typeMask = ComputeZoneTypeMask(zn.types);
+                    zn.loads = std::move(loads);
+                    return zn;
+                };
+                LevelInfo lgLvl;
+                lgLvl.id = "level_log_trailer";
+                lgLvl.loaded = true;
+                lgLvl.zones = {
+                    mkLogZone("WH_LOGS", "Log Station", 320.0f, 0.0f, {"pickup"},
+                              {{"CargoLogsMedium", -1}}),
+                    mkLogZone("DROP_LOGS", "Sawmill", 120.0f, 0.0f, {"dropoff"}),
+                };
+                for (size_t i = 0; i < lgLvl.zones.size(); ++i)
+                    lgLvl.zoneIndex[lgLvl.zones[i].name] = i;
+                Quest lq;
+                lq.id = "Q_LOG_TRAILER";
+                lq.name = "Timber Haul";
+                lq.kind = "contract";
+                QuestStage ls;
+                ls.zones = {"DROP_LOGS"};
+                ls.deliveries = {{lgLvl.id, "DROP_LOGS", "CargoLogsMedium", 3}};
+                lq.stages = {ls};
+                lgLvl.quests = {lq};
+                lgLvl.questIndex[lq.id] = 0;
+
+                GameState lgGs;
+                lgGs.valid = true;
+                lgGs.levelId = lgLvl.id;
+                lgGs.position = {0.0f, 0.0f, 0.0f};
+                lgGs.forward = {1.0f, 0.0f, 0.0f};
+                lgGs.speedKmh = 10.0f;
+
+                SaveState lgSave;
+                lgSave.valid = true;
+                lgSave.revision = 3810;
+                lgSave.lastLevel = lgLvl.id;
+                lgSave.tracked = lq.id;
+                lgSave.trackedMap = lgLvl.id;
+                lgSave.trackedMaps.insert(lgLvl.id);
+                lgSave.cargoTelemetryValid = true;
+                lgSave.trailerAttached = true;
+                lgSave.attachedTrailerName = "semi_trailer";
+                lgSave.carriedCargos["CargoLogsMedium"] =
+                    CarriedCargo{"CargoLogsMedium", 1, 1, 3.0f};
+                lgSave.totalCarriedUnits = 2;
+                lgSave.totalLooseUnits = 1;
+                lgSave.worldCargoPositionsValid = true;
+                for (int k = 0; k < 6; ++k) {
+                    lgSave.worldCargoPositions["CargoLogsMedium"].push_back(
+                        Vec3{-5.0f - 2.0f * k, 1.0f, 0.0f});
+                }
+                ObjectiveState lgObj;
+                lgObj.id = lq.id;
+                lgObj.map = lgLvl.id;
+                lgObj.stageIndex = 0;
+                lgObj.zones = {"DROP_LOGS"};
+                lgObj.cargos.push_back(
+                    CargoNeed{lgLvl.id, "DROP_LOGS", "CargoLogsMedium", 0, 3, 1});
+                lgSave.active.push_back(lgObj);
+
+                RoutePlannerState lgPlan;
+                lgPlan.levelId = lgLvl.id;
+                lgPlan.slotBudget = 6;
+                Config lgCfg;
+                const MapLogistics lgLogi =
+                    BuildMapLogistics(lgLvl, lgGs, lgSave, lgCfg, strings, {}, &lgPlan);
+                assert(!lgLogi.tracked.cargoRows.empty());
+                const TrackedCargoRow& lgRow = lgLogi.tracked.cargoRows[0];
+                assert(lgRow.onTruckPacked == 1 && lgRow.onTruckLoose == 1);
+                assert(!lgRow.sourceIsWorldCargo);
+                bool sawWorldPickup = false, sawWhPickup = false;
+                for (const RouteStop& st : lgLogi.route.stops) {
+                    if (st.kind == RouteStopKind::Pickup && st.isWorldCargo)
+                        sawWorldPickup = true;
+                    if (st.kind == RouteStopKind::Pickup && st.zoneId == "WH_LOGS")
+                        sawWhPickup = true;
+                }
+                assert(!sawWorldPickup);
+                assert(sawWhPickup);
+            }
             // 37i. Gateway gwTo/gwZone graph: reciprocal edge + lock detection, and locked
             // gateway prerequisites added even when the cargo source itself is local/unlocked.
             {
@@ -5897,6 +6313,53 @@ int main(int argc, char** argv) {
                 det.Update(gFast.levelId, gFast, sBase, strings, false, 0.25f);
                 assert(det.alert.active);
                 assert(det.alert.cargoId == "CargoWoodenPlanks");
+
+                // Loose/unpacked logs on a strapped semi-trailer dropping out of proximity must
+                // NOT fire CARGO DROPPED while HUD packed count is unchanged.
+                det.Reset();
+                SaveState sLogs;
+                sLogs.valid = true;
+                sLogs.cargoTelemetryValid = true;
+                sLogs.lastLevel = "level_us_01_02";
+                sLogs.trailerAttached = true;
+                sLogs.attachedTrailerName = "semi_trailer";
+                sLogs.carriedCargos["CargoLogsMedium"] =
+                    CarriedCargo{"CargoLogsMedium", 1, 1, 3.0f};
+                sLogs.totalCarriedUnits = 2;
+                sLogs.totalLooseUnits = 1;
+                GameState gLogs;
+                gLogs.valid = true;
+                gLogs.vehicle = 0x1000;
+                gLogs.truckId = "truck_a";
+                gLogs.levelId = "level_us_01_02";
+                gLogs.position = {0.0f, 0.0f, 0.0f};
+                gLogs.speedKmh = 12.0f;
+                det.Update(gLogs.levelId, gLogs, sLogs, strings, false, 0.25f);
+                SaveState sLogsNoLoose = sLogs;
+                sLogsNoLoose.carriedCargos["CargoLogsMedium"] =
+                    CarriedCargo{"CargoLogsMedium", 1, 0, 0.0f};
+                sLogsNoLoose.totalCarriedUnits = 1;
+                sLogsNoLoose.totalLooseUnits = 0;
+                gLogs.position.x = 10.0f;
+                det.Update(gLogs.levelId, gLogs, sLogsNoLoose, strings, false, 0.25f);
+                assert(!det.alert.active);
+
+                // Switching active vehicle must re-prime, not report the other truck's empty slots
+                // as dropped cargo. Genuine packed loss on the same vehicle still alerts.
+                SaveState sTruck = sLogsNoLoose;
+                SaveState sEmptyRig = sTruck;
+                sEmptyRig.carriedCargos.clear();
+                sEmptyRig.totalCarriedUnits = 0;
+                sEmptyRig.totalLooseUnits = 0;
+                det.Update(gLogs.levelId, gLogs, sTruck, strings, false, 0.25f);
+                gLogs.vehicle = 0x2000;
+                gLogs.truckId = "truck_b";
+                det.Update(gLogs.levelId, gLogs, sEmptyRig, strings, false, 0.25f);
+                assert(!det.alert.active);
+                det.Update(gLogs.levelId, gLogs, sTruck, strings, false, 0.25f);
+                assert(!det.alert.active);
+                det.Update(gLogs.levelId, gLogs, sEmptyRig, strings, false, 0.25f);
+                assert(det.alert.active);
             }
 
             // 38d. Pinned jobs survive untracking a mission AND survive onboardHold;
@@ -6467,9 +6930,9 @@ int main(int argc, char** argv) {
                         assert(trk.onTruck.empty() && trk.pendingDrop.empty());
                     }
 
-                    // 39f. Render 3 visual verification PNGs into the artifact directory
-                    const std::string artDir =
-                        ".aistudio/artifacts/brain/efdd8c64-1239-4b9d-abd8-2fa744fdd4be/";
+                    // 39f. Render 3 visual verification PNGs into /tmp (clean-clone/CI-safe:
+                    // never depends on a private agent artifact directory inside the repo).
+                    const std::string artDir = "/tmp/";
                     {
                         Config c1 = bulkCfg;
                         c1.hudScale = 1.0f;

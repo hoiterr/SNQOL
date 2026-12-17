@@ -88,6 +88,42 @@ struct BoardActionResult {
 // and standalone modifier keys like Shift/Ctrl/Alt/Win).
 bool IsBindableHotkeyVk(int vk) noexcept;
 
+// Edge detector for the Settings hotkey-capture modal. The first Poll snapshots all keys that
+// are already held and returns 0, so entering capture with Enter (or any key held while opening
+// the board) never binds that held key immediately. The key must be released and pressed again.
+struct HotkeyCaptureEdgeDetector {
+    bool prevDown[256]{};
+    bool primed = false;
+
+    void Reset() noexcept {
+        for (int i = 0; i < 256; ++i) prevDown[i] = false;
+        primed = false;
+    }
+
+    void Prime(const bool* downNow) noexcept {
+        for (int i = 0; i < 256; ++i) prevDown[i] = downNow ? downNow[i] : false;
+        primed = true;
+    }
+
+    int Poll(const bool* downNow) noexcept {
+        if (downNow == nullptr) return 0;
+        if (!primed) {
+            Prime(downNow);
+            return 0;
+        }
+        int captured = 0;
+        for (int vk = 0; vk < 256; ++vk) {
+            const bool down = downNow[vk];
+            const bool edge = down && !prevDown[vk];
+            prevDown[vk] = down;
+            if (captured == 0 && vk >= 0x08 && vk <= 0xDF && edge && IsBindableHotkeyVk(vk)) {
+                captured = vk;
+            }
+        }
+        return captured;
+    }
+};
+
 // Returns the currently focused ConfigFieldDesc in the Settings tab (or nullptr if invalid).
 const ConfigFieldDesc* GetSelectedSettingsField(const BoardNavState& nav);
 

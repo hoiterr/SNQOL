@@ -235,6 +235,7 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 if (v.task.empty() || v.levelId.empty()) applyLiveLevel(v.id);
                 auto applyLivePos = [&](const std::string& key) {
                     if (key.empty()) return false;
+                    if (!v.levelId.empty() && v.levelId != level.id) return false;
                     if (const auto it = livePosLower.find(LowerAscii(key));
                         it != livePosLower.end()) {
                         v.x = it->second.x;

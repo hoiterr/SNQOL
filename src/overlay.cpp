@@ -193,7 +193,7 @@ BoardNavState g_boardNav{};
 GamepadChordTracker g_gamepadTracker{};
 XInputPoller g_xinputPoller{};
 float g_loadedFontScale = 1.0f;
-bool g_captureDown[256]{};
+HotkeyCaptureEdgeDetector g_captureDetector;
 
 double NowSteadySec() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
@@ -715,15 +715,6 @@ void HandleHotkeys() {
 
     // Keyboard-only 5-tab Dispatch Board & Settings navigation (no mouse usage needed)
     if (g_config.showLogisticsBoard) {
-                for (int vk = 0x08; vk <= 0xDF; ++vk) {
-                    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-                    const bool edge = down && !g_captureDown[vk];
-                    g_captureDown[vk] = down;
-                    if (edge && IsBindableHotkeyVk(vk)) {
-                        applyBoardAction(BoardKeyAction::CaptureKey, vk);
-                        break;
-                    }
-        std::fill(std::begin(g_captureDown), std::end(g_captureDown), false);
         if (Pressed(VK_ESCAPE)) applyBoardAction(BoardKeyAction::Escape);
         if (g_config.showLogisticsBoard) {
             if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
@@ -1080,10 +1071,9 @@ void HandleHotkeys() {
             svPtr = g_savePtr;
         }
         if (gs.buildOk && gs.base && svPtr) {
-            const StringTable* strPtr = &g_data.strings();
-            std::thread([base = gs.base, gs, svPtr, strPtr]() {
-                DumpLiveSslProbe(base, g_modDir, gs, *svPtr, strPtr);
-            }).detach();
+            // Run diagnostics synchronously on the render thread (rare F6 command). This
+            // serializes probe-file writes and avoids detached-thread lifetime races at unload.
+            DumpLiveSslProbe(gs.base, g_modDir, gs, *svPtr, &g_data.strings());
         }
         Log("dump: base=%p tc=%p vehicle=%p rb=%p addon=%p", reinterpret_cast<void*>(gs.base),
             reinterpret_cast<void*>(gs.truckControl), reinterpret_cast<void*>(gs.vehicle),

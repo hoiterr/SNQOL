@@ -126,8 +126,10 @@ or game files, and it performs **no game-memory writes**.
   - **Select along-the-way pickups & quick wins**: press `Alt+1`..`Alt+4` to
     toggle Quick Win / On-Route suggestions into your active route, `Alt+A` to
     auto-bundle optimal pickups within your slot budget, `Alt+N` to mark the
-    current pickup as loaded, `Alt+S` to cycle slot budget (`2s / 4s / 6s / 8s /
-    ANY`), `Alt+R` to reset loaded pickups, and `Alt+C` to clear bundled stops.
+    current pickup as loaded, `Alt+S` to cycle slot budget (`2 / 4 / 5 / 6 / 8 /
+    Unlimited`), `Alt+R` to reset loaded pickups, `Alt+C` to clear bundled stops,
+    `Alt+K` to toggle Mission Completion vs Bulk Hauling, `Alt+O` to toggle
+    overpack allowance, and `Alt+L` to lock/unlock the active route plan.
     Every hotkey shows a crisp fading top-center confirmation toast.
   - **Precedence-constrained route optimization**: merges shared pickup/dropoff
     zones, automatically inserts task-giver `ACCEPT` prerequisites before dropoff
@@ -285,7 +287,10 @@ required), with optional read-only XInput gamepad `LB` chords
 | `0` / `+` / `-` | cycle 3-level minimap zoom / zoom in / zoom out |
 | `Alt+1`..`Alt+4` | toggle Quick Win / On-Route suggestion into the active route |
 | `Alt+B` | bundle the recommended **Repair Bridge / Roadblock First** job into the route |
-| `Alt+A` / `Alt+N` / `Alt+S` / `Alt+R` / `Alt+C` | auto-bundle / mark loaded / cycle slot budget / reset loaded / clear bundle |
+| `Alt+K` | toggle routing mode: Mission Completion vs Bulk Hauling |
+| `Alt+L` | lock / unlock the active route plan |
+| `Alt+O` | toggle overpack allowance for route bundling |
+| `Alt+A` / `Alt+N` / `Alt+S` / `Alt+R` / `Alt+C` | auto-bundle / mark loaded / cycle slot budget (`Auto / 2 / 4 / 5 / 6 / 8 / Unlimited`) / reset loaded / clear bundle |
 | `[` / `]` (board open) | cycle Dispatch Board tabs (`Tab` / `1`–`6` jump Settings categories; `↑`/`↓`/`←`/`→`/`Enter`/`Backspace`/`Delete` adjust or rebind keys; `F` cycles Mission filters; `Esc` closes) |
 | Cargo Grid board keys | `H` / `←`/`→` cycle Auto → each Bulk Hub → Auto, `S` cycles haul scope, `↑`/`↓` + `Enter` toggle a load leg; `RouteSlotBudgetManual=1` keeps a fixed `RouteSlotBudget` across restarts |
 | `LB` + `D-Pad` / `Back` (optional gamepad) | `D-Up` cycle minimap zoom, `D-Down` cycle HUD density, `D-Left` toggle drawer peek, `D-Right` toggle plan lock, `Back` toggle Dispatch Board |

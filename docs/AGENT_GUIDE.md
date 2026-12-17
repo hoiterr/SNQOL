@@ -32,21 +32,19 @@ write game memory.
 
 ## 2. Build and test
 
-Host tests (Linux clang, no game):
+Host tests (Linux clang, no game): build everything through CMake/CTest so the split
+`src/logistics/*.cpp` translation units stay linked correctly.
 
 ```bash
-clang++ -std=c++20 -O1 -Ithird_party -Ithird_party/imgui -Isrc \
-  tools/snapshot.cpp src/text.cpp src/logistics.cpp src/road_graph.cpp src/progression.cpp \
-  src/ui.cpp third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp \
-  third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp -o /tmp/snapshot
-/tmp/snapshot /tmp/sr/snapshots        # expect 23 PASS, 0 FAIL
-
-clang++ -std=c++20 -O1 -Ithird_party -Ithird_party/imgui -Isrc \
-  tools/test_horizon.cpp src/text.cpp src/logistics.cpp src/road_graph.cpp src/progression.cpp \
-  src/ui.cpp third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp \
-  third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp -o /tmp/test_horizon
-/tmp/test_horizon                      # expect 7 PASS, 0 FAIL
+cmake -S . -B /tmp/vxnqr-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build /tmp/vxnqr-cmake --parallel
+ctest --test-dir /tmp/vxnqr-cmake --output-on-failure   # expect 7/7 suites passing
 ```
+
+Test binaries: `snapshot`, `test_horizon`, `test_safety`, `test_ui_theme`,
+`test_config_keyboard`, `test_game_resolvers`, `test_copilot_advisors`. `test_horizon`
+writes verification PNGs under `/tmp` and expects the repo root as cwd (CTest sets this).
 
 Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-mingw` or
 `tools/toolchain`):
@@ -55,6 +53,9 @@ Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-min
 ./build.sh        # -> dist/VXNQRQoL.asi + dist/dinput8.dll
 ./install.sh      # copies into the local Steam install; not needed by other agents
 ```
+
+Existing `VXNQRQoL.ini` files are preserved by `install.sh`; it migrates only the legacy
+default `HotkeyCycleRouteMode=77` (Alt+M) to `75` (Alt+K) and keeps a backup.
 
 `dist/` binaries are committed. Rebuild and re-commit them with source changes that affect
 the ASI, so the repo is runnable without a toolchain.

@@ -698,6 +698,41 @@ void TestGamepadChordTracker() {
     poller.Shutdown();
 }
 
+void TestHotkeyCaptureEdgeDetector() {
+    HotkeyCaptureEdgeDetector det;
+    bool down[256]{};
+    // Enter is still physically held when capture mode opens (the normal Enter->capture path).
+    down[0x0D] = true;
+    CHECK(det.Poll(down) == 0);  // first poll primes from held keys
+    CHECK(det.Poll(down) == 0);  // held Enter must not be captured
+    down[0x0D] = false;
+    CHECK(det.Poll(down) == 0);  // release clears the edge tracker
+    down[0x0D] = true;
+    CHECK(det.Poll(down) == 0x0D);  // deliberate re-press is captured
+
+    // Any key held while entering capture (e.g. 'W' while driving) is ignored until re-pressed.
+    det.Reset();
+    bool heldW[256]{};
+    heldW['W'] = true;
+    CHECK(det.Poll(heldW) == 0);
+    CHECK(det.Poll(heldW) == 0);
+    bool pressK[256]{};
+    pressK[0x12] = true;  // Alt held
+    pressK['K'] = true;   // new key pressed while another key remains held
+    CHECK(det.Poll(pressK) == 'K');
+
+    // Non-bindable modifier edges are ignored but still consumed.
+    det.Reset();
+    bool modOnly[256]{};
+    CHECK(det.Poll(modOnly) == 0);
+    modOnly[0x12] = true;
+    CHECK(det.Poll(modOnly) == 0);
+    bool modAndF9[256]{};
+    modAndF9[0x12] = true;
+    modAndF9[0x78] = true;
+    CHECK(det.Poll(modAndF9) == 0x78);
+}
+
 void TestBoardKeySwallowPredicates() {
     // Board closed: never swallow
     CHECK(!ShouldSwallowBoardKey(true, 0x1B, false, kBoardTabSettings, false, false, false));
@@ -783,6 +818,7 @@ int main() {
     TestBoardKeyboardNavigation();
     TestSettingsOffscreenImGuiRender();
     TestGamepadChordTracker();
+    TestHotkeyCaptureEdgeDetector();
     TestBoardKeySwallowPredicates();
 
     if (g_failures > 0) {

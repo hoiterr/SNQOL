@@ -35,6 +35,22 @@ struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 
+// All decoded marker positions identical across multiple distinct markers is the signature of a
+// failed Vector3d decode (observed live: every marker on 4 maps decoded to (0,0,39.9)). Treat such
+// a set as unresolved rather than poisoning live vehicle positions.
+inline bool AreMarkerPositionsDegenerate(const std::vector<Vec3>& positions) {
+    if (positions.size() < 2) return false;
+    const Vec3& p0 = positions[0];
+    for (size_t i = 1; i < positions.size(); ++i) {
+        if (std::fabs(positions[i].x - p0.x) > 0.01f ||
+            std::fabs(positions[i].y - p0.y) > 0.01f ||
+            std::fabs(positions[i].z - p0.z) > 0.01f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Quat {
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
 };
@@ -596,10 +612,97 @@ struct Waypoint {
 struct CarriedCargo {
     std::string cargoId;
     int packedCount = 0;   // snapped into truck/trailer bed slots
-    int looseCount = 0;    // unpacked / overpacked / crane-held within overpackRadiusMeters of truck
+    int looseCount = 0;    // rig-envelope loose/overpacked or crane-held cargo only
     float minDistMeters = 0.0f;
     bool rigEnvelope = false;  // true when loose cargo qualified via truck+trailer rig envelope
     int total() const { return packedCount + looseCount; }
+};
+
+// Proximity envelope for loose cargo that is actually riding on the rig. World cargo outside
+// this envelope stays a world pickup spot; it must never be counted as onboard cargo (yard
+// stock, log piles and roadside crates are routinely inside the wider scan radius).
+inline constexpr float kOnboardLooseMaxHorizMeters = 6.5f;
+inline constexpr float kOnboardLooseMaxVertMeters = 4.0f;
+
+// Rig-aware loose-cargo envelope. Without a trailer this is the tight bed sphere; with an
+// attached trailer it also covers the trailer bed behind the tractor (semi-trailers run long).
+inline bool IsPointInRigLooseEnvelope(const Vec3& cargoPos, const Vec3& truckPos,
+                                      const Vec3& forward, bool trailerAttached) {
+    const float dx = cargoPos.x - truckPos.x;
+    const float dz = cargoPos.z - truckPos.z;
+    const float dy = std::fabs(cargoPos.y - truckPos.y);
+    const float fwdLen = std::hypot(forward.x, forward.z);
+    if (!trailerAttached || fwdLen < 1e-3f) {
+        return std::hypot(dx, dz) <= kOnboardLooseMaxHorizMeters &&
+               dy <= kOnboardLooseMaxVertMeters;
+    }
+    const float fx = forward.x / fwdLen;
+    const float fz = forward.z / fwdLen;
+    const float fwdDot = dx * fx + dz * fz;
+    const float rightDot = dx * (-fz) + dz * fx;
+    if (fwdDot >= -4.5f && fwdDot <= 3.5f && std::fabs(rightDot) <= 3.0f &&
+        dy <= kOnboardLooseMaxVertMeters) {
+        return true;
+    }
+    // Trailer bed behind the tractor: bounded to a realistic trailer length/width/height so
+    // roadside log piles sitting behind a hitched trailer are not counted as onboard cargo.
+    if (fwdDot >= -16.0f && fwdDot <= -1.0f && std::fabs(rightDot) <= 3.2f && dy <= 3.6f) {
+        return true;
+    }
+    return false;
+}
+
+// Medium/short/long logs are physically individual trunks in level cargo; 3 logs = 1 deliverable
+// cargo unit. `rawRigTrunks` may include the physical logs backing HUD packed slots, so subtract
+// packed loads to avoid double-counting strapped or packed logs on the rig/trailer.
+inline int ComputeLooseLogLoadsOnRig(int rawRigTrunks, int packedLoads) {
+    if (rawRigTrunks <= 0) return 0;
+    return std::max(0, rawRigTrunks / 3 - std::max(0, packedLoads));
+}
+
+inline CarriedCargo SanitizeOnboardCarriedCargo(const CarriedCargo& cc) {
+    CarriedCargo out = cc;
+    if (out.looseCount > 0 && !out.rigEnvelope &&
+        out.minDistMeters > kOnboardLooseMaxHorizMeters) {
+        out.looseCount = 0;
+    }
+    return out;
+}
+
+// Confirms HUD cargo-slot views are genuinely empty across consecutive stable readings before
+// clearing inferred packed counts. Truck/trailer slot-pool rebuilds briefly show all
+// placeholders for one tick (observed live), which must not wipe authoritative cargo state.
+struct HudSlotTopologyKey {
+    uintptr_t view = 0;
+    size_t truckSlotCount = 0;
+    size_t takenSlotCount = 0;
+    bool trailerAttached = false;
+    int truckCapSlots = 0;
+    int trailerCapSlots = 0;
+    bool operator==(const HudSlotTopologyKey&) const = default;
+};
+
+struct HudEmptyReadDebouncer {
+    HudSlotTopologyKey lastTopo{};
+    bool hasLast = false;
+    int consecutiveEmpty = 0;
+
+    bool Observe(const HudSlotTopologyKey& topo, size_t occupiedSlots) {
+        if (occupiedSlots > 0) {
+            consecutiveEmpty = 0;
+            return false;
+        }
+        if (hasLast && topo == lastTopo) {
+            ++consecutiveEmpty;
+        } else {
+            lastTopo = topo;
+            hasLast = true;
+            consecutiveEmpty = 1;
+        }
+        return consecutiveEmpty >= 2;
+    }
+
+    void Reset() { *this = HudEmptyReadDebouncer{}; }
 };
 
 struct SlowSaveData {

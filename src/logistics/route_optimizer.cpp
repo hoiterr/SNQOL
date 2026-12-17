@@ -2441,19 +2441,13 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                                        ? ctx.level.FindZone(ctx.out.tracked.targetZoneId)
                                        : nullptr;
         bool addedTrackedLeg = false;
+        // Tracked mission work is never filler: keep its cargo source chain (including remote
+        // gateways, world cargo, preloaded trailers and crafts) AND its non-cargo objectives even
+        // while Bulk Hauling bundles hub-sourced jobs. Bulk filler is added afterwards within the
+        // remaining slot budget, so tracked requirements are never silently dropped.
         EmitTrackedCargoLegs(ctx, fallbackDrop, remainingCarried, remainingZoneStock, legs,
                              extraReloadHints, addedTrackedLeg);
-        if (haulingWithBulkLegs && !ctx.bulkHubZoneId.empty()) {
-            // Keep tracked cargo legs that load at the chosen Bulk Hub (or deliver onboard cargo),
-            // and drop unrelated off-hub/cross-map pickups so Bulk Hauling stays 1-stop fill & drop.
-            std::erase_if(legs, [&](const LegSpec& leg) {
-                return leg.hasPickup && leg.pickupZoneId != ctx.bulkHubZoneId;
-            });
-            extraReloadHints.clear();
-        }
-        if (!haulingWithBulkLegs) {
-            EmitTrackedNonCargoLegs(ctx, fallbackDrop, extraReloadHints, legs, addedTrackedLeg);
-        }
+        EmitTrackedNonCargoLegs(ctx, fallbackDrop, extraReloadHints, legs, addedTrackedLeg);
     } else if (ctx.out.tracked.hasTracked && !ctx.out.tracked.onCurrentMap &&
                !ctx.out.tracked.mapId.empty() && !haulingWithBulkLegs) {
         EmitCrossMapReturnLegs(ctx, remainingCarried, legs);
@@ -2499,9 +2493,133 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
     const std::vector<int> bestOrder =
         SolvePrecedenceTspOrder(ctx, rawStops, doneStops, pendingStops, initCarried);
 
+    // In Hauling mode the campaign trail may already hold the chosen bulk hub's
+    // filler trip (pickup + dropoffs) composed in EvaluateOpportunities. Build
+    // the normal tracked route first, then append that filler leg (deduped by
+    // kind+zone) so tracked off-hub work and the bulk filler coexist.
+    const std::vector<RouteStop> bulkStops =
+        ctx.routeMode == RouteMode::Hauling ? ctx.out.route.stops : std::vector<RouteStop>{};
+
     ctx.out.route = AssembleFinalRoutePlan(
         ctx, rawStops, doneStops, pendingStops, bestOrder, initCarried, separateTripsMeters,
         bundledQuestIds, autoSuggestedRoute, autoSuggestedTitle, extraReloadHints);
+
+    if (!bulkStops.empty()) {
+        RoutePlan& plan = ctx.out.route;
+        // Same-zone pickups merge into one load stop (one visit loads everything sold there).
+        // Dropoffs/accepts are only skipped when an existing stop already covers their exact
+        // cargo/quest items; two different jobs at one delivery zone keep separate stops.
+        auto mergeOrCover = [&](const RouteStop& bs) -> bool {
+            for (RouteStop& rs : plan.stops) {
+                if (rs.completed || rs.kind != bs.kind || rs.zoneId != bs.zoneId) continue;
+                if (bs.items.empty()) {
+                    if (rs.items.empty() && rs.headline == bs.headline) return true;
+                    continue;
+                }
+                // Aggregate per (cargo, quest): legacy auto-suggested route items carry
+                // stageIndex -1 for the same physical job as a stage-tagged campaign item.
+                std::map<std::pair<std::string, std::string>, int> bulkCounts;
+                std::map<std::pair<std::string, std::string>, int> bulkSlots;
+                for (const RouteStopItem& bi : bs.items) {
+                    const auto key = std::make_pair(bi.cargoId, bi.questId);
+                    bulkCounts[key] += std::max(0, bi.count);
+                    bulkSlots[key] += std::max(0, bi.slots);
+                }
+                std::map<std::pair<std::string, std::string>, int> existingCounts;
+                for (const RouteStopItem& ri : rs.items) {
+                    existingCounts[std::make_pair(ri.cargoId, ri.questId)] +=
+                        std::max(0, ri.count);
+                }
+                bool allCovered = true;
+                for (const auto& [key, need] : bulkCounts) {
+                    if (existingCounts[key] < need) {
+                        allCovered = false;
+                        break;
+                    }
+                }
+                if (allCovered) return true;
+                if (rs.kind != RouteStopKind::Pickup) continue;
+                bool changed = false;
+                for (const auto& [key, need] : bulkCounts) {
+                    RouteStopItem* match = nullptr;
+                    for (RouteStopItem& ri : rs.items) {
+                        if (ri.cargoId == key.first && ri.questId == key.second) {
+                            match = &ri;
+                            break;
+                        }
+                    }
+                    if (match == nullptr) {
+                        const auto bit = std::find_if(
+                            bs.items.begin(), bs.items.end(), [&](const RouteStopItem& bi) {
+                                return bi.cargoId == key.first && bi.questId == key.second;
+                            });
+                        if (bit != bs.items.end()) {
+                            rs.items.push_back(*bit);
+                            changed = true;
+                        }
+                    } else if (match->count < need) {
+                        match->count = need;
+                        match->slots = bulkSlots[key];
+                        for (const RouteStopItem& bi : bs.items) {
+                            if (bi.cargoId == key.first && bi.questId == key.second) {
+                                match->stageIndex = bi.stageIndex;
+                                match->note = bi.note;
+                                break;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    int slotsSum = 0;
+                    for (const RouteStopItem& ri : rs.items) slotsSum += std::max(0, ri.slots);
+                    rs.deltaSlots = slotsSum;
+                    if (!bs.detail.empty()) {
+                        if (!rs.detail.empty()) rs.detail += " + ";
+                        rs.detail += bs.detail;
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
+        for (RouteStop bs : bulkStops) {
+            if (mergeOrCover(bs)) continue;
+            if (plan.activeStopIndex < 0) {
+                plan.activeStopIndex = static_cast<int>(plan.stops.size());
+            }
+            bs.stepNumber = static_cast<int>(plan.stops.size()) + 1;
+            bs.distFromPrev = plan.stops.empty()
+                ? 0.0f
+                : Dist2D(bs.x - plan.stops.back().x, bs.z - plan.stops.back().z);
+            plan.stops.push_back(std::move(bs));
+        }
+        float prevX = ctx.gs.position.x;
+        float prevZ = ctx.gs.position.z;
+        int carried = initCarried;
+        int peak = carried;
+        plan.totalMeters = 0.0f;
+        for (size_t k = 0; k < plan.stops.size(); ++k) {
+            RouteStop& st = plan.stops[k];
+            st.stepNumber = static_cast<int>(k) + 1;
+            st.distFromPrev = Dist2D(st.x - prevX, st.z - prevZ);
+            plan.totalMeters += st.distFromPrev;
+            carried = std::max(0, carried + st.deltaSlots);
+            peak = std::max(peak, carried);
+            if (ctx.slotBudget > 0 && carried > ctx.slotBudget) {
+                st.overpackSlots = carried - ctx.slotBudget;
+            } else {
+                st.overpackSlots = 0;
+            }
+            prevX = st.x;
+            prevZ = st.z;
+        }
+        plan.peakSlots = peak;
+        plan.hasBundled = true;
+        plan.active = !plan.stops.empty();
+    } else {
+        return;
+    }
 }
 
 }  // namespace logistics_detail
@@ -2606,7 +2724,11 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
     for (const auto& [cid, cc] : save.carriedCargos) {
         if (cc.total() <= 0) continue;
         if (isLockedYardStock(cid, cc)) continue;
-        effectiveLockedCarried.emplace(cid, cc);
+        // Off-bed loose cargo beyond the rig's onboard envelope is world/yard cargo,
+        // not onboard cargo, even while the truck is moving.
+        const CarriedCargo eff = SanitizeOnboardCarriedCargo(cc);
+        if (eff.total() <= 0) continue;
+        effectiveLockedCarried.emplace(cid, eff);
     }
 
     if (hasLockIdentity) {

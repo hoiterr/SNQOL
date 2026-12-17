@@ -435,6 +435,13 @@ void ComputeRigCapacityAndBudget(LogisticsBuildContext& ctx);
 void SolveTrackedMission(LogisticsBuildContext& ctx);
 void BuildAfterDropPreview(LogisticsBuildContext& ctx);
 
+// --- Stage 3.5: campaign_planner.cpp ---
+// Full region/stage quest forecast, map/gateway graph, unlock chain, and mode-specific
+// multi-trip / campaign itinerary planning.
+void BuildCampaignHorizon(LogisticsBuildContext& ctx);
+void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx);
+bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx);
+
 // --- Stage 4: opportunities.cpp ---
 void EvaluateOpportunities(LogisticsBuildContext& ctx);
 

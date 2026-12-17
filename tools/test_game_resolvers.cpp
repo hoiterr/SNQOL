@@ -3,6 +3,7 @@
 // singleton discovery, and fail-safe HUD auto-hide decision logic (pure C++20, Linux-runnable).
 #include "game/sig_scan.h"
 #include "game/ssl_schema.h"
+#include "types.h"
 
 #include <cassert>
 #include <cstdint>
@@ -449,14 +450,62 @@ void TestSplitHudCargoSlotCapacity() {
     std::cout << "[PASS] SplitHudCargoSlotCapacity & InferTrailerSlotsFromName\n";
 }
 
+void TestOnboardCargoEnvelopeAndHudDebounce() {
+    // Loose cargo riding on the rig is kept; off-bed loose cargo is stripped while packed stays.
+    const CarriedCargo bed{"CargoWoodenPlanks", 1, 2, 3.0f};
+    const CarriedCargo bedEff = SanitizeOnboardCarriedCargo(bed);
+    assert(bedEff.packedCount == 1 && bedEff.looseCount == 2 && bedEff.total() == 3);
+    const CarriedCargo offBed{"CargoWoodenPlanks", 1, 2, 10.0f};
+    const CarriedCargo offEff = SanitizeOnboardCarriedCargo(offBed);
+    assert(offEff.packedCount == 1 && offEff.looseCount == 0 && offEff.total() == 1);
+    const CarriedCargo craneHeld{"CargoWoodenPlanks", 0, 1, 0.0f};
+    assert(SanitizeOnboardCarriedCargo(craneHeld).total() == 1);
     // Loose cargo qualified through the truck+trailer rig envelope survives sanitization even
     // when its scalar distance from the tractor exceeds the 6.5m bed sphere.
     CarriedCargo trailerLoose{"CargoLogsMedium", 1, 1, 12.0f};
     trailerLoose.rigEnvelope = true;
     assert(SanitizeOnboardCarriedCargo(trailerLoose).looseCount == 1);
+
+    // Degenerate marker decodes (every marker at the same constant) must be rejected.
+    assert(!AreMarkerPositionsDegenerate(std::vector<Vec3>{}));
+    assert(!AreMarkerPositionsDegenerate(std::vector<Vec3>{Vec3{0.0f, 0.0f, 39.9f}}));
+    assert(AreMarkerPositionsDegenerate(std::vector<Vec3>{
+        Vec3{0.0f, 0.0f, 39.9f}, Vec3{0.0f, 0.0f, 39.9f}, Vec3{0.0f, 0.0f, 39.9f}}));
+    assert(!AreMarkerPositionsDegenerate(
+        std::vector<Vec3>{Vec3{0.0f, 0.0f, 39.9f}, Vec3{1.0f, 0.0f, 39.9f}}));
+
+    // Rig envelope: attached trailer covers strapped logs behind the tractor; without a trailer
+    // only the tight bed sphere applies. 6 strapped logs = 2 loads, minus HUD packed = loose.
+    const Vec3 truckPos{0.0f, 0.0f, 0.0f};
+    const Vec3 forward{1.0f, 0.0f, 0.0f};
+    assert(IsPointInRigLooseEnvelope(Vec3{3.0f, 0.0f, 0.0f}, truckPos, forward, false));
+    assert(!IsPointInRigLooseEnvelope(Vec3{-10.0f, 1.0f, 0.0f}, truckPos, forward, false));
+    assert(IsPointInRigLooseEnvelope(Vec3{-10.0f, 1.0f, 0.0f}, truckPos, forward, true));
+    assert(IsPointInRigLooseEnvelope(Vec3{-16.0f, 2.0f, 3.0f}, truckPos, forward, true));
+    assert(!IsPointInRigLooseEnvelope(Vec3{-10.0f, 1.0f, 8.0f}, truckPos, forward, true));
     // Tightened trailer box rejects roadside piles wider than the trailer bed.
     assert(!IsPointInRigLooseEnvelope(Vec3{-10.0f, 1.0f, 4.0f}, truckPos, forward, true));
     assert(!IsPointInRigLooseEnvelope(Vec3{-16.5f, 1.0f, 0.0f}, truckPos, forward, true));
+    assert(ComputeLooseLogLoadsOnRig(6, 1) == 1);
+    assert(ComputeLooseLogLoadsOnRig(6, 2) == 0);
+    assert(ComputeLooseLogLoadsOnRig(6, 0) == 2);
+    assert(ComputeLooseLogLoadsOnRig(3, 1) == 0);
+
+    // HUD empty-read debounce: one transient placeholder tick must not clear packed state.
+    HudEmptyReadDebouncer deb;
+    const HudSlotTopologyKey topoA{0x1000, 2, 4, true, 2, 2};
+    const HudSlotTopologyKey topoB{0x1000, 1, 3, true, 1, 2};  // slot-pool rebuild tick
+    assert(!deb.Observe(topoA, 0));  // first empty read: not confirmed yet
+    assert(deb.Observe(topoA, 0));   // second stable empty read: confirmed
+    assert(!deb.Observe(topoB, 0));  // topology changed: streak restarts
+    assert(!deb.Observe(topoA, 0));  // topology changed back: still needs 2 stable reads
+    assert(deb.Observe(topoA, 0));
+    assert(!deb.Observe(topoA, 1));  // occupied reset
+    assert(!deb.Observe(topoA, 0));
+    assert(deb.Observe(topoA, 0));
+    std::cout << "[PASS] Onboard cargo envelope & HUD empty-read debounce\n";
+}
+
 void TestNativeCapabilitiesDegradation() {
     PatchFallbackAddresses a;
     assert(!a.Capabilities().HasAny());
@@ -495,6 +544,7 @@ int main() {
     TestShouldAutoHideHudMatrix();
     TestNormalizeTruckIntegrity();
     TestSplitHudCargoSlotCapacity();
+    TestOnboardCargoEnvelopeAndHudDebounce();
     TestNativeCapabilitiesDegradation();
     std::cout << "ALL Phase 4A game resolver tests PASSED!\n";
     return 0;

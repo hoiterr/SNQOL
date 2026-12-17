@@ -1198,6 +1198,15 @@ void ScanOpenQuests(LogisticsBuildContext& ctx, std::vector<TripSuggestion>& tri
             (activeIt != ctx.activeById.end()) ? activeIt->second : nullptr;
         const bool isActive = (activeObj != nullptr);
 
+        const HorizonUnlockStep* campaignUnlock = nullptr;
+        if (ctx.out.campaign.valid && !isTracked && !isActive) {
+            for (const HorizonUnlockStep& step : ctx.out.campaign.unlockSteps) {
+                if (step.questId == q.id) {
+                    campaignUnlock = &step;
+                    break;
+                }
+            }
+        }
         QuestStatus status = QuestStatus::Unaccepted;
         if (isTracked) {
             status = QuestStatus::Tracked;
@@ -1208,7 +1217,7 @@ void ScanOpenQuests(LogisticsBuildContext& ctx, std::vector<TripSuggestion>& tri
             // cannot be bundled along the way until explicitly started at their trigger).
             if (q.kind == "contest") continue;
             if (QuestBlocked(q, ctx.save)) continue;
-            if (!ctx.cfg.showUnacceptedQuests) continue;
+            if (!ctx.cfg.showUnacceptedQuests && campaignUnlock == nullptr) continue;
             if (q.kind == "contract") status = QuestStatus::Contract;
             else if (ctx.save.HasDiscoveredQuest(q.id)) status = QuestStatus::Discovered;
             else status = QuestStatus::Unaccepted;
@@ -1373,6 +1382,14 @@ void ScanOpenQuests(LogisticsBuildContext& ctx, std::vector<TripSuggestion>& tri
                 unlocksTrackedIt != ctx.trackedUnlockableQuests.end()) {
                 bonus.unlocksTrackedCargo = true;
                 bonus.unlocksTrackedCargoName = unlocksTrackedIt->second;
+            }
+            if (campaignUnlock != nullptr) {
+                bonus.unlocksTrackedCargo = true;
+                if (bonus.unlocksTrackedCargoName.empty()) {
+                    bonus.unlocksTrackedCargoName = !campaignUnlock->cargoId.empty()
+                        ? ctx.strings.CargoName(campaignUnlock->cargoId)
+                        : campaignUnlock->reason;
+                }
             }
             int unlocksDownstream = 0;
             if (const auto dit = ctx.directUnlocksCount.find(q.id);
@@ -2762,8 +2779,12 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
         const bool blocked = !isAct && QuestBlocked(q, ctx.save);
         size_t startStage = 0;
         if (!blocked) {
-            const int curIdx = isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
-            startStage = static_cast<size_t>(std::max(0, curIdx) + 1);
+            if (isAct) {
+                const int curIdx = MatchStage(q, aIt->second->zones, aIt->second);
+                startStage = curIdx < 0 ? 1 : static_cast<size_t>(curIdx + 1);
+            } else {
+                startStage = 1;  // stage 0 is emitted as the open-job candidate
+            }
         }
         const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
         for (size_t si = startStage; si < q.stages.size(); ++si) {
@@ -3005,8 +3026,12 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
         if (blocked && scope < 2) continue;
         size_t startStage = 0;
         if (!blocked) {
-            const int curIdx = isAct ? MatchStage(q, aIt->second->zones, aIt->second) : 0;
-            startStage = static_cast<size_t>(std::max(0, curIdx) + 1);
+            if (isAct) {
+                const int curIdx = MatchStage(q, aIt->second->zones, aIt->second);
+                startStage = curIdx < 0 ? 1 : static_cast<size_t>(curIdx + 1);
+            } else {
+                startStage = 1;  // stage 0 is emitted as the open-job candidate
+            }
         }
         if (startStage >= q.stages.size()) continue;
 
@@ -3307,19 +3332,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
 
     int trackedSlotsForBase = 0;
     if (ctx.out.tracked.hasTracked && ctx.out.tracked.onCurrentMap) {
-        if (haulAutoFill && !ctx.bulkHubZoneId.empty()) {
-            for (const TrackedCargoRow& row : ctx.out.tracked.cargoRows) {
-                if (row.kind != TrackedRowKind::Cargo || row.completed || row.slots < 0) continue;
-                const int rem = std::max(0, row.aim - row.cur - (row.onTruckPacked + row.onTruckLoose));
-                if (rem <= 0) continue;
-                if (row.hasLocalSource && !row.sourceIsCraft && !row.sourceIsWorldCargo &&
-                    row.sourceZoneId == ctx.bulkHubZoneId) {
-                    trackedSlotsForBase += rem * std::max(1, row.slots);
-                }
-            }
-        } else {
-            trackedSlotsForBase = ctx.out.tracked.totalRemainingSlots;
-        }
+        // Bulk Hauling preserves all tracked mission legs (including off-hub sources), so their
+        // remaining pickup slots must be reserved before bulk-hub filler is bundled.
+        trackedSlotsForBase = ctx.out.tracked.totalRemainingSlots;
     }
     const int baseTrackedSlots = ctx.out.tracked.occupiedSlots + trackedSlotsForBase;
     int bundledSlotsUsed = baseTrackedSlots;
@@ -3494,6 +3509,10 @@ void EvaluateOpportunities(LogisticsBuildContext& ctx) {
     SortAllOpenQuests(ctx);
     ApplySmartOnboardMode(ctx, tripCandidates);
     ApplyBulkHaulingMode(ctx, tripCandidates);
+    // Horizon multi-trip plan: replace the load plan with the chosen hub's primary
+    // same-map trip and materialize its stops for OptimizeRoutePlan's bulk merge.
+    ApplyCampaignHaulPlanToOutput(ctx);
+    ApplyCampaignRouteToOutput(ctx);
     RefineAndSelectQuickWins(ctx, tripCandidates);
 }
 

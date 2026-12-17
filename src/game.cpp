@@ -2467,8 +2467,14 @@ void ReadLiveCarriedCargos(uintptr_t base, uintptr_t rigidBodyVtableRva, uintptr
             if (diag) ++diag->missingPos;
             continue;
         }
-        const float effHoriz = !slotName.empty() ? maxPackedHoriz : maxHoriz;
-        if (horizDist > effHoriz || dy > kMaxVertMeters) {
+        const bool isPackedSlot = !slotName.empty();
+        if (isPackedSlot) {
+            if (horizDist > maxPackedHoriz || dy > kMaxVertMeters) {
+                if (diag) ++diag->outOfRange;
+                continue;
+            }
+        } else if (!IsPointInRigLooseEnvelope(cargoPos, truckPos, truckForward,
+                                               trailerAttached)) {
             if (diag) ++diag->outOfRange;
             continue;
         }
@@ -2654,6 +2660,8 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
                 std::vector<std::pair<std::string, SslVal>> mEntries;
                 if (ReadSslDict(poolBase, markersDict, mEntries, 1024)) {
                     int dumped = 0;
+                    std::vector<Vec3> allMarkerPositions;
+                    std::vector<std::pair<std::string, Vec3>> objectiveCandidates;
                     for (const auto& [mkey, mv] : mEntries) {
                         if (mv.tag() != kSslTagObject) continue;
                         SslObjHeader mdh;
@@ -2670,8 +2678,9 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
                         const bool hasPos =
                             ReadSslField(mv.ptr(), 4, posVal) &&
                             TryExtractSslVec3(poolBase, posVal, pos);
+                        if (hasPos) allMarkerPositions.push_back(pos);
                         if (isObj && !id.empty() && hasPos) {
-                            out.liveObjectivePositions[id] = pos;
+                            objectiveCandidates.emplace_back(id, pos);
                         }
                         if (probeLines && (isObj || dumped < 8)) {
                             std::string iconName;
@@ -2684,6 +2693,21 @@ void ReadIngameMarkersAndTrailer(uintptr_t poolBase, uintptr_t gameSession, Save
                             probeLines->emplace_back(buf);
                             ++dumped;
                         }
+                    }
+                    const bool degenerate = AreMarkerPositionsDegenerate(allMarkerPositions);
+                    if (!degenerate) {
+                        for (const auto& [id, pos] : objectiveCandidates) {
+                            out.liveObjectivePositions[id] = pos;
+                        }
+                    }
+                    if (probeLines) {
+                        char pbuf[192];
+                        std::snprintf(pbuf, sizeof(pbuf),
+                                      "  markerPositions=%s decoded=%zu accepted=%zu",
+                                      degenerate ? "rejected-constant" : "accepted",
+                                      allMarkerPositions.size(),
+                                      degenerate ? size_t{0} : objectiveCandidates.size());
+                        probeLines->emplace_back(pbuf);
                     }
                 }
             }
@@ -3148,6 +3172,23 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     out.packedSlotWidth = occupiedSlotWidthUnits;
     out.cargoTelemetryRead = true;
 
+    static thread_local std::string s_lastHud;
+    static thread_local HudEmptyReadDebouncer s_emptyDebounce;
+    static thread_local std::string s_debounceTruckHint;
+    if (s_debounceTruckHint != truckIdHint) {
+        s_debounceTruckHint = truckIdHint;
+        s_emptyDebounce.Reset();
+    }
+    const HudSlotTopologyKey topo{view, truckSlotSet.size(), slots.size(), out.trailerAttached,
+                                  truckCapSlots, trailerCapSlots};
+    bool confirmedEmpty = false;
+    if (allowClearTracker && ctrlEnabled && !isHideMode && !isOnFadeOut) {
+        confirmedEmpty = s_emptyDebounce.Observe(topo, occupiedSlots);
+    } else if (allowClearTracker) {
+        // Hidden/fading/probe reads must not pre-charge the empty-read streak.
+        s_emptyDebounce.Reset();
+    }
+
     static thread_local uintptr_t s_lastSlotDiagView = 0;
     static thread_local size_t s_lastTruckSlots = static_cast<size_t>(-1);
     static thread_local size_t s_lastTakenSlots = static_cast<size_t>(-1);
@@ -3176,12 +3217,16 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
     }
 
     if (occupiedSlots == 0) {
-        // When the HUD cargo slots are visibly active and show zero occupied cargo slots,
-        // clear stale inferred packed counts so an empty bed does not stay marked loaded.
-        if (ctrlEnabled && !isHideMode && !isOnFadeOut) {
+        // Only clear packed state after consecutive empty reads with a stable slot topology;
+        // slot-pool rebuilds during trailer/truck transitions briefly report all placeholders.
+        if (confirmedEmpty && ctrlEnabled && !isHideMode && !isOnFadeOut) {
             for (auto& [id, rec] : out.carriedCargos) rec.packedCount = 0;
             if (allowClearTracker) {
                 SyncHudPackedCargo(g_packedCargo, {});
+            }
+            if (!s_lastHud.empty()) {
+                s_lastHud.clear();
+                Log("live-save: hud packed []");
             }
             out.totalCarriedUnits = 0;
             out.totalLooseUnits = 0;
@@ -3206,7 +3251,6 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
         return false;
     }
 
-    static thread_local std::string s_lastHud;
     std::string detail;
     for (const auto& [id, n] : packed) {
         if (!detail.empty()) detail += ", ";
@@ -3338,12 +3382,13 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
             out.worldCargoPositions[cargoId].push_back(cargoPos);
         }
         float horizDist = -1.0f;
+        float vertDist = 0.0f;
         if (havePos) {
             const float dx = cargoPos.x - truckPos.x;
-            const float dy = std::fabs(cargoPos.y - truckPos.y);
+            vertDist = std::fabs(cargoPos.y - truckPos.y);
             const float dz = cargoPos.z - truckPos.z;
             horizDist = std::sqrt(dx * dx + dz * dz);
-            if (horizDist > maxHoriz || dy > kMaxVertMeters) havePos = false;
+            if (horizDist > maxHoriz || vertDist > kMaxVertMeters) havePos = false;
         }
         if (diag && diag->samples.size() < 12) {
             CargoProbeEntity s;
@@ -3368,6 +3413,12 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
         if (diag) ++diag->matchedCarried;
 
         ++nearby;
+        // Only cargo inside the rig's own loose-cargo envelope is treated as carried. Wider
+        // nearby units are world cargo (pickup spots / yard stock) and remain in
+        // worldCargoPositions only.
+        if (!IsPointInRigLooseEnvelope(cargoPos, truckPos, truckForward, trailerAttached)) {
+            continue;
+        }
         auto& rec = out.carriedCargos[cargoId];
         if (rec.cargoId.empty()) {
             rec.cargoId = cargoId;
@@ -5211,6 +5262,12 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
         int coherenceIdxTracked = -1;
         std::string preSaveLevel;
         std::string preSaveTracked;
+        int coherenceIdxCtrlTracked = -1;
+        int coherenceIdxObjCurrentLevel = -1;
+        bool preCtrlTrackedOk = false;
+        bool preObjLevelOk = false;
+        std::string preCtrlTracked;
+        std::string preObjLevel;
         if (saveValid) {
             SslObjHeader soh;
             const uintptr_t saveCls =
@@ -5439,15 +5496,21 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 ResolveSslFieldIdx(osCls, SslFields::kObjStatusDiscoveredObj);
             const int idxCurrentLevel =
                 ResolveSslFieldIdx(osCls, SslFields::kObjStatusCurrentLevel);
+            coherenceIdxCtrlTracked = idxCtrlTracked;
+            coherenceIdxObjCurrentLevel = idxCurrentLevel;
 
             std::string ctrlTracked;
             if (ReadFieldString(g_sslCache.trackedCtrlObj, idxCtrlTracked, ctrlTracked)) {
-                fresh.tracked = std::move(ctrlTracked);
+                fresh.tracked = ctrlTracked;
+                preCtrlTracked = ctrlTracked;
+                preCtrlTrackedOk = true;
             }
             std::string liveObjLevel;
             if (ReadFieldString(objStatusMng, idxCurrentLevel, liveObjLevel) &&
                 !liveObjLevel.empty()) {
-                fresh.lastLevel = std::move(liveObjLevel);
+                fresh.lastLevel = liveObjLevel;
+                preObjLevel = liveObjLevel;
+                preObjLevelOk = true;
             }
 
             // objFinished: dict<string, bool> — union with SaveObject.finishedObjs
@@ -5516,14 +5579,29 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             // never drops deliveredNow back to 0 and triggers false crane-hold resets.
             static int s_hwSlot = -1;
             static std::string s_hwLevel;
+            static float s_hwGameTime = -1.0f;
+            static size_t s_hwFinishedCount = 0;
             static std::unordered_map<std::string, int> s_hwDelivered;
             static std::unordered_map<std::string, std::unordered_map<std::string, int>> s_lastObjDeliv;
             if (!readOnlyProbe) {
-                if (fresh.slotIndex != s_hwSlot || fresh.lastLevel != s_hwLevel) {
+                const bool timeRegressed = saveValid && fresh.gameTime >= 0.0f &&
+                                           s_hwGameTime >= 0.0f &&
+                                           fresh.gameTime + 0.5f < s_hwGameTime;
+                const bool finishedRegressed =
+                    saveValid && fresh.finished.size() < s_hwFinishedCount;
+                if (fresh.slotIndex != s_hwSlot || fresh.lastLevel != s_hwLevel ||
+                    timeRegressed || finishedRegressed) {
                     s_hwSlot = fresh.slotIndex;
                     s_hwLevel = fresh.lastLevel;
+                    s_hwGameTime = fresh.gameTime;
+                    s_hwFinishedCount = fresh.finished.size();
                     s_hwDelivered.clear();
                     s_lastObjDeliv.clear();
+                    g_packedCargo = PackedCargoTracker{};
+                    g_heldCargo.Reset();
+                } else {
+                    if (fresh.gameTime >= 0.0f) s_hwGameTime = fresh.gameTime;
+                    s_hwFinishedCount = fresh.finished.size();
                 }
                 for (const ObjectiveState& o : fresh.active) {
                     std::set<std::pair<int, std::string>> seenAct;
@@ -5546,6 +5624,11 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                             s_hwDelivered[cid] += (curSum - prevSum);
                             prevObj[cid] = curSum;
                         } else if (curSum < prevSum) {
+                            const int regressed = prevSum - curSum;
+                            if (auto dit = s_hwDelivered.find(cid); dit != s_hwDelivered.end()) {
+                                dit->second = std::max(0, dit->second - regressed);
+                                if (dit->second == 0) s_hwDelivered.erase(dit);
+                            }
                             prevObj[cid] = curSum;
                         }
                     }
@@ -5583,6 +5666,56 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             // The game's own HUD slot views are authoritative for identifiable packed units.
             ReadHudPackedCargos(poolBase, g_sslCache.gameSessionObj, strings, fresh, nullptr,
                                 nullptr, nullptr, !readOnlyProbe, gs->truckId);
+
+            // Logs on a trailer/log frame appear as physical SpawnedCargoData trunks (including
+            // strapped/unpacked logs). Count trunks inside the rig envelope (truck + attached
+            // trailer), convert 3 logs -> 1 deliverable unit, and subtract HUD packed loads so
+            // packed + loose never double-count the same logs.
+            if (gs != nullptr && gs->valid && fresh.worldCargoPositionsValid &&
+                (fresh.lastLevel.empty() || gs->levelId == fresh.lastLevel)) {
+                static const char* const kLogCargoIds[] = {
+                    "CargoLogsShort", "CargoLogsMedium", "CargoLogsLong",
+                    "CargoLogsMedium_Burnt"};
+                for (const char* lcid : kLogCargoIds) {
+                    const std::string cid(lcid);
+                    int rawRig = 0;
+                    if (const auto wit = fresh.worldCargoPositions.find(cid);
+                        wit != fresh.worldCargoPositions.end()) {
+                        for (const Vec3& p : wit->second) {
+                            if (IsPointInRigLooseEnvelope(p, gs->position, gs->forward,
+                                                          fresh.trailerAttached)) {
+                                ++rawRig;
+                            }
+                        }
+                    }
+                    auto recIt = fresh.carriedCargos.find(cid);
+                    const int packed = recIt != fresh.carriedCargos.end()
+                                           ? std::max(0, recIt->second.packedCount)
+                                           : 0;
+                    const int looseLoads = ComputeLooseLogLoadsOnRig(rawRig, packed);
+                    if (recIt != fresh.carriedCargos.end()) {
+                        recIt->second.looseCount = looseLoads;
+                        recIt->second.rigEnvelope = (looseLoads > 0);
+                    } else if (looseLoads > 0) {
+                        auto& rec = fresh.carriedCargos[cid];
+                        rec.cargoId = cid;
+                        rec.looseCount = looseLoads;
+                        rec.minDistMeters = kOnboardLooseMaxHorizMeters;
+                        rec.rigEnvelope = true;
+                    }
+                }
+                fresh.totalCarriedUnits = 0;
+                fresh.totalLooseUnits = 0;
+                for (auto it = fresh.carriedCargos.begin(); it != fresh.carriedCargos.end();) {
+                    if (it->second.total() <= 0) {
+                        it = fresh.carriedCargos.erase(it);
+                        continue;
+                    }
+                    fresh.totalCarriedUnits += it->second.total();
+                    fresh.totalLooseUnits += it->second.looseCount;
+                    ++it;
+                }
+            }
 
             // Cargo on the crane hook / winch leaves levelSpawnedCargoById without entering a
             // bed slot, so both sources lose it. Infer those units from the world drop, gated by
@@ -5624,6 +5757,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                     auto& rec = fresh.carriedCargos[cid];
                     if (rec.cargoId.empty()) rec.cargoId = cid;
                     rec.looseCount += n;
+                    // Crane-held cargo is verified carried even if its cached distance came
+                    // from a packed slot scan farther away.
+                    rec.rigEnvelope = true;
                     fresh.totalLooseUnits += n;
                     fresh.totalCarriedUnits += n;
                     fresh.cargoTelemetryValid = true;
@@ -5651,8 +5787,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             }
         }
 
-        // Pre/post snapshot coherence check: verify SaveObject level & tracked objective did not
-        // mutate mid-traversal (e.g. map transition or quest switch during slow SSL reads).
+        // Pre/post snapshot coherence check: verify BOTH SaveObject and the authoritative live
+        // controller fields (which override SaveObject below) did not mutate mid-traversal.
         fresh.snapshotCoherent = true;
         if (saveValid && saveObj != 0 && coherenceIdxLastLevel >= 0) {
             std::string postLevel;
@@ -5672,6 +5808,34 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
                 }
                 // Discard torn map transitions rather than pushing mixed-level quests/cargo.
                 if (lvlOk && postLevel != preSaveLevel) return false;
+            }
+        }
+        if (ctrlValid) {
+            bool liveTear = false;
+            if (coherenceIdxCtrlTracked >= 0 && preCtrlTrackedOk) {
+                std::string postCtrlTracked;
+                if (!ReadFieldString(g_sslCache.trackedCtrlObj, coherenceIdxCtrlTracked,
+                                     postCtrlTracked) ||
+                    postCtrlTracked != preCtrlTracked) {
+                    liveTear = true;
+                }
+            }
+            if (coherenceIdxObjCurrentLevel >= 0 && preObjLevelOk) {
+                std::string postObjLevel;
+                if (!ReadFieldString(objStatusMng, coherenceIdxObjCurrentLevel, postObjLevel) ||
+                    postObjLevel != preObjLevel) {
+                    liveTear = true;
+                }
+            }
+            if (liveTear) {
+                fresh.snapshotCoherent = false;
+                static auto s_lastLiveTearLog = std::chrono::steady_clock::time_point{};
+                if ((now - s_lastLiveTearLog) >= std::chrono::seconds(5)) {
+                    s_lastLiveTearLog = now;
+                    Log("live-save: live controller transition detected mid-read (lvl %s trk %s)",
+                        preObjLevel.c_str(), preCtrlTracked.c_str());
+                }
+                return false;
             }
         }
 
@@ -5725,6 +5889,8 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
                       const SaveState& save, const StringTable* strings) {
     if (base == 0 || modDir.empty()) return false;
     try {
+        static std::mutex s_probeWriteMutex;
+        std::lock_guard<std::mutex> probeLock(s_probeWriteMutex);
         FILE* f = _wfopen(PathJoin(modDir, L"VXNQRQoL-probe.txt").c_str(), L"w");
         if (!f) return false;
 
