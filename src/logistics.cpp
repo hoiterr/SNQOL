@@ -253,16 +253,37 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     //   3. Tracked mission resolution + rig capacity/budget accounting
     //   4. Route corridor, open jobs, proximity alerts, demand manifest & quick wins
     //   5. Precedence-constrained multi-stop route optimization & after-drop preview
+    auto nowMs = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    const double tStart = nowMs();
     BuildSupplyAndRegionIndex(ctx);
+    const double tSupply = nowMs();
     BuildOnboardLedger(ctx);
     SolveTrackedMission(ctx);
     ComputeRigCapacityAndBudget(ctx);
+    const double tTracked = nowMs();
     BuildCampaignHorizon(ctx);
+    const double tCampaign = nowMs();
     EvaluateOpportunities(ctx);
+    const double tOpportunities = nowMs();
     OptimizeRoutePlan(ctx);
+    const double tRoute = nowMs();
     BuildAfterDropPreview(ctx);
+    const double tAfterDrop = nowMs();
 
     out.progression = BuildMapProgression(level, gs, save, strings, siblings, worldVehicles);
+    const double tEnd = nowMs();
+    out.timings.supplyMs = tSupply - tStart;
+    out.timings.onboardTrackedMs = tTracked - tSupply;
+    out.timings.campaignMs = tCampaign - tTracked;
+    out.timings.opportunitiesMs = tOpportunities - tCampaign;
+    out.timings.routeMs = tRoute - tOpportunities;
+    out.timings.afterDropMs = tAfterDrop - tRoute;
+    out.timings.progressionMs = tEnd - tAfterDrop;
+    out.timings.totalMs = tEnd - tStart;
     return out;
 }
 

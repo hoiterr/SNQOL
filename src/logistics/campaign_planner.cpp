@@ -5,9 +5,9 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <queue>
@@ -49,8 +49,6 @@ struct UnlockInfo {
 };
 
 struct QuestUnlockSummary {
-    std::vector<std::string> cargoIds;
-    std::vector<std::string> maps;
     bool gateway = false;
     bool trailer = false;
     bool garage = false;
@@ -136,6 +134,12 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
 } // namespace
 
 void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
+    auto nowMs = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    const double tForecastStart = nowMs();
     CampaignHorizonPlan plan;
     plan.valid = true;
     plan.mode = ctx.routeMode;
@@ -261,15 +265,8 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
             }
             if (u.kind == "garage") sum.garage = true;
             auto recordCargo = [&](const std::string& cid) {
-                if (cid.empty()) return;
-                if (std::find(sum.cargoIds.begin(), sum.cargoIds.end(), cid) == sum.cargoIds.end()) {
-                    sum.cargoIds.push_back(cid);
-                }
-                if (!m.empty() &&
-                    std::find(sum.maps.begin(), sum.maps.end(), m) == sum.maps.end()) {
-                    sum.maps.push_back(m);
-                }
-                if (!finished && !cid.empty()) {
+                if (cid.empty() || finished) return;
+                {
                     const auto it = cargoUnlockByCargo.find(cid);
                     bool better = (it == cargoUnlockByCargo.end());
                     if (!better) {
@@ -675,8 +672,6 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
             if (!ctx.save.HasFinishedQuest(b)) qf.missingBlockers.push_back(b);
         }
         if (const auto us = unlockSummaryByQuest.find(q.id); us != unlockSummaryByQuest.end()) {
-            qf.unlockedCargoIds = us->second.cargoIds;
-            qf.unlockMaps = us->second.maps;
             qf.unlocksGateway = us->second.gateway;
             qf.unlocksTrailer = us->second.trailer;
             qf.unlocksGarage = us->second.garage;
@@ -767,54 +762,12 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
             qf.cargoNeeds.push_back(std::move(need));
         };
 
-        auto addWork = [&](HorizonWorkKind kind, const std::string& mapId,
-                           const std::string& zoneId, const std::string& targetId, int stageIdx,
-                           HorizonNeedPhase phase, const std::string& note,
-                           bool completed = false) {
-            if (completed) return;
-            const std::string effMap =
-                mapId.empty() ? (activeObj ? activeObj->map : loc.homeMap) : mapId;
-            const std::string finalMap = effMap.empty() ? loc.homeMap : effMap;
-            if (!mapById.count(finalMap)) addMapForecast(finalMap, nullptr);
-            recordQuestMap(finalMap);
-            const LevelInfo* lv = findLevel(finalMap);
-            const Zone* z =
-                (lv != nullptr && !zoneId.empty()) ? lv->FindZone(zoneId) : nullptr;
-            HorizonWorkItem w;
-            w.kind = kind;
-            w.questId = q.id;
-            w.questTitle = qTitle;
-            w.mapId = finalMap;
-            w.mapName = MapDisplayName(ctx, finalMap);
-            w.zoneId = zoneId;
-            w.zoneName = z != nullptr ? ctx.strings.ZoneName(*z)
-                                      : ZoneDisplayNameFor(ctx, lv, zoneId);
-            w.targetId = targetId;
-            w.stageIndex = std::max(0, stageIdx);
-            w.phase = phase;
-            w.tracked = tracked;
-            w.activeQuest = active;
-            w.currentStage = (stageIdx == currentStage);
-            w.locked = (phase == HorizonNeedPhase::Locked);
-            w.x = z != nullptr ? z->x : 0.0f;
-            w.z = z != nullptr ? z->z : 0.0f;
-            w.note = note;
-            qf.workItems.push_back(std::move(w));
-            ++qf.remainingWorkCount;
-        };
-
-        // Accept step for unaccepted quests.
-        if (qf.needsAccept) {
-            const HorizonNeedPhase ap = blocked ? HorizonNeedPhase::Locked : HorizonNeedPhase::Now;
-            std::string amap = loc.homeMap;
-            if (qf.needsGiver) {
-                const auto [gm, gz] = findZoneAnyMap(qf.giverZoneId, loc.homeMap);
-                (void)gz;
-                if (!gm.empty()) amap = gm;
-            }
-            addWork(HorizonWorkKind::Accept, amap, qf.needsGiver ? qf.giverZoneId : std::string{},
-                    std::string{}, currentStage, ap,
-                    std::string("Accept ") + (q.kind.empty() ? "quest" : q.kind));
+        // Resolve task giver map for map attribution; accept steps themselves are owned by
+        // the legacy tracked/route planner.
+        if (qf.needsAccept && qf.needsGiver) {
+            const auto [gm, gz] = findZoneAnyMap(qf.giverZoneId, loc.homeMap);
+            (void)gz;
+            if (!gm.empty()) recordQuestMap(gm);
         }
 
         // Active current stage needs (ground-truth ObjectiveState flags).
@@ -860,11 +813,8 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
                     }
                 }
             } else {
-                // No live ObjectiveState cargo (e.g. a quest that was tracked without
-                // an accepted objective entry, or whose objective list arrived empty):
-                // fall back to the current stage's static deliveries so the current
-                // stage's goods are still planned. (Future stages below start at
-                // currentStage + 1, so the two loops never double-count.)
+                // No live ObjectiveState cargo: fall back to the current stage's static
+                // deliveries so the current stage's goods are still planned.
                 for (const StageDelivery& sd : curSt.deliveries) {
                     const std::string mapId =
                         resolveDeliveryMap(sd.map, activeObj->map.empty() ? loc.homeMap
@@ -874,112 +824,39 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
                              HorizonNeedPhase::Now, 0);
                 }
             }
-            // Non-cargo work from live objective state.
+            const std::string activeMap =
+                activeObj->map.empty() ? loc.homeMap : activeObj->map;
             for (const TruckNeed& tn : activeObj->trucks) {
-                if (tn.delivered) continue;
-                const std::string mapId =
-                    resolveDeliveryMap(tn.map, activeObj->map.empty() ? loc.homeMap
-                                                                     : activeObj->map);
-                addWork(HorizonWorkKind::TruckDelivery, mapId, tn.zone, tn.truckId, currentStage,
-                        HorizonNeedPhase::Now, FormatTruckDelivery(tn.truckId), tn.delivered);
+                recordQuestMap(resolveDeliveryMap(tn.map, activeMap));
             }
             for (const VisitNeed& vn : activeObj->visits) {
-                if (vn.visited) continue;
-                const std::string mapId =
-                    resolveDeliveryMap(vn.map, activeObj->map.empty() ? loc.homeMap
-                                                                     : activeObj->map);
-                addWork(HorizonWorkKind::Visit, mapId, vn.zone, std::string{}, currentStage,
-                        HorizonNeedPhase::Now, "Visit zone", vn.visited);
+                recordQuestMap(resolveDeliveryMap(vn.map, activeMap));
             }
             for (const RepairNeed& rn : activeObj->repairs) {
-                if (rn.repaired && rn.refueled) continue;
-                std::string mapId;
-                std::string zoneId;
                 for (const StageTruck& rp : curSt.repairs) {
                     if (rp.truckId != rn.truckId) continue;
-                    mapId = rp.map.empty() ? (activeObj->map.empty() ? loc.homeMap
-                                                                     : activeObj->map)
-                                           : rp.map;
-                    zoneId = rp.zone;
+                    recordQuestMap(resolveDeliveryMap(rp.map, activeMap));
                     break;
                 }
-                const WorldVehicleEntry* veh = FindRegionVehicle(ctx, rn.truckId);
-                if (mapId.empty() && veh != nullptr) mapId = veh->levelId;
-                if (mapId.empty()) mapId = activeObj->map.empty() ? loc.homeMap : activeObj->map;
-                const std::string note = !rn.repaired && !rn.refueled
-                                             ? "Repair & refuel vehicle"
-                                             : (!rn.repaired ? "Repair vehicle" : "Refuel vehicle");
-                addWork(HorizonWorkKind::Repair, mapId, zoneId, rn.truckId, currentStage,
-                        HorizonNeedPhase::Now, note);
-            }
-            // Spawn sources for active current stage.
-            for (const StageDelivery& sp : curSt.spawns) {
-                if (sp.cargo.empty()) continue;
-                const std::string mapId =
-                    resolveDeliveryMap(sp.map, activeObj->map.empty() ? loc.homeMap
-                                                                     : activeObj->map);
-                HorizonSpawnSource ss;
-                ss.questId = q.id;
-                ss.questTitle = qTitle;
-                ss.mapId = mapId;
-                ss.zoneId = sp.zone;
-                ss.cargoId = sp.cargo;
-                ss.count = std::max(1, sp.count);
-                ss.stageIndex = currentStage;
-                ss.phase = HorizonNeedPhase::Now;
-                ss.activeNow = true;
-                plan.spawnSources.push_back(std::move(ss));
             }
         } else if (tracked && activeObj == nullptr && currentStage >= 0 &&
                    currentStage < stageCount) {
             // Tracked quest whose live stage matched by zones while the ObjectiveState list
-            // is absent: plan the matched stage's static work now, starting later stages
-            // after it so completed stages are never replayed as fresh demand.
+            // is absent: plan the matched stage's static deliveries now, starting later
+            // stages after it so completed stages are never replayed as fresh demand.
             const QuestStage& curSt = q.stages[static_cast<size_t>(currentStage)];
             for (const StageDelivery& sd : curSt.deliveries) {
                 if (sd.count <= 0) continue;
-                const std::string mapId = resolveDeliveryMap(sd.map, loc.homeMap);
-                makeNeed(mapId, sd.zone, sd.cargo, 0, sd.count, currentStage,
-                         HorizonNeedPhase::Now, 0);
-            }
-            for (const StageTruck& tr : curSt.trucks) {
-                const std::string mapId = resolveDeliveryMap(tr.map, loc.homeMap);
-                addWork(HorizonWorkKind::TruckDelivery, mapId, tr.zone, tr.truckId, currentStage,
-                        HorizonNeedPhase::Now, FormatTruckDelivery(tr.truckId));
-            }
-            for (const StageTruck& rp : curSt.repairs) {
-                const std::string mapId = resolveDeliveryMap(rp.map, loc.homeMap);
-                addWork(HorizonWorkKind::Repair, mapId, rp.zone, rp.truckId, currentStage,
-                        HorizonNeedPhase::Now, "Repair & refuel vehicle");
+                makeNeed(resolveDeliveryMap(sd.map, loc.homeMap), sd.zone, sd.cargo, 0,
+                         sd.count, currentStage, HorizonNeedPhase::Now, 0);
             }
             for (const StageZoneRef& vr : curSt.visits) {
-                const std::string mapId = resolveDeliveryMap(vr.map, loc.homeMap);
-                addWork(HorizonWorkKind::Visit, mapId, vr.zone, std::string{}, currentStage,
-                        HorizonNeedPhase::Now, "Visit zone");
-            }
-            for (const StageZoneRef& ar : curSt.actions) {
-                const std::string mapId = resolveDeliveryMap(ar.map, loc.homeMap);
-                addWork(HorizonWorkKind::Action, mapId, ar.zone, std::string{}, currentStage,
-                        HorizonNeedPhase::Now, "Action at zone");
-            }
-            for (const StageDelivery& sp : curSt.spawns) {
-                if (sp.cargo.empty()) continue;
-                const std::string mapId = resolveDeliveryMap(sp.map, loc.homeMap);
-                HorizonSpawnSource ss;
-                ss.questId = q.id;
-                ss.questTitle = qTitle;
-                ss.mapId = mapId;
-                ss.zoneId = sp.zone;
-                ss.cargoId = sp.cargo;
-                ss.count = std::max(1, sp.count);
-                ss.stageIndex = currentStage;
-                ss.phase = HorizonNeedPhase::Now;
-                ss.activeNow = true;
-                plan.spawnSources.push_back(std::move(ss));
+                recordQuestMap(resolveDeliveryMap(vr.map, loc.homeMap));
             }
         }
 
-        // Future / inactive stages from quest data.
+        // Future / inactive stages from quest data (cargo deliveries only; non-cargo work
+        // is solved by the legacy tracked/route optimizer on the current map).
         const int stageStart =
             ((activeObj != nullptr || trackedStageFromLive) && stageCount > 0)
                 ? (currentStage + 1)
@@ -988,80 +865,27 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
             const QuestStage& st = q.stages[static_cast<size_t>(si)];
             const HorizonNeedPhase phase =
                 PhaseForStage(blocked, active, tracked, currentStage, si);
-            bool stageHadWork = false;
+            const std::string fallbackMap =
+                activeObj != nullptr && !activeObj->map.empty() ? activeObj->map : loc.homeMap;
             for (const StageDelivery& sd : st.deliveries) {
                 if (sd.count <= 0) continue;
-                const std::string mapId =
-                    resolveDeliveryMap(sd.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                const size_t before = qf.cargoNeeds.size();
-                makeNeed(mapId, sd.zone, sd.cargo, 0, sd.count, si, phase, 0);
-                if (qf.cargoNeeds.size() > before) stageHadWork = true;
+                makeNeed(resolveDeliveryMap(sd.map, fallbackMap), sd.zone, sd.cargo, 0,
+                         sd.count, si, phase, 0);
             }
             for (const StageDelivery& sp : st.spawns) {
-                if (sp.cargo.empty()) continue;
-                stageHadWork = true;
-                const std::string mapId =
-                    resolveDeliveryMap(sp.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                HorizonSpawnSource ss;
-                ss.questId = q.id;
-                ss.questTitle = qTitle;
-                ss.mapId = mapId;
-                ss.zoneId = sp.zone;
-                ss.cargoId = sp.cargo;
-                ss.count = std::max(1, sp.count);
-                ss.stageIndex = si;
-                ss.phase = phase;
-                ss.activeNow = false;
-                plan.spawnSources.push_back(std::move(ss));
+                recordQuestMap(resolveDeliveryMap(sp.map, fallbackMap));
             }
             for (const StageTruck& tr : st.trucks) {
-                const std::string mapId =
-                    resolveDeliveryMap(tr.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                addWork(HorizonWorkKind::TruckDelivery, mapId, tr.zone, tr.truckId, si, phase,
-                        FormatTruckDelivery(tr.truckId));
-                stageHadWork = true;
+                recordQuestMap(resolveDeliveryMap(tr.map, fallbackMap));
             }
             for (const StageTruck& rp : st.repairs) {
-                const std::string mapId =
-                    resolveDeliveryMap(rp.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                addWork(HorizonWorkKind::Repair, mapId, rp.zone, rp.truckId, si, phase,
-                        "Repair & refuel vehicle");
-                stageHadWork = true;
+                recordQuestMap(resolveDeliveryMap(rp.map, fallbackMap));
             }
             for (const StageZoneRef& vr : st.visits) {
-                const std::string mapId =
-                    resolveDeliveryMap(vr.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                addWork(HorizonWorkKind::Visit, mapId, vr.zone, std::string{}, si, phase,
-                        "Visit zone");
-                stageHadWork = true;
+                recordQuestMap(resolveDeliveryMap(vr.map, fallbackMap));
             }
             for (const StageZoneRef& ar : st.actions) {
-                const std::string mapId =
-                    resolveDeliveryMap(ar.map, activeObj != nullptr && !activeObj->map.empty()
-                                                     ? activeObj->map
-                                                     : loc.homeMap);
-                addWork(HorizonWorkKind::Action, mapId, ar.zone, std::string{}, si, phase,
-                        "Action at zone");
-                stageHadWork = true;
-            }
-            if (!stageHadWork && !st.zones.empty() && st.deliveries.empty() &&
-                st.trucks.empty() && st.visits.empty() && st.actions.empty() &&
-                st.repairs.empty()) {
-                for (const std::string& zid : st.zones) {
-                    const std::string mapId = loc.homeMap;
-                    addWork(HorizonWorkKind::Visit, mapId, zid, std::string{}, si, phase,
-                            "Visit objective zone");
-                }
+                recordQuestMap(resolveDeliveryMap(ar.map, fallbackMap));
             }
         }
 
@@ -1091,8 +915,6 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
     };
     for (HorizonQuestForecast& qf : quests) {
         qf.dependencyDepth = resolveDepth(qf.questId);
-        for (HorizonCargoNeed& n : qf.cargoNeeds) n.prerequisiteDepth = qf.dependencyDepth;
-        for (HorizonWorkItem& w : qf.workItems) w.prerequisiteDepth = qf.dependencyDepth;
     }
 
     // Priority unlock chain: blockers / source unlocks / locked gateways needed for the
@@ -1177,10 +999,6 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
     }
     plan.unlockSteps = orderedUnlockSteps;
     for (const HorizonUnlockStep& step : plan.unlockSteps) {
-        if (std::find(plan.priorityUnlockQuestIds.begin(), plan.priorityUnlockQuestIds.end(),
-                      step.questId) == plan.priorityUnlockQuestIds.end()) {
-            plan.priorityUnlockQuestIds.push_back(step.questId);
-        }
         const auto it = questIndexById.find(step.questId);
         if (it != questIndexById.end()) {
             quests[it->second].blocksTracked = true;
@@ -1218,100 +1036,32 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
                   return a.questId < b.questId;
               });
 
-    // ---- Map totals, cargo totals, spawn dedup & summaries ----
-    std::unordered_map<std::string, size_t> cargoTotalByIdx;
-    std::vector<HorizonCargoTotal> cargoTotals;
-    std::unordered_map<std::string, std::set<std::string>> cargoJobSets;
-
-    auto ensureCargoTotal = [&](const std::string& cid, const std::string& name, int slots) {
-        auto it = cargoTotalByIdx.find(cid);
-        if (it != cargoTotalByIdx.end()) return it->second;
-        HorizonCargoTotal t;
-        t.cargoId = cid;
-        t.cargoName = name;
-        t.slotsPerUnit = slots;
-        t.isLog = (slots < 0);
-        const size_t idx = cargoTotals.size();
-        cargoTotals.push_back(std::move(t));
-        cargoTotalByIdx.emplace(cid, idx);
-        return idx;
-    };
-
+    // ---- Map totals & summaries ----
     for (const HorizonQuestForecast& qf : quests) {
         for (const HorizonCargoNeed& n : qf.cargoNeeds) {
             const size_t mi = mapIndexById.count(n.mapId) ? mapIndexById[n.mapId]
                                                           : addMapForecast(n.mapId, nullptr);
             HorizonMapForecast& mf = plan.maps[mi];
-            const bool here = (n.mapId == ctx.level.id);
             if (n.phase == HorizonNeedPhase::Now) {
                 mf.cargoUnitsNow += n.remainingUnits;
                 mf.cargoSlotsNow += n.remainingSlots;
                 if (n.isLog) mf.logUnitsNow += n.remainingUnits;
+                plan.totalNowUnits += n.remainingUnits;
             } else if (n.phase == HorizonNeedPhase::FutureStage ||
                        n.phase == HorizonNeedPhase::NextStage) {
                 mf.cargoUnitsFuture += n.remainingUnits;
                 mf.cargoSlotsFuture += n.remainingSlots;
                 if (n.isLog) mf.logUnitsFuture += n.remainingUnits;
+                plan.totalFutureUnits += n.remainingUnits;
             } else {
                 mf.cargoUnitsLocked += n.remainingUnits;
-            }
-            const size_t ci = ensureCargoTotal(n.cargoId, n.cargoName, n.slotsPerUnit);
-            HorizonCargoTotal& ct = cargoTotals[ci];
-            if (n.tracked) ct.trackedUnits += n.remainingUnits;
-            cargoJobSets[n.cargoId].insert(n.questId);
-            if (n.phase == HorizonNeedPhase::Now) {
-                if (here) ct.nowHere += n.remainingUnits;
-                else ct.nowRegion += n.remainingUnits;
-                plan.totalNowUnits += n.remainingUnits;
-            } else if (n.phase == HorizonNeedPhase::Locked) {
-                if (here) ct.lockedHere += n.remainingUnits;
-                else ct.lockedRegion += n.remainingUnits;
                 plan.totalLockedUnits += n.remainingUnits;
-            } else {
-                if (here) ct.futureHere += n.remainingUnits;
-                else ct.futureRegion += n.remainingUnits;
-                plan.totalFutureUnits += n.remainingUnits;
             }
-            ct.totalUnits += n.remainingUnits;
-            if (!n.isLog) ct.totalSlots += n.remainingSlots;
             plan.totalRemainingCargoUnits += n.remainingUnits;
             plan.totalRemainingSlots += n.remainingSlots;
             if (n.isLog) plan.totalRemainingLogUnits += n.remainingUnits;
         }
     }
-    for (const auto& [cid, jobs] : cargoJobSets) {
-        const auto it = cargoTotalByIdx.find(cid);
-        if (it != cargoTotalByIdx.end()) cargoTotals[it->second].jobCount = static_cast<int>(jobs.size());
-    }
-    std::sort(cargoTotals.begin(), cargoTotals.end(),
-              [](const HorizonCargoTotal& a, const HorizonCargoTotal& b) {
-                  const int aHere = a.nowHere + a.futureHere + a.lockedHere;
-                  const int bHere = b.nowHere + b.futureHere + b.lockedHere;
-                  if (aHere != bHere) return aHere > bHere;
-                  if (a.trackedUnits != b.trackedUnits) return a.trackedUnits > b.trackedUnits;
-                  if (a.totalUnits != b.totalUnits) return a.totalUnits > b.totalUnits;
-                  return a.cargoName < b.cargoName;
-              });
-    plan.cargoTotals = std::move(cargoTotals);
-
-    // Clean duplicate spawn sources (same quest/stage/cargo/zone) and sort active-first.
-    std::vector<HorizonSpawnSource> dedupSpawns;
-    std::set<std::tuple<std::string, int, std::string, std::string, std::string>> seenSpawns;
-    for (const HorizonSpawnSource& s : plan.spawnSources) {
-        const auto key = std::make_tuple(s.questId, s.stageIndex, s.mapId, s.zoneId, s.cargoId);
-        if (!seenSpawns.insert(key).second) continue;
-        dedupSpawns.push_back(s);
-    }
-    std::sort(dedupSpawns.begin(), dedupSpawns.end(),
-              [](const HorizonSpawnSource& a, const HorizonSpawnSource& b) {
-                  if (a.activeNow != b.activeNow) return a.activeNow;
-                  if (PhaseRank(a.phase) != PhaseRank(b.phase)) {
-                      return PhaseRank(a.phase) < PhaseRank(b.phase);
-                  }
-                  if (a.stageIndex != b.stageIndex) return a.stageIndex < b.stageIndex;
-                  return a.cargoId < b.cargoId;
-              });
-    plan.spawnSources = std::move(dedupSpawns);
 
     // Map quest counts: open = non-locked unfinished quest touching map; locked = blocked.
     for (const HorizonQuestForecast& qf : quests) {
@@ -1329,9 +1079,12 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
     }
 
     plan.quests = std::move(quests);
+    ctx.out.timings.campaignForecastMs = nowMs() - tForecastStart;
 
-    // ---- Mode-specific trips, actions, trailer advice ----
+    // ---- Mode-specific trips & trailer advice ----
+    const double tPlanStart = nowMs();
     PlanCampaignFromForecast(ctx, plan);
+    ctx.out.timings.campaignPlanMs = nowMs() - tPlanStart;
 
     // Final deterministic map order: current map first, reachable maps by hops then demand.
     std::sort(plan.maps.begin(), plan.maps.end(),
@@ -1412,15 +1165,6 @@ struct TrailerResource {
     float dist = 0.0f;
     bool locked = false;
     std::string lockQuestId;
-};
-
-struct ActionSource {
-    bool valid = false;
-    std::string mapId;
-    std::string zoneId;
-    std::string zoneName;
-    float x = 0.0f;
-    float z = 0.0f;
 };
 
 void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& plan) {
@@ -2353,615 +2097,6 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         plan.hubOptions = std::move(opts);
     }
 
-    // ---- Campaign actions ----
-    auto findHubSourceForCargo = [&](const std::string& preferMap, const std::string& cargoId,
-                                     float dropX, float dropZ) -> const HubInfo* {
-        const HubInfo* best = nullptr;
-        double bestScore = 1e30;
-        for (const HubInfo& h : hubs) {
-            const auto sit = h.stock.find(cargoId);
-            if (sit == h.stock.end() || sit->second == 0) continue;
-            if (h.mapId != preferMap && !mapReachable(h.mapId)) continue;
-            const int hops = mapHopsOf(h.mapId);
-            double score = (h.mapId == preferMap) ? 0.0 : (6000.0 + 2500.0 * hops);
-            if (h.mapId == preferMap) score += Dist2D(h.x - dropX, h.z - dropZ) * 0.2;
-            if (h.mapId != plan.currentMapId) score += 1500.0 * hops;
-            if (score < bestScore) {
-                bestScore = score;
-                best = &h;
-            }
-        }
-        return best;
-    };
-    auto resolveActionSource = [&](const std::string& mapId, const std::string& cargoId,
-                                   float dropX, float dropZ) -> ActionSource {
-        ActionSource src;
-        if (const HubInfo* h = findHubSourceForCargo(mapId, cargoId, dropX, dropZ)) {
-            src.valid = true;
-            src.mapId = h->mapId;
-            src.zoneId = h->zoneId;
-            src.zoneName = h->zoneName;
-            src.x = h->x;
-            src.z = h->z;
-            return src;
-        }
-        for (const HorizonSpawnSource& sp : plan.spawnSources) {
-            if (sp.cargoId != cargoId || sp.mapId != mapId) continue;
-            src.valid = true;
-            src.mapId = sp.mapId;
-            src.zoneId = sp.zoneId;
-            src.zoneName = ZoneDisplayNameFor(ctx, findLevel(sp.mapId), sp.zoneId);
-            zoneCoords(sp.mapId, sp.zoneId, src.x, src.z);
-            return src;
-        }
-        if (mapId == plan.currentMapId && ctx.save.worldCargoPositionsValid) {
-            const auto wit = ctx.save.worldCargoPositions.find(cargoId);
-            if (wit != ctx.save.worldCargoPositions.end() && !wit->second.empty()) {
-                float bestD = 1e30f;
-                const Vec3* bestP = nullptr;
-                for (const Vec3& p : wit->second) {
-                    const float d = Dist2D(p.x - dropX, p.z - dropZ);
-                    if (d < bestD) {
-                        bestD = d;
-                        bestP = &p;
-                    }
-                }
-                if (bestP != nullptr) {
-                    src.valid = true;
-                    src.mapId = mapId;
-                    src.zoneId = "__world_" + cargoId;
-                    src.zoneName = "Loose Cargo";
-                    src.x = bestP->x;
-                    src.z = bestP->z;
-                }
-            }
-        }
-        return src;
-    };
-
-    std::string lastActionMap = plan.currentMapId;
-    auto pushAction = [&](HorizonAction a) {
-        if (plan.actions.size() >= 900) return;
-        if (a.mapName.empty()) a.mapName = mapDisplay(a.mapId);
-        if (!a.zoneId.empty() && a.zoneName.empty()) {
-            a.zoneName = ZoneDisplayNameFor(ctx, findLevel(a.mapId), a.zoneId);
-        }
-        a.order = static_cast<int>(plan.actions.size());
-        plan.actions.push_back(std::move(a));
-    };
-    auto addActionGateway = [&](const std::string& targetMap) {
-        if (targetMap.empty() || targetMap == lastActionMap) return;
-        if (targetMap != plan.currentMapId && lastActionMap == plan.currentMapId) {
-            const auto fit = mapFcById.find(targetMap);
-            if (fit != mapFcById.end()) {
-                const HorizonMapForecast& tf = *fit->second;
-                const size_t n = std::min(tf.gatewayZonePath.size(), tf.gatewayMapPath.size());
-                for (size_t hi = 0; hi < n; ++hi) {
-                    const std::string fromMap =
-                        (hi == 0) ? lastActionMap : tf.gatewayMapPath[hi - 1];
-                    HorizonAction ga;
-                    ga.kind = HorizonActionKind::Gateway;
-                    ga.mapId = fromMap;
-                    ga.zoneId = tf.gatewayZonePath[hi];
-                    ga.zoneName =
-                        ZoneDisplayNameFor(ctx, findLevel(fromMap), tf.gatewayZonePath[hi]);
-                    ga.note = "Gateway -> " + mapDisplay(tf.gatewayMapPath[hi]);
-                    zoneCoords(fromMap, tf.gatewayZonePath[hi], ga.x, ga.z);
-                    pushAction(std::move(ga));
-                }
-                lastActionMap = targetMap;
-                return;
-            }
-        }
-        HorizonAction ga;
-        ga.kind = HorizonActionKind::Gateway;
-        ga.mapId = lastActionMap;
-        ga.note = "Gateway -> " + mapDisplay(targetMap);
-        pushAction(std::move(ga));
-        lastActionMap = targetMap;
-    };
-
-    auto appendCargoNeedActions = [&](const HorizonQuestForecast& qf, int questOrder,
-                                      int needIndex, bool unlockStep) {
-        const HorizonCargoNeed& need = qf.cargoNeeds[static_cast<size_t>(needIndex)];
-        int pickupCount = need.remainingUnits;
-        int carriedCount = 0;
-        if (questOrder >= 0 && static_cast<size_t>(questOrder) < netByQuest.size()) {
-            const auto nit = netByQuest[static_cast<size_t>(questOrder)].find(needIndex);
-            if (nit != netByQuest[static_cast<size_t>(questOrder)].end()) {
-                pickupCount = nit->second.first;
-                carriedCount = nit->second.second;
-            }
-        }
-        (void)carriedCount;
-        float dropX = 0.0f, dropZ = 0.0f;
-        zoneCoords(need.mapId, need.zoneId, dropX, dropZ);
-        const int deliverCount = std::max(0, need.remainingUnits);
-        const int deliverSlots = need.isLog ? 0 : deliverCount * std::max(1, need.slotsPerUnit);
-
-        auto emitDeliver = [&](const std::string& note) {
-            addActionGateway(need.mapId);
-            HorizonAction da;
-            da.kind = HorizonActionKind::Deliver;
-            da.questId = qf.questId;
-            da.questTitle = qf.title;
-            da.mapId = need.mapId;
-            da.zoneId = need.zoneId;
-            da.zoneName = need.zoneName;
-            da.cargoId = need.cargoId;
-            da.cargoName = need.cargoName;
-            da.count = deliverCount;
-            da.slots = deliverSlots;
-            da.stageIndex = need.stageIndex;
-            da.phase = need.phase;
-            da.tracked = need.tracked;
-            da.futureStage = (need.phase != HorizonNeedPhase::Now);
-            da.blocked = (need.phase == HorizonNeedPhase::Locked);
-            da.isUnlockStep = unlockStep;
-            da.x = dropX;
-            da.z = dropZ;
-            da.note = note;
-            pushAction(std::move(da));
-        };
-
-        if (pickupCount <= 0) {
-            if (deliverCount > 0) emitDeliver("Onboard");
-            return;
-        }
-        if (need.needsCraft && !need.craftInputs.empty()) {
-            const int outCnt = std::max(1, need.craftOutCount);
-            const int batches = (pickupCount + outCnt - 1) / outCnt;
-            for (const ZoneCargo& inp : need.craftInputs) {
-                if (inp.cargo.empty()) continue;
-                const int cnt = std::max(1, inp.count) * batches;
-                if (cnt <= 0) continue;
-                const ActionSource isrc = resolveActionSource(need.mapId, inp.cargo, dropX, dropZ);
-                if (isrc.valid) {
-                    addActionGateway(isrc.mapId);
-                    HorizonAction pa;
-                    pa.kind = HorizonActionKind::Pickup;
-                    pa.questId = qf.questId;
-                    pa.questTitle = qf.title;
-                    pa.mapId = isrc.mapId;
-                    pa.zoneId = isrc.zoneId;
-                    pa.zoneName = isrc.zoneName;
-                    pa.cargoId = inp.cargo;
-                    pa.cargoName = ctx.strings.CargoName(inp.cargo);
-                    pa.count = cnt;
-                    const int per = ctx.strings.CargoSlots(inp.cargo);
-                    pa.slots = per > 0 ? cnt * per : 0;
-                    pa.stageIndex = need.stageIndex;
-                    pa.phase = need.phase;
-                    pa.tracked = need.tracked;
-                    pa.futureStage = (need.phase != HorizonNeedPhase::Now);
-                    pa.blocked = (need.phase == HorizonNeedPhase::Locked);
-                    pa.isUnlockStep = unlockStep;
-                    pa.x = isrc.x;
-                    pa.z = isrc.z;
-                    pa.note = "Craft input for " + need.cargoName;
-                    pushAction(std::move(pa));
-                }
-            }
-            addActionGateway(need.mapId);
-            HorizonAction ca;
-            ca.kind = HorizonActionKind::Craft;
-            ca.questId = qf.questId;
-            ca.questTitle = qf.title;
-            ca.mapId = need.mapId;
-            ca.zoneId = need.craftZoneId;
-            ca.zoneName = ZoneDisplayNameFor(ctx, findLevel(need.mapId), need.craftZoneId);
-            ca.cargoId = need.cargoId;
-            ca.cargoName = need.cargoName;
-            ca.count = pickupCount;
-            ca.slots = deliverSlots;
-            ca.stageIndex = need.stageIndex;
-            ca.phase = need.phase;
-            ca.tracked = need.tracked;
-            ca.futureStage = (need.phase != HorizonNeedPhase::Now);
-            ca.blocked = (need.phase == HorizonNeedPhase::Locked);
-            ca.isUnlockStep = unlockStep;
-            zoneCoords(need.mapId, need.craftZoneId, ca.x, ca.z);
-            ca.note = "Craft " + need.cargoName + " from inputs";
-            pushAction(std::move(ca));
-            emitDeliver("After craft");
-            return;
-        }
-
-        const ActionSource src = resolveActionSource(need.mapId, need.cargoId, dropX, dropZ);
-        if (src.valid) {
-            addActionGateway(src.mapId);
-            HorizonAction pa;
-            pa.kind = HorizonActionKind::Pickup;
-            pa.questId = qf.questId;
-            pa.questTitle = qf.title;
-            pa.mapId = src.mapId;
-            pa.zoneId = src.zoneId;
-            pa.zoneName = src.zoneName;
-            pa.cargoId = need.cargoId;
-            pa.cargoName = need.cargoName;
-            pa.count = pickupCount;
-            pa.slots = need.isLog ? 0 : pickupCount * std::max(1, need.slotsPerUnit);
-            pa.stageIndex = need.stageIndex;
-            pa.phase = need.phase;
-            pa.tracked = need.tracked;
-            pa.futureStage = (need.phase != HorizonNeedPhase::Now);
-            pa.blocked = (need.phase == HorizonNeedPhase::Locked);
-            pa.isUnlockStep = unlockStep;
-            pa.x = src.x;
-            pa.z = src.z;
-            pa.note = need.needsCraft ? "Craft source" : "Load for delivery";
-            pushAction(std::move(pa));
-            emitDeliver("Deliver");
-            return;
-        }
-        if (need.sourceLocked) {
-            HorizonAction ua;
-            ua.kind = HorizonActionKind::UnlockSource;
-            ua.questId = qf.questId;
-            ua.questTitle = qf.title;
-            ua.mapId = need.mapId;
-            ua.zoneId = need.zoneId;
-            ua.cargoId = need.cargoId;
-            ua.cargoName = need.cargoName;
-            ua.count = pickupCount;
-            ua.stageIndex = need.stageIndex;
-            ua.phase = need.phase;
-            ua.tracked = need.tracked;
-            ua.futureStage = true;
-            ua.blocked = (need.phase == HorizonNeedPhase::Locked);
-            ua.isUnlockStep = true;
-            ua.note = need.sourceUnlockTitle.empty()
-                          ? ("Unlock source for " + need.cargoName)
-                          : ("Unlock " + need.cargoName + " via " + need.sourceUnlockTitle);
-            pushAction(std::move(ua));
-        }
-        emitDeliver(need.sourceLocked ? "After unlock" : "Deliver (source unavailable)");
-    };
-
-    auto appendQuestActions = [&](const HorizonQuestForecast& qf, int questOrder,
-                                  bool unlockStep) {
-        std::set<int> stages;
-        for (const HorizonWorkItem& w : qf.workItems) stages.insert(w.stageIndex);
-        for (const HorizonCargoNeed& n : qf.cargoNeeds) stages.insert(n.stageIndex);
-        if (stages.empty()) stages.insert(std::max(0, qf.stageIndex));
-        for (int si : stages) {
-            // Accept and other non-cargo work for this stage (Accept first).
-            std::vector<const HorizonWorkItem*> works;
-            for (const HorizonWorkItem& w : qf.workItems) {
-                if (w.stageIndex != si) continue;
-                works.push_back(&w);
-            }
-            std::sort(works.begin(), works.end(), [](const HorizonWorkItem* a,
-                                                      const HorizonWorkItem* b) {
-                auto rank = [](HorizonWorkKind k) {
-                    switch (k) {
-                        case HorizonWorkKind::Accept: return 0;
-                        case HorizonWorkKind::TruckDelivery: return 1;
-                        case HorizonWorkKind::Repair: return 2;
-                        case HorizonWorkKind::Visit: return 3;
-                        case HorizonWorkKind::Action: return 4;
-                        case HorizonWorkKind::Craft: return 6;
-                        case HorizonWorkKind::Gateway: return 7;
-                        case HorizonWorkKind::TrailerAcquire: return 8;
-                    }
-                    return 9;
-                };
-                const int ra = rank(a->kind);
-                const int rb = rank(b->kind);
-                if (ra != rb) return ra < rb;
-                return a->zoneId < b->zoneId;
-            });
-            for (const HorizonWorkItem* wp : works) {
-                HorizonWorkItem w = *wp;
-                if (w.kind == HorizonWorkKind::Craft) continue;  // appended after cargo
-                HorizonAction a;
-                a.questId = qf.questId;
-                a.questTitle = qf.title;
-                a.mapId = w.mapId;
-                a.zoneId = w.zoneId;
-                a.zoneName = w.zoneName;
-                a.stageIndex = w.stageIndex;
-                a.phase = w.phase;
-                a.tracked = w.tracked;
-                a.futureStage = (w.phase != HorizonNeedPhase::Now);
-                a.blocked = (w.phase == HorizonNeedPhase::Locked);
-                a.isUnlockStep = unlockStep;
-                a.x = w.x;
-                a.z = w.z;
-                a.note = w.note;
-                if (!w.targetId.empty()) {
-                    if (!a.note.empty()) a.note += " ";
-                    a.note += "(" + w.targetId + ")";
-                }
-                switch (w.kind) {
-                    case HorizonWorkKind::Accept:
-                        a.kind = HorizonActionKind::Accept;
-                        break;
-                    case HorizonWorkKind::TruckDelivery:
-                        a.kind = HorizonActionKind::TowVehicle;
-                        break;
-                    case HorizonWorkKind::Repair:
-                        a.kind = HorizonActionKind::Repair;
-                        break;
-                    case HorizonWorkKind::Gateway:
-                        a.kind = HorizonActionKind::Gateway;
-                        break;
-                    case HorizonWorkKind::TrailerAcquire:
-                        a.kind = HorizonActionKind::TrailerAcquire;
-                        break;
-                    default:
-                        a.kind = HorizonActionKind::Visit;
-                        break;
-                }
-                if (w.mapId != lastActionMap) addActionGateway(w.mapId);
-                pushAction(std::move(a));
-            }
-            // Cargo for this stage.
-            std::vector<int> needIdx;
-            for (size_t ni = 0; ni < qf.cargoNeeds.size(); ++ni) {
-                if (qf.cargoNeeds[ni].stageIndex == si) needIdx.push_back(static_cast<int>(ni));
-            }
-            std::sort(needIdx.begin(), needIdx.end(), [&](int ia, int ib) {
-                const HorizonCargoNeed& a = qf.cargoNeeds[static_cast<size_t>(ia)];
-                const HorizonCargoNeed& b = qf.cargoNeeds[static_cast<size_t>(ib)];
-                const int pa = PhaseRank(a.phase);
-                const int pb = PhaseRank(b.phase);
-                if (pa != pb) return pa < pb;
-                if (a.tracked != b.tracked) return a.tracked;
-                if (a.zoneId != b.zoneId) return a.zoneId < b.zoneId;
-                return a.cargoId < b.cargoId;
-            });
-            for (int ni : needIdx) appendCargoNeedActions(qf, questOrder, ni, unlockStep);
-            // Craft work kind after cargo inputs/craft.
-            for (const HorizonWorkItem& w : qf.workItems) {
-                if (w.stageIndex != si || w.kind != HorizonWorkKind::Craft) continue;
-                HorizonAction a;
-                a.kind = HorizonActionKind::Craft;
-                a.questId = qf.questId;
-                a.questTitle = qf.title;
-                a.mapId = w.mapId;
-                a.zoneId = w.zoneId;
-                a.zoneName = w.zoneName;
-                a.count = 0;
-                a.stageIndex = w.stageIndex;
-                a.phase = w.phase;
-                a.tracked = w.tracked;
-                a.futureStage = (w.phase != HorizonNeedPhase::Now);
-                a.blocked = (w.phase == HorizonNeedPhase::Locked);
-                a.isUnlockStep = unlockStep;
-                a.note = w.note;
-                if (w.mapId != lastActionMap) addActionGateway(w.mapId);
-                pushAction(std::move(a));
-            }
-        }
-    };
-
-    std::set<std::string> appendedQuests;
-    if (plan.mode == RouteMode::Mission) {
-        for (const HorizonUnlockStep& step : plan.unlockSteps) {
-            const auto qit = questIdxById.find(step.questId);
-            if (qit == questIdxById.end()) continue;
-            if (!appendedQuests.insert(step.questId).second) continue;
-            HorizonAction marker;
-            marker.kind = HorizonActionKind::UnlockSource;
-            marker.questId = step.questId;
-            marker.questTitle = step.questTitle;
-            marker.mapId = plan.currentMapId;
-            marker.phase = step.openNow ? HorizonNeedPhase::Now : HorizonNeedPhase::Locked;
-            marker.blocked = !step.openNow;
-            marker.isUnlockStep = true;
-            marker.note = "Unlock chain: " + step.reason;
-            pushAction(std::move(marker));
-            appendQuestActions(plan.quests[qit->second], static_cast<int>(qit->second), true);
-            if (plan.actions.size() >= 900) break;
-        }
-        if (plan.needsTrailer) {
-            HorizonAction ta;
-            ta.kind = HorizonActionKind::TrailerAcquire;
-            ta.mapId = plan.trailerMapId.empty() ? plan.currentMapId : plan.trailerMapId;
-            ta.zoneId = plan.trailerZoneId;
-            ta.zoneName = plan.trailerName;
-            ta.x = plan.trailerX;
-            ta.z = plan.trailerZ;
-            ta.note = plan.trailerReason;
-            pushAction(std::move(ta));
-        }
-        for (size_t qi = 0; qi < plan.quests.size(); ++qi) {
-            if (plan.actions.size() >= 900) break;
-            const HorizonQuestForecast& qf = plan.quests[qi];
-            if (!appendedQuests.insert(qf.questId).second) continue;
-            appendQuestActions(qf, static_cast<int>(qi), false);
-        }
-    } else {
-        // Haul mode: unlock prerequisites first, then each planned trip in execution order.
-        for (const HorizonUnlockStep& step : plan.unlockSteps) {
-            const auto qit = questIdxById.find(step.questId);
-            if (qit == questIdxById.end()) continue;
-            if (!appendedQuests.insert(step.questId).second) continue;
-            HorizonAction marker;
-            marker.kind = HorizonActionKind::UnlockSource;
-            marker.questId = step.questId;
-            marker.questTitle = step.questTitle;
-            marker.mapId = plan.currentMapId;
-            marker.phase = step.openNow ? HorizonNeedPhase::Now : HorizonNeedPhase::Locked;
-            marker.blocked = !step.openNow;
-            marker.isUnlockStep = true;
-            marker.note = "Unlock chain: " + step.reason;
-            pushAction(std::move(marker));
-            appendQuestActions(plan.quests[qit->second], static_cast<int>(qit->second), true);
-            if (plan.actions.size() >= 900) break;
-        }
-        if (plan.needsTrailer) {
-            HorizonAction ta;
-            ta.kind = HorizonActionKind::TrailerAcquire;
-            ta.mapId = plan.trailerMapId.empty() ? plan.currentMapId : plan.trailerMapId;
-            ta.zoneId = plan.trailerZoneId;
-            ta.zoneName = plan.trailerName;
-            ta.x = plan.trailerX;
-            ta.z = plan.trailerZ;
-            ta.note = plan.trailerReason;
-            pushAction(std::move(ta));
-        }
-        for (const HorizonTrip& trip : plan.trips) {
-            if (plan.actions.size() >= 900) break;
-            // Pickup at hub.
-            HorizonAction pa;
-            pa.kind = HorizonActionKind::Pickup;
-            pa.mapId = trip.pickupMapId;
-            pa.zoneId = trip.hubZoneId;
-            pa.zoneName = trip.hubZoneName;
-            pa.count = trip.loadUnits;
-            pa.slots = trip.loadSlots;
-            pa.x = trip.pickupX;
-            pa.z = trip.pickupZ;
-            std::string loadNote = "Trip " + std::to_string(trip.index) + ": ";
-            for (size_t i = 0; i < trip.load.size(); ++i) {
-                if (i > 0) loadNote += ", ";
-                loadNote += std::to_string(trip.load[i].count) + "x " +
-                            trip.load[i].cargoName;
-            }
-            pa.note = loadNote;
-            if (trip.load.size() == 1) {
-                pa.cargoId = trip.load.front().cargoId;
-                pa.cargoName = trip.load.front().cargoName;
-                pa.questId = trip.load.front().questId;
-                pa.questTitle = trip.load.front().questTitle;
-            } else {
-                pa.cargoName = "Mixed load";
-            }
-            bool anyTracked = false, allPre = true, allLocked = true;
-            for (const HorizonTripItem& it : trip.load) {
-                anyTracked = anyTracked || it.tracked;
-                allPre = allPre && (it.preStage || it.locked);
-                allLocked = allLocked && it.locked;
-            }
-            pa.tracked = anyTracked;
-            pa.futureStage = allPre;
-            pa.blocked = allLocked;
-            addActionGateway(trip.pickupMapId);
-            pushAction(std::move(pa));
-
-            // Trip stops (accept/pickup already; handle gateway/dropoff/craft).
-            for (const HorizonTripStop& st : trip.stops) {
-                if (st.kind == RouteStopKind::Accept) {
-                    HorizonAction aa;
-                    aa.kind = HorizonActionKind::Accept;
-                    aa.mapId = st.mapId;
-                    aa.zoneId = st.zoneId;
-                    aa.zoneName = st.zoneName;
-                    aa.x = st.x;
-                    aa.z = st.z;
-                    aa.note = st.reason;
-                    addActionGateway(st.mapId);
-                    pushAction(std::move(aa));
-                } else if (st.isGateway) {
-                    HorizonAction ga;
-                    ga.kind = HorizonActionKind::Gateway;
-                    ga.mapId = st.mapId;
-                    ga.zoneId = st.zoneId;
-                    ga.zoneName = st.zoneName;
-                    ga.x = st.x;
-                    ga.z = st.z;
-                    ga.note = st.reason;
-                    lastActionMap = st.mapId;
-                    pushAction(std::move(ga));
-                } else if (st.kind == RouteStopKind::Dropoff) {
-                    HorizonAction da;
-                    da.kind = HorizonActionKind::Deliver;
-                    da.mapId = st.mapId;
-                    da.zoneId = st.zoneId;
-                    da.zoneName = st.zoneName;
-                    da.x = st.x;
-                    da.z = st.z;
-                    int totalCnt = 0, totalSlots = 0;
-                    bool first = true, anyTracked2 = false, allPre2 = true, allLocked2 = true;
-                    std::string itemNote;
-                    for (const HorizonTripItem& it : st.items) {
-                        totalCnt += it.count;
-                        totalSlots += it.slots;
-                        if (!first) itemNote += ", ";
-                        first = false;
-                        itemNote += std::to_string(it.count) + "x " + it.cargoName;
-                        anyTracked2 = anyTracked2 || it.tracked;
-                        allPre2 = allPre2 && (it.preStage || it.locked);
-                        allLocked2 = allLocked2 && it.locked;
-                        if (da.cargoId.empty() && st.items.size() == 1) {
-                            da.cargoId = it.cargoId;
-                            da.cargoName = it.cargoName;
-                            da.questId = it.questId;
-                            da.questTitle = it.questTitle;
-                        }
-                    }
-                    da.count = totalCnt;
-                    da.slots = totalSlots;
-                    da.tracked = anyTracked2;
-                    da.futureStage = allPre2;
-                    da.blocked = allLocked2;
-                    da.note = st.reason + " (" + itemNote + ")";
-                    if (st.isCraft) da.kind = HorizonActionKind::Deliver;
-                    pushAction(std::move(da));
-                    if (st.isCraft) {
-                        HorizonAction ca;
-                        ca.kind = HorizonActionKind::Craft;
-                        ca.mapId = st.mapId;
-                        ca.zoneId = st.zoneId;
-                        ca.zoneName = st.zoneName;
-                        ca.x = st.x;
-                        ca.z = st.z;
-                        ca.note = "Craft using delivered inputs";
-                        pushAction(std::move(ca));
-                    }
-                }
-            }
-            lastActionMap = trip.targetMapId.empty() ? lastActionMap : trip.targetMapId;
-        }
-        // Crafted cargo output / delivery for quests not covered by unlock step chains.
-        for (size_t qi = 0; qi < plan.quests.size(); ++qi) {
-            if (plan.actions.size() >= 900) break;
-            const HorizonQuestForecast& qf = plan.quests[qi];
-            if (appendedQuests.count(qf.questId)) continue;
-            for (const HorizonCargoNeed& need : qf.cargoNeeds) {
-                if (!need.needsCraft) continue;
-                HorizonAction ca;
-                ca.kind = HorizonActionKind::Craft;
-                ca.questId = qf.questId;
-                ca.questTitle = qf.title;
-                ca.mapId = need.mapId;
-                ca.zoneId = need.craftZoneId;
-                ca.zoneName = ZoneDisplayNameFor(ctx, findLevel(need.mapId), need.craftZoneId);
-                ca.cargoId = need.cargoId;
-                ca.cargoName = need.cargoName;
-                ca.count = need.remainingUnits;
-                ca.stageIndex = need.stageIndex;
-                ca.phase = need.phase;
-                ca.tracked = need.tracked;
-                ca.futureStage = (need.phase != HorizonNeedPhase::Now);
-                ca.blocked = (need.phase == HorizonNeedPhase::Locked);
-                zoneCoords(need.mapId, need.craftZoneId, ca.x, ca.z);
-                ca.note = "Craft output after inputs delivered";
-                pushAction(std::move(ca));
-                HorizonAction da;
-                da.kind = HorizonActionKind::Deliver;
-                da.questId = qf.questId;
-                da.questTitle = qf.title;
-                da.mapId = need.mapId;
-                da.zoneId = need.zoneId;
-                da.zoneName = need.zoneName;
-                da.cargoId = need.cargoId;
-                da.cargoName = need.cargoName;
-                da.count = need.remainingUnits;
-                da.slots = need.remainingSlots;
-                da.stageIndex = need.stageIndex;
-                da.phase = need.phase;
-                da.tracked = need.tracked;
-                da.futureStage = (need.phase != HorizonNeedPhase::Now);
-                da.blocked = (need.phase == HorizonNeedPhase::Locked);
-                zoneCoords(need.mapId, need.zoneId, da.x, da.z);
-                da.note = "Crafted output";
-                pushAction(std::move(da));
-            }
-        }
-    }
 }
 } // namespace
 

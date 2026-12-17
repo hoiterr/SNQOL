@@ -525,30 +525,6 @@ enum class HorizonNeedPhase : uint8_t {
     Locked = 3,     // quest gated by unfinished prerequisites
 };
 
-enum class HorizonWorkKind : uint8_t {
-    Accept,
-    TruckDelivery,
-    Repair,
-    Visit,
-    Action,
-    Craft,
-    Gateway,
-    TrailerAcquire,
-};
-
-enum class HorizonActionKind : uint8_t {
-    Accept,
-    Pickup,
-    Craft,
-    Deliver,
-    TowVehicle,
-    Repair,
-    Visit,
-    Gateway,
-    TrailerAcquire,
-    UnlockSource,
-};
-
 struct HorizonCargoNeed {
     std::string questId;
     std::string questTitle;
@@ -583,41 +559,7 @@ struct HorizonCargoNeed {
     std::vector<ZoneCargo> craftInputs;
     int craftOutCount = 1;
     int actionId = 0;
-    int prerequisiteDepth = 0;
     int mapHops = 0;
-};
-
-struct HorizonWorkItem {
-    HorizonWorkKind kind = HorizonWorkKind::Visit;
-    std::string questId;
-    std::string questTitle;
-    std::string mapId;
-    std::string mapName;
-    std::string zoneId;
-    std::string zoneName;
-    std::string targetId;
-    int stageIndex = 0;
-    HorizonNeedPhase phase = HorizonNeedPhase::Now;
-    bool tracked = false;
-    bool activeQuest = false;
-    bool currentStage = false;
-    bool locked = false;
-    int prerequisiteDepth = 0;
-    float x = 0.0f;
-    float z = 0.0f;
-    std::string note;
-};
-
-struct HorizonSpawnSource {
-    std::string questId;
-    std::string questTitle;
-    std::string mapId;
-    std::string zoneId;
-    std::string cargoId;
-    int count = 1;
-    int stageIndex = 0;
-    HorizonNeedPhase phase = HorizonNeedPhase::Now;
-    bool activeNow = false;
 };
 
 struct HorizonQuestForecast {
@@ -637,7 +579,6 @@ struct HorizonQuestForecast {
     int remainingCargoUnits = 0;
     int remainingSlots = 0;
     int remainingLogUnits = 0;
-    int remainingWorkCount = 0;
     bool tracked = false;
     bool active = false;
     bool locked = false;
@@ -651,10 +592,7 @@ struct HorizonQuestForecast {
     int dependencyDepth = 0;
     int priorityScore = 0;
     std::vector<std::string> missingBlockers;
-    std::vector<std::string> unlockedCargoIds;
-    std::vector<std::string> unlockMaps;
     std::vector<HorizonCargoNeed> cargoNeeds;
-    std::vector<HorizonWorkItem> workItems;
 };
 
 struct HorizonMapForecast {
@@ -684,23 +622,6 @@ struct HorizonMapForecast {
     std::string trailerStoreLockedByQuestId;
     bool hasGarage = false;
     bool hasFuel = false;
-};
-
-struct HorizonCargoTotal {
-    std::string cargoId;
-    std::string cargoName;
-    int slotsPerUnit = 1;
-    bool isLog = false;
-    int nowHere = 0;
-    int futureHere = 0;
-    int lockedHere = 0;
-    int nowRegion = 0;
-    int futureRegion = 0;
-    int lockedRegion = 0;
-    int trackedUnits = 0;
-    int jobCount = 0;
-    int totalUnits = 0;
-    int totalSlots = 0;
 };
 
 struct HorizonTripItem {
@@ -770,30 +691,6 @@ struct HorizonTrip {
     std::string summary;
 };
 
-struct HorizonAction {
-    HorizonActionKind kind = HorizonActionKind::Pickup;
-    int order = 0;
-    std::string questId;
-    std::string questTitle;
-    std::string mapId;
-    std::string mapName;
-    std::string zoneId;
-    std::string zoneName;
-    std::string cargoId;
-    std::string cargoName;
-    int count = 0;
-    int slots = 0;
-    int stageIndex = 0;
-    HorizonNeedPhase phase = HorizonNeedPhase::Now;
-    bool tracked = false;
-    bool futureStage = false;
-    bool blocked = false;
-    bool isUnlockStep = false;
-    float x = 0.0f;
-    float z = 0.0f;
-    std::string note;
-};
-
 struct HorizonUnlockStep {
     std::string questId;
     std::string questTitle;
@@ -816,12 +713,8 @@ struct CampaignHorizonPlan {
     bool capacityKnown = false;
     std::vector<HorizonMapForecast> maps;
     std::vector<HorizonQuestForecast> quests;
-    std::vector<HorizonCargoTotal> cargoTotals;
-    std::vector<HorizonSpawnSource> spawnSources;
     std::vector<HorizonTrip> trips;
-    std::vector<HorizonAction> actions;
     std::vector<HorizonUnlockStep> unlockSteps;
-    std::vector<std::string> priorityUnlockQuestIds;
     std::vector<BulkHubOption> hubOptions;
     int totalRemainingCargoUnits = 0;
     int totalRemainingSlots = 0;
@@ -840,9 +733,24 @@ struct CampaignHorizonPlan {
     std::string summary;
 };
 
+// Per-build phase timings (milliseconds) for profiling and budget tests.
+struct LogisticsBuildTimings {
+    double totalMs = 0.0;
+    double supplyMs = 0.0;
+    double onboardTrackedMs = 0.0;
+    double campaignMs = 0.0;
+    double campaignForecastMs = 0.0;
+    double campaignPlanMs = 0.0;
+    double opportunitiesMs = 0.0;
+    double routeMs = 0.0;
+    double afterDropMs = 0.0;
+    double progressionMs = 0.0;
+};
+
 struct MapLogistics {
     TrackedJobSummary tracked;
     CampaignHorizonPlan campaign;
+    LogisticsBuildTimings timings;
     WarehouseAlert warehouseAlert;
     GatewayAlert gatewayAlert;
     RoutePlan route;

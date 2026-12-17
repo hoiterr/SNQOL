@@ -5,6 +5,7 @@
 #include "copilot_advisors.h"
 #include "game/ssl_schema.h"
 #include "gamepad_input.h"
+#include "hud_session.h"
 #include "ui.h"
 #include "ui_theme.h"
 
@@ -343,8 +344,9 @@ void HandleHotkeys() {
 
     // Settings hotkey-capture modal owns the keyboard while active: never let a global
     // hotkey or gamepad chord fire and mutate state during a rebind.
-    if (g_config.showLogisticsBoard && g_config.boardTab == kBoardTabSettings &&
-        g_boardNav.settings.capturingHotkey) {
+    if (hud_session::CaptureOwnsKeyboard(g_config.showLogisticsBoard, g_config.boardTab,
+                                         kBoardTabSettings,
+                                         g_boardNav.settings.capturingHotkey)) {
         if (Pressed(VK_ESCAPE)) {
             applyBoardAction(BoardKeyAction::Escape);
             g_captureDetector.Reset();
@@ -364,10 +366,9 @@ void HandleHotkeys() {
     g_captureDetector.Reset();
 
     // Drop a stale Bulk Hub override once the active hub list no longer offers it.
-    if (!g_routePlanner.locked && !g_routePlanner.bulkHubOverrideZoneId.empty() &&
-        g_frameLogiLevel == g_routePlanner.levelId && !g_overlayFeedback.bulkHubIds.empty() &&
-        std::find(g_overlayFeedback.bulkHubIds.begin(), g_overlayFeedback.bulkHubIds.end(),
-                  g_routePlanner.bulkHubOverrideZoneId) == g_overlayFeedback.bulkHubIds.end()) {
+    if (!g_routePlanner.locked && g_frameLogiLevel == g_routePlanner.levelId &&
+        hud_session::IsStaleHubOverride(g_routePlanner.bulkHubOverrideZoneId,
+                                        g_overlayFeedback.bulkHubIds)) {
         g_routePlanner.bulkHubOverrideZoneId.clear();
         ++g_routePlanner.revision;
     }
@@ -491,53 +492,32 @@ void HandleHotkeys() {
         if (g_routePlanner.locked) {
             PushToast("Plan locked · Alt+L to unlock", IM_COL32(244, 184, 37, 255));
         } else {
-            static constexpr int kBudgets[] = {2, 4, 5, 6, 8, 0};
-            if (!g_routePlanner.slotBudgetManual) {
-                g_routePlanner.slotBudgetManual = true;
-                g_routePlanner.slotBudget = kBudgets[0];
-                g_config.routeSlotBudget = kBudgets[0];
-                g_config.routeSlotBudgetManual = true;
-                MarkConfigDirty();
-                ++g_routePlanner.revision;
-                PushToast("Route Slot Budget: 2 slots", IM_COL32(64, 198, 255, 255));
-                Log("route: slot budget=2 (manual)");
+            const hud_session::SlotBudgetCycleResult next = hud_session::NextSlotBudget(
+                g_routePlanner.slotBudgetManual, g_routePlanner.slotBudget);
+            g_routePlanner.slotBudgetManual = next.manual;
+            g_routePlanner.slotBudget = next.budget;
+            g_config.routeSlotBudget = next.budget;
+            g_config.routeSlotBudgetManual = next.manual;
+            MarkConfigDirty();
+            ++g_routePlanner.revision;
+            if (!next.manual) {
+                PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
+                Log("route: slot budget=auto");
+            } else if (next.budget > 0) {
+                PushToast("Route Slot Budget: " + std::to_string(next.budget) + " slots",
+                          IM_COL32(64, 198, 255, 255));
+                Log("route: slot budget=%d (manual)", next.budget);
             } else {
-                int idx = -1;
-                for (size_t bi = 0; bi < std::size(kBudgets); ++bi) {
-                    if (g_routePlanner.slotBudget == kBudgets[bi]) {
-                        idx = static_cast<int>(bi);
-                        break;
-                    }
-                }
-                if (idx >= 0 && static_cast<size_t>(idx + 1) >= std::size(kBudgets)) {
-                    g_routePlanner.slotBudgetManual = false;
-                    g_routePlanner.slotBudget = 4;
-                    g_config.routeSlotBudget = 4;
-                    g_config.routeSlotBudgetManual = false;
-                    MarkConfigDirty();
-                    ++g_routePlanner.revision;
-                    PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
-                    Log("route: slot budget=auto");
-                } else {
-                    const int next = (idx >= 0) ? kBudgets[idx + 1] : 4;
-                    g_routePlanner.slotBudget = next;
-                    g_config.routeSlotBudget = next;
-                    g_config.routeSlotBudgetManual = true;
-                    MarkConfigDirty();
-                    ++g_routePlanner.revision;
-                    PushToast(next > 0
-                                  ? ("Route Slot Budget: " + std::to_string(next) + " slots")
-                                  : "Route Slot Budget: Unlimited",
-                              IM_COL32(64, 198, 255, 255));
-                    Log("route: slot budget=%d (manual)", next);
-                }
+                PushToast("Route Slot Budget: Unlimited", IM_COL32(64, 198, 255, 255));
+                Log("route: slot budget=unlimited");
             }
         }
     }
     if (AltPressed('L')) {
         if (!g_routePlanner.locked) {
-            if (g_frameLogiLevel != g_routePlanner.levelId || g_config.hudPreset == 3 ||
-                !g_frameLogi.route.active || g_frameLogi.route.stops.empty()) {
+            if (!hud_session::CanLockRoute(
+                    g_config.hudPreset == 3, g_frameLogiLevel == g_routePlanner.levelId,
+                    g_frameLogi.route.active, g_frameLogi.route.stops.size())) {
                 PushToast("No active route to lock", IM_COL32(244, 184, 37, 255));
             } else {
                 g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
@@ -642,11 +622,12 @@ void HandleHotkeys() {
         }
     }
     if (Pressed(g_config.hotkeyDrawerPeek)) {
-        const bool nextOpen = !g_hudState.drawer.stoppedOpen;
-        g_hudState.drawer.stoppedOpen = nextOpen;
-        g_hudState.drawer.manualPeek = nextOpen;
+        const hud_session::DrawerPeekResult next =
+            hud_session::ToggleDrawerPeek(g_hudState.drawer.stoppedOpen);
+        g_hudState.drawer.stoppedOpen = next.stoppedOpen;
+        g_hudState.drawer.manualPeek = next.manualPeek;
         g_hudState.drawer.belowThreshSec = 0.0f;
-        PushToast(nextOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED",
+        PushToast(next.stoppedOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED",
                   IM_COL32(64, 198, 255, 255), 1.6f);
     }
     if (Pressed(g_config.hotkeyToggleSettings)) {
@@ -803,19 +784,11 @@ void HandleHotkeys() {
                             PushToast("Plan locked · Alt+L to unlock",
                                       IM_COL32(244, 184, 37, 255));
                         } else if (!g_overlayFeedback.bulkHubIds.empty()) {
-                            const int nHubs =
-                                static_cast<int>(g_overlayFeedback.bulkHubIds.size());
-                            int curIdx = -1;  // -1 = Auto Best
-                            if (!g_routePlanner.bulkHubOverrideZoneId.empty()) {
-                                for (int hi = 0; hi < nHubs; ++hi) {
-                                    if (g_overlayFeedback.bulkHubIds[static_cast<size_t>(hi)] ==
-                                        g_routePlanner.bulkHubOverrideZoneId) {
-                                        curIdx = hi;
-                                        break;
-                                    }
-                                }
-                            }
-                            const int nextIdx = (curIdx + 1 >= nHubs) ? -1 : curIdx + 1;
+                            const int curIdx = hud_session::CurrentHubCycleIndex(
+                                g_routePlanner.bulkHubOverrideZoneId,
+                                g_overlayFeedback.bulkHubIds);
+                            const int nextIdx = hud_session::NextHubCycleIndex(
+                                curIdx, g_overlayFeedback.bulkHubIds.size());
                             if (nextIdx < 0) {
                                 g_routePlanner.bulkHubOverrideZoneId.clear();
                                 PushToast("Bulk Hub: Auto Best", IM_COL32(96, 210, 248, 255));

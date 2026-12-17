@@ -335,6 +335,7 @@ src/logistics.* +          modular spatial logistics engine (supply_index, onboa
   src/logistics/*.cpp        tracked_solver, opportunities, route_optimizer, campaign_planner)
 src/ui_theme.*             DPI/ultrawide UiMetrics, 3 WCAG colorblind/snow themes, text cache
 src/board_nav.*            keyboard-only 5-tab Dispatch Board & Settings controller/renderer
+src/hud_session.h          pure HUD session decisions (slot budget, hub cycle, lock, peek)
 src/gamepad_input.*        read-only XInput LB-chord tracker & dynamic DLL poller
 src/ui.* + src/ui/*.cpp    modular ImGui HUD (primitives, minimap, compass_bar, cargo_bay,
                              stopped_drawer, dispatch_board, toasts)
@@ -345,7 +346,7 @@ src/dinput8_proxy.cpp, dinput8.def   proxy + ASI loader
 CMakeLists.txt             host CMake/CTest build for all 7 test suites
 tools/build_data.py        dataset + strings.json builder
 tools/snapshot.cpp         headless Linux ImGui rasterizer & layout regression suite
-tools/test_*.cpp           horizon, safety, ui_theme, config_keyboard, game_resolvers, copilot_advisors
+tools/test_*.cpp           horizon, invariants, safety, ui_theme, config_keyboard, game_resolvers, copilot_advisors
 data/                      66 levels (maps + enriched JSON + strings.json)
 data/names.json            level id -> display name ("Pedro Bay"), user-editable
 ```

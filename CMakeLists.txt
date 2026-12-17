@@ -86,6 +86,7 @@ sr_add_host_test(test_ui_theme tools/test_ui_theme.cpp)
 sr_add_host_test(test_config_keyboard tools/test_config_keyboard.cpp)
 sr_add_host_test(test_game_resolvers tools/test_game_resolvers.cpp)
 sr_add_host_test(test_copilot_advisors tools/test_copilot_advisors.cpp)
+sr_add_host_test(test_invariants tools/test_invariants.cpp)
 
 enable_testing()
 
@@ -128,5 +129,11 @@ add_test(
 add_test(
     NAME test_copilot_advisors
     COMMAND test_copilot_advisors
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_invariants
+    COMMAND test_invariants
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )

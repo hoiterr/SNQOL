@@ -532,7 +532,7 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
                                PanelMaterial::Carbon, 1.0f, bCol, true, 0, atlasTex,
                                ctx.layout.DisplaySize(), false, true);
 
-            std::string bulkTitle = (haulActive ? "BULK HUB @ " : "BEST BULK @ ") +
+            std::string bulkTitle = (haulActive ? "BULK HUB @ " : "SUGGESTED LOAD @ ") +
                                     logi.loadPlan.zoneName + " (" +
                                     FormatDist(logi.loadPlan.dist, bm.metric) + ")";
             if (logi.loadPlan.slots > 0 || logi.loadPlan.requiredSlots > 0) {

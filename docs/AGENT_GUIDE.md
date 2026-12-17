@@ -39,12 +39,14 @@ Host tests (Linux clang, no game): build everything through CMake/CTest so the s
 cmake -S . -B /tmp/vxnqr-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build /tmp/vxnqr-cmake --parallel
-ctest --test-dir /tmp/vxnqr-cmake --output-on-failure   # expect 7/7 suites passing
+ctest --test-dir /tmp/vxnqr-cmake --output-on-failure   # expect 8/8 suites passing
 ```
 
 Test binaries: `snapshot`, `test_horizon`, `test_safety`, `test_ui_theme`,
-`test_config_keyboard`, `test_game_resolvers`, `test_copilot_advisors`. `test_horizon`
-writes verification PNGs under `/tmp` and expects the repo root as cwd (CTest sets this).
+`test_config_keyboard`, `test_game_resolvers`, `test_copilot_advisors`, `test_invariants`.
+`test_horizon` writes verification PNGs under `/tmp` and expects the repo root as cwd
+(CTest sets this). `test_invariants` runs HUD session decisions, real 4-map region
+determinism/invariant checks, and logistics phase timing budgets.
 
 Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-mingw` or
 `tools/toolchain`):
