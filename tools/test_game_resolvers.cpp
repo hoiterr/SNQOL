@@ -449,6 +449,14 @@ void TestSplitHudCargoSlotCapacity() {
     std::cout << "[PASS] SplitHudCargoSlotCapacity & InferTrailerSlotsFromName\n";
 }
 
+    // Loose cargo qualified through the truck+trailer rig envelope survives sanitization even
+    // when its scalar distance from the tractor exceeds the 6.5m bed sphere.
+    CarriedCargo trailerLoose{"CargoLogsMedium", 1, 1, 12.0f};
+    trailerLoose.rigEnvelope = true;
+    assert(SanitizeOnboardCarriedCargo(trailerLoose).looseCount == 1);
+    // Tightened trailer box rejects roadside piles wider than the trailer bed.
+    assert(!IsPointInRigLooseEnvelope(Vec3{-10.0f, 1.0f, 4.0f}, truckPos, forward, true));
+    assert(!IsPointInRigLooseEnvelope(Vec3{-16.5f, 1.0f, 0.0f}, truckPos, forward, true));
 void TestNativeCapabilitiesDegradation() {
     PatchFallbackAddresses a;
     assert(!a.Capabilities().HasAny());

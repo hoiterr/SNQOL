@@ -2583,7 +2583,7 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
     // warehouse yard does not falsely complete the pickup stop as LOADED.
     auto isLockedYardStock = [&](const std::string& cid, const CarriedCargo& cc) -> bool {
         if (cc.packedCount > 0 || cc.looseCount <= 0) return false;
-        if (cc.minDistMeters <= 6.5f) return false;
+        if (cc.rigEnvelope || cc.minDistMeters <= 6.5f) return false;
         if (gs != nullptr && gs->valid && gs->speedKmh >= 3.0f) return false;
         if (level == nullptr) return false;
         for (const Zone& z : level->zones) {

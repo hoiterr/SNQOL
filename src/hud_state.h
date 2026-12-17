@@ -263,6 +263,11 @@ inline std::string FormatVirtualKeyName(int vk) {
     return std::string(buf);
 }
 
+inline std::string FormatAltChordName(int vk) {
+    if (vk <= 0) return "UNBOUND";
+    return "ALT+" + FormatVirtualKeyName(vk);
+}
+
 // Smooth entrance slide + exit fade envelope + progress hairline for HUD confirmation toasts.
 struct ToastVisual {
     float alpha = 0.0f;
@@ -1391,6 +1396,7 @@ struct HudRuntimeState {
     struct DrawerState {
         std::string tier2Level;
         bool stoppedOpen = false;
+        bool manualPeek = false;  // opened via Home/gamepad; stays open at speed until closed
         float belowThreshSec = 0.0f;
         float drawerAnim = 0.0f;
         float drawerOpenSec = 0.0f;

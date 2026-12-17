@@ -473,7 +473,7 @@ BoardPageResult DrawCargoGridTab(ImDrawList* dl, const BoardMetrics& bm, const M
                       active ? ScaleAlpha(accent, 0.72f) : theme.border);
             cx += cw + 6.0f * s;
         };
-        const std::string modeKey = "ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode);
+        const std::string modeKey = FormatAltChordName(cfg.hotkeyCycleRouteMode);
         drawCtrlChip(std::string(haulActive ? "BULK HAUL" : "MISSION FOCUS") + " [" + modeKey + "]",
                      haulActive ? theme.cyan : theme.amber, true);
         static constexpr const char* kScopeLabels[3] = {"Open+Future", "Open Only", "Incl. Locked"};
@@ -1155,7 +1155,7 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
         {FormatVirtualKeyName(cfg.hotkeyReload), "Reload VXNQRQoL.ini Live", theme.emerald},
     };
     const BoundKeyRow kRouteKeys[] = {
-        {"ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode),
+        {FormatAltChordName(cfg.hotkeyCycleRouteMode),
          "Toggle Mission Focus / Bulk Hauling Mode", theme.cyan},
         {"ALT+1..4", "Toggle Quick-Win Job into Multi-Stop Route", theme.emerald},
         {"ALT+A", "Auto-Bundle Nearby Compatible Jobs", theme.emerald},
@@ -1280,10 +1280,10 @@ void DrawBoardFooter(ImDrawList* dl, const BoardMetrics& bm, const Config& cfg, 
                       pg.curPage + 1, pg.totalPages,
                       FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else if (tab == kBoardTabCargoGrid) {
+        const std::string modeCap = FormatAltChordName(cfg.hotkeyCycleRouteMode);
         std::snprintf(hintBuf, sizeof(hintBuf),
-                      "Up/Dn Leg · Enter Toggle · H Hub · S Scope · Alt+%s Mode · [ ] Tab · %s Close",
-                      FormatVirtualKeyName(cfg.hotkeyCycleRouteMode).c_str(),
-                      FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
+                      "Up/Dn Leg · Enter Toggle · H Hub · S Scope · %s Mode · [ ] Tab · %s Close",
+                      modeCap.c_str(), FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     } else {
         std::snprintf(hintBuf, sizeof(hintBuf),
                       "Page %d/%d  ·  [ ] or / Tab  ·  PgUp/PgDn  ·  %s / Esc Close",

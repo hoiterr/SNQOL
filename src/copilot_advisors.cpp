@@ -1134,6 +1134,15 @@ RecoveryAdvice EvaluateRecoveryAdvice(
     }
     auto resolveVehicle = [&](const WorldVehicleEntry& raw) -> WorldVehicleEntry {
         WorldVehicleEntry v = raw;
+        auto applyLiveLevel = [&](const std::string& key) {
+            if (key.empty()) return;
+            if (const auto lit = save.liveObjectiveTruckLevels.find(key);
+                lit != save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
+                v.levelId = lit->second;
+            }
+        };
+        applyLiveLevel(v.task);
+        if (v.task.empty() || v.levelId.empty()) applyLiveLevel(v.id);
         if (!v.task.empty()) {
             if (const auto it = livePosLower.find(LowerAscii(v.task)); it != livePosLower.end()) {
                 v.x = it->second.x;

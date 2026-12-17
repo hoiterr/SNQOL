@@ -141,7 +141,8 @@ inline void AccumulateSlotTotals(int count, int slotSize, int& totalSlots, bool&
 }
 
 inline int LogTrunksPerLoadFor(const std::string& cid) {
-    if (cid == "CargoLogsShort" || cid == "CargoLogsMedium" || cid == "CargoLogsLong") {
+    if (cid == "CargoLogsShort" || cid == "CargoLogsMedium" || cid == "CargoLogsLong" ||
+        cid == "CargoLogsMedium_Burnt") {
         return 3;
     }
     return 1;

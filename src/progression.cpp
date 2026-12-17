@@ -222,6 +222,17 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                 }
                 WorldVehicleEntry v = rv;
                 if (v.displayName.empty()) v.displayName = PrettifyName(v.id);
+                // Apply the authoritative live ObjectiveTruckResolver map BEFORE checking
+                // whether a current-map marker coordinate may override the static position.
+                auto applyLiveLevel = [&](const std::string& key) {
+                    if (key.empty()) return;
+                    if (const auto lit = liveLevelLower.find(LowerAscii(key));
+                        lit != liveLevelLower.end() && !lit->second.empty()) {
+                        v.levelId = lit->second;
+                    }
+                };
+                applyLiveLevel(v.task);
+                if (v.task.empty() || v.levelId.empty()) applyLiveLevel(v.id);
                 auto applyLivePos = [&](const std::string& key) {
                     if (key.empty()) return false;
                     if (const auto it = livePosLower.find(LowerAscii(key));
@@ -234,12 +245,6 @@ MapProgressionSummary BuildMapProgression(const LevelInfo& level, const GameStat
                     return false;
                 };
                 if (!applyLivePos(v.task)) applyLivePos(v.id);
-                if (!v.task.empty()) {
-                    if (const auto lit = liveLevelLower.find(LowerAscii(v.task));
-                        lit != liveLevelLower.end() && !lit->second.empty()) {
-                        v.levelId = lit->second;
-                    }
-                }
                 if (!v.levelId.empty() && v.levelId != level.id) continue;
                 base.vehicles.push_back(std::move(v));
             }

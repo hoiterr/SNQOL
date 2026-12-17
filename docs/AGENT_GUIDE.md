@@ -15,6 +15,7 @@ offset and field the mod reads.
 |---|---|---|
 | `src/game.cpp` | Process memory readers (SSL VM, cargo, vehicle, save/objectives) | **Yes** for live verification; logic can be reviewed statically |
 | `src/logistics.cpp/.h` | Pure route/load/cargo planning (no Win32) | No — covered by `tools/snapshot.cpp` |
+| `src/logistics/*.cpp` | Supply index, onboard ledger, tracked solver, opportunities, route optimizer, campaign horizon planner | No — covered by `snapshot` + `test_horizon` |
 | `src/progression.cpp/.h` | Mission graph, unlock inference, world vehicles | No — covered by snapshot + horizon tests |
 | `src/road_graph.cpp/.h` | `.rnav` road grid, A* routing, LRU cache | No — covered by horizon test |
 | `src/ui.cpp`, `src/overlay.cpp` | ImGui HUD, hotkeys, rendering | No — snapshot renders the real HUD offscreen |

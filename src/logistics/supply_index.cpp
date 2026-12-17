@@ -92,6 +92,31 @@ void ScanQuestFacilityUnlocks(LogisticsBuildContext& ctx) {
                 } else {
                     ctx.lockedGatewayByDest.try_emplace(remoteGwMap, LockedZoneInfo{q.id, qTitle});
                 }
+                if (endMap.empty()) endMap = ctx.level.id;
+                const auto dup = std::find_if(gwEnds.begin(), gwEnds.end(),
+                                              [&](const GwEnd& e) {
+                                                  return e.map == endMap && e.zone == u.zone;
+                                              });
+                if (dup == gwEnds.end()) gwEnds.push_back(GwEnd{endMap, u.zone});
+            }
+            // Pair only an explicit two-map tunnel gate (one end per map); multi-zone unlocks
+            // on a single map use the static gwZone reciprocal edges instead of a clique.
+            if (gwEnds.size() == 2 && gwEnds[0].map != gwEnds[1].map) {
+                const GwEnd& ea = gwEnds[0];
+                const GwEnd& eb = gwEnds[1];
+                if (done) {
+                    ctx.unlockedGatewayDest.try_emplace(ea.zone, eb.map);
+                    ctx.unlockedGatewayDest.try_emplace(eb.zone, ea.map);
+                } else {
+                    if (ea.map == ctx.level.id) {
+                        ctx.lockedGatewayByDest.try_emplace(eb.map,
+                                                            LockedZoneInfo{q.id, qTitle});
+                    }
+                    if (eb.map == ctx.level.id) {
+                        ctx.lockedGatewayByDest.try_emplace(ea.map,
+                                                            LockedZoneInfo{q.id, qTitle});
+                    }
+                }
             }
 
             for (const QuestUnlock& u : q.unlocks) {
@@ -108,6 +133,58 @@ void ScanQuestFacilityUnlocks(LogisticsBuildContext& ctx) {
     scanQuestUnlocks(ctx.level.quests);
     for (const LevelInfo& sib : ctx.siblings) {
         if (sib.id != ctx.level.id) scanQuestUnlocks(sib.quests);
+    }
+
+    // A gateway quest often unlocks the paired arrival zone on the destination map; the
+    // physical gateway zone on this map references that zone via gwZone. Propagate the
+    // quest lock/unlock onto this map's gateway zone so locked-gateway routing sees it.
+    std::unordered_map<std::string, LockedZoneInfo> gwLockedByAnyZone;
+    std::unordered_set<std::string> gwUnlockedAnyZone;
+    {
+        std::set<std::string> seen;
+        auto scanAny = [&](const std::vector<Quest>& qs) {
+            for (const Quest& q : qs) {
+                if (!seen.insert(q.id).second) continue;
+                const bool done = ctx.save.HasFinishedQuest(q.id);
+                const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
+                for (const QuestUnlock& u : q.unlocks) {
+                    if (u.kind != "gateway" || u.zone.empty()) continue;
+                    if (done) {
+                        gwUnlockedAnyZone.insert(u.zone);
+                    } else {
+                        gwLockedByAnyZone.try_emplace(u.zone, LockedZoneInfo{q.id, qTitle});
+                    }
+                }
+            }
+        };
+        scanAny(ctx.level.quests);
+        for (const LevelInfo& sib : ctx.siblings) {
+            if (sib.id != ctx.level.id) scanAny(sib.quests);
+        }
+    }
+    for (const Zone& z : ctx.level.zones) {
+        auto relevant = [&](const std::string& key) {
+            return !key.empty() && (key == z.name || key == z.gatewayToZone);
+        };
+        bool unlocked = false;
+        for (const std::string& uzone : gwUnlockedAnyZone) {
+            if (relevant(uzone)) {
+                unlocked = true;
+                break;
+            }
+        }
+        const LockedZoneInfo* lock = nullptr;
+        for (const auto& [uzone, info] : gwLockedByAnyZone) {
+            if (relevant(uzone)) {
+                lock = &info;
+                break;
+            }
+        }
+        if (unlocked) {
+            ctx.unlockedZoneKinds[z.name].insert("gateway");
+        } else if (lock != nullptr) {
+            ctx.lockedZoneKinds[z.name].try_emplace("gateway", *lock);
+        }
     }
 }
 
@@ -517,6 +594,17 @@ void BuildSupplyAndRegionIndex(LogisticsBuildContext& ctx) {
 WorldVehicleEntry ResolveLiveVehiclePos(const LogisticsBuildContext& ctx,
                                         const WorldVehicleEntry& v) {
     WorldVehicleEntry copy = v;
+    // The live ObjectiveTruckResolver is authoritative for which map a mission vehicle is
+    // currently on; apply it before validating live marker coordinates on this map.
+    auto applyLiveLevel = [&](const std::string& key) {
+        if (key.empty()) return;
+        if (const auto lit = ctx.save.liveObjectiveTruckLevels.find(key);
+            lit != ctx.save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
+            copy.levelId = lit->second;
+        }
+    };
+    applyLiveLevel(copy.task);
+    if (copy.task.empty() || copy.levelId.empty()) applyLiveLevel(copy.id);
     auto chkPos = [&](const std::string& key) {
         if (key.empty()) return false;
         if (const auto it = ctx.save.liveObjectivePositions.find(key);
@@ -529,10 +617,6 @@ WorldVehicleEntry ResolveLiveVehiclePos(const LogisticsBuildContext& ctx,
         return false;
     };
     if (!chkPos(copy.task)) chkPos(copy.id);
-    if (const auto lit = ctx.save.liveObjectiveTruckLevels.find(copy.task);
-        lit != ctx.save.liveObjectiveTruckLevels.end() && !lit->second.empty()) {
-        copy.levelId = lit->second;
-    }
     return copy;
 }
 
@@ -871,7 +955,7 @@ std::vector<SpawnSpotEntry> CollectUnpickedSpawnSpots(const LogisticsBuildContex
             wIt != ctx.save.worldCargoPositions.end()) {
             worldPts = wIt->second;
         }
-        int looseSkip = 0;
+        int skipOnRig = 0;
         if (const auto ecIt = ctx.effectiveCarried.find(cargoId);
             ecIt != ctx.effectiveCarried.end()) {
             looseSkip = std::max(0, ecIt->second.looseCount);
@@ -952,15 +1036,6 @@ std::vector<SpawnSpotEntry> CollectUnpickedSpawnSpots(const LogisticsBuildContex
 }
 
 namespace {
-
-bool HasLocalNonCraftWarehouse(const LogisticsBuildContext& ctx, const std::string& cargoId) {
-    const auto sit = ctx.sources.all.find(cargoId);
-    if (sit == ctx.sources.all.end()) return false;
-    for (const LocalSource& src : sit->second) {
-        if (src.zone && !src.isCraft) return true;
-    }
-    return false;
-}
 
 bool IsWorldSpotSkipped(const LogisticsBuildContext& ctx, const std::string& spotZoneId) {
     if (!ctx.planner || ctx.planner->visitedPickupKeys.empty() || spotZoneId.empty()) return false;
@@ -1228,7 +1303,10 @@ std::vector<WorldCargoSpot> CollectWorldCargoSpots(const LogisticsBuildContext& 
         // No-warehouse consumption guard: when this map has NO local non-craft warehouse for
         // `cargoId`, deduct units already delivered on this map + currently carried from
         // static pre-loaded trailer stock so emptied trailers fall through to gateway routing.
-        if (!trailerSpots.empty() && !HasLocalNonCraftWarehouse(ctx, cargoId)) {
+        // Conservative consumption accounting: deduct units already delivered on this map or
+        // currently carried from static pre-loaded trailer stock so emptied trailers are
+        // never routed to. On maps with a warehouse, the warehouse still covers later demand.
+        if (!trailerSpots.empty()) {
             int remainingConsumed = DeliveredOnMap(ctx, cargoId) + carriedNow;
             if (remainingConsumed > 0) {
                 for (WorldCargoSpot& ts : trailerSpots) {

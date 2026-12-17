@@ -68,6 +68,8 @@ ShowContractGiver=1
 DrawerTriggerMode=0
 # Default cargo slot budget for multi-stop bundling (0 = Unlimited, 1..16 = slots).
 RouteSlotBudget=4
+# 1 = use RouteSlotBudget as a fixed manual budget; 0 = auto-adopt live rig capacity when known.
+RouteSlotBudgetManual=0
 # Routing optimization mode: 0=Mission Completion (on-route tasks), 1=Bulk Hauling (1-stop fill & multi-drop).
 RouteMode=0
 # Bulk hauling demand scope: 0=Open + Future Stages, 1=Open Missions Only, 2=Include Locked Pre-Stage.

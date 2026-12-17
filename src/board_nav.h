@@ -141,7 +141,9 @@ inline bool ShouldSwallowBoardKey(bool isKeyDown, int vk, bool boardOpen, int bo
             return true;
         }
     } else if (boardTab == kBoardTabMissions) {
-        if (vk == 'F' || vk == 0x08 /*BACK*/) {
+        if (vk == 'F' || vk == 0x08 /*BACK*/ || vk == 0x0D /*RETURN*/ || vk == 0x20 /*SPACE*/ ||
+            vk == 0x25 /*LEFT*/ || vk == 0x26 /*UP*/ || vk == 0x27 /*RIGHT*/ ||
+            vk == 0x28 /*DOWN*/) {
             return true;
         }
     }
@@ -159,7 +161,7 @@ inline bool ShouldSwallowBoardChar(uint32_t ch, bool boardOpen, int boardTab, bo
     } else if (boardTab == kBoardTabSettings) {
         if (ch == 0x0D || ch == 0x08 || (ch >= '1' && ch <= '6')) return true;
     } else if (boardTab == kBoardTabMissions) {
-        if (ch == 'f' || ch == 'F' || ch == 0x08) return true;
+        if (ch == 'f' || ch == 'F' || ch == 0x08 || ch == 0x0D || ch == ' ') return true;
     }
     return false;
 }

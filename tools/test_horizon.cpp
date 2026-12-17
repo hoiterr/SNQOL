@@ -5428,6 +5428,18 @@ int main(int argc, char** argv) {
             assert(synLogiH.route.stops.size() == 3);  // 1 Central Depot pickup -> Drop A -> Drop B!
             assert(synLogiH.route.stops[0].kind == RouteStopKind::Pickup);
 
+            // Explicit Bulk Hub override must still materialize the horizon load plan + route.
+            {
+                RoutePlannerState synPlanO = synPlanH;
+                synPlanO.slotBudgetManual = true;
+                synPlanO.bulkHubOverrideZoneId = "SYN_MAIN_HUB";
+                const MapLogistics synLogiO =
+                    BuildMapLogistics(synLvl, mGs, synSave, synCfg, strings, {}, &synPlanO);
+                assert(synLogiO.loadPlan.valid && synLogiO.loadPlan.zoneId == "SYN_MAIN_HUB");
+                assert(synLogiO.route.active && synLogiO.route.stops.size() == 3);
+                assert(synLogiO.route.peakSlots == 6);
+            }
+
             // 37c. AsyncLogisticsQueue hash MUST differ between Mission & Hauling modes
             AsyncLogisticsRequest reqM;
             reqM.level = std::make_shared<LevelInfo>(synLvl);
@@ -5489,6 +5501,287 @@ int main(int argc, char** argv) {
                           "/tmp/audit_mode_mission.png");
             renderModePng(logiHaul, planHaul, RouteMode::Hauling, "/tmp/audit_mode_hauling.png");
 
+            // 37i. Gateway gwTo/gwZone graph: reciprocal edge + lock detection, and locked
+            // gateway prerequisites added even when the cargo source itself is local/unlocked.
+            {
+                auto mkGwZone = [](const std::string& id, const std::string& lbl, float x,
+                                   float z, std::vector<std::string> types,
+                                   std::vector<ZoneCargo> loads = {},
+                                   const std::string& gwTo = {},
+                                   const std::string& gwZone = {}) {
+                    Zone zn;
+                    zn.name = id;
+                    zn.label = lbl;
+                    zn.x = x;
+                    zn.z = z;
+                    zn.types = std::move(types);
+                    zn.typeMask = ComputeZoneTypeMask(zn.types);
+                    zn.loads = std::move(loads);
+                    zn.gatewayToMap = gwTo;
+                    zn.gatewayToZone = gwZone;
+                    return zn;
+                };
+                LevelInfo mapA;
+                mapA.id = "level_gw_a";
+                mapA.loaded = true;
+                mapA.zones = {
+                    mkGwZone("A_ARRIVE", "A Arrival", 100.0f, 0.0f, {}),
+                    mkGwZone("A_DROP", "A Drop", 200.0f, 0.0f, {"dropoff"}),
+                    mkGwZone("A_WH", "A Warehouse", 150.0f, 0.0f, {"pickup"},
+                             {{"CargoBricks", -1}}),
+                };
+                for (size_t i = 0; i < mapA.zones.size(); ++i)
+                    mapA.zoneIndex[mapA.zones[i].name] = i;
+                Quest tunnel;
+                tunnel.id = "TUNNEL_Q";
+                tunnel.name = "Tunnel";
+                tunnel.kind = "contract";
+                QuestUnlock tu;
+                tu.map = mapA.id;
+                tu.zone = "A_ARRIVE";
+                tu.kind = "gateway";
+                tunnel.unlocks.push_back(tu);
+                QuestStage tst;
+                tst.zones = {"A_DROP"};
+                tunnel.stages.push_back(tst);
+                Quest qFromA;
+                qFromA.id = "Q_FROM_A";
+                qFromA.name = "Deliver From A";
+                qFromA.kind = "contract";
+                QuestStage qaSt;
+                qaSt.zones = {"B_DROP"};
+                qaSt.deliveries.push_back(
+                    StageDelivery{"level_gw_b", "B_DROP", "CargoBricks", 1});
+                qFromA.stages.push_back(qaSt);
+                mapA.quests = {tunnel, qFromA};
+                mapA.questIndex[tunnel.id] = 0;
+                mapA.questIndex[qFromA.id] = 1;
+
+                LevelInfo mapB;
+                mapB.id = "level_gw_b";
+                mapB.loaded = true;
+                mapB.zones = {
+                    mkGwZone("B_GATE", "B Gate", 50.0f, 0.0f, {"gateway"}, {},
+                             mapA.id, "A_ARRIVE"),
+                    mkGwZone("B_SOURCE", "B Depot", 120.0f, 0.0f, {"pickup"},
+                             {{"CargoBricks", -1}}),
+                    mkGwZone("B_DROP", "B Drop", 220.0f, 0.0f, {"dropoff"}),
+                };
+                for (size_t i = 0; i < mapB.zones.size(); ++i)
+                    mapB.zoneIndex[mapB.zones[i].name] = i;
+                Quest qDeliver;
+                qDeliver.id = "Q_GW_DELIVER";
+                qDeliver.name = "Deliver Bricks";
+                qDeliver.kind = "contract";
+                QuestStage st;
+                st.zones = {"A_DROP"};
+                st.deliveries.push_back(
+                    StageDelivery{mapA.id, "A_DROP", "CargoBricks", 1});
+                qDeliver.stages.push_back(st);
+                mapB.quests = {qDeliver};
+                mapB.questIndex[qDeliver.id] = 0;
+
+                GameState g;
+                g.valid = true;
+                g.levelId = mapB.id;
+                g.position = {0.0f, 0.0f, 0.0f};
+                g.forward = {1.0f, 0.0f, 0.0f};
+                SaveState sv;
+                sv.valid = true;
+                sv.revision = 3901;
+                sv.lastLevel = mapB.id;
+                sv.tracked = qDeliver.id;
+                sv.trackedMap = mapB.id;
+                sv.cargoTelemetryValid = true;
+                Config cfg;
+                RoutePlannerState pl;
+                pl.levelId = mapB.id;
+                std::vector<LevelInfo> sibsA{mapA};
+                const MapLogistics lB =
+                    BuildMapLogistics(mapB, g, sv, cfg, strings, sibsA, &pl);
+                assert(lB.campaign.valid);
+                const HorizonMapForecast* mA = nullptr;
+                for (const auto& mf : lB.campaign.maps) {
+                    if (mf.mapId == mapA.id) mA = &mf;
+                }
+                assert(mA != nullptr && mA->reachable && mA->hops == 1);
+                assert(std::find(mA->lockedGatewayQuestIds.begin(),
+                                 mA->lockedGatewayQuestIds.end(),
+                                 std::string("TUNNEL_Q")) != mA->lockedGatewayQuestIds.end());
+                bool sawTunnelUnlock = false;
+                for (const auto& step : lB.campaign.unlockSteps) {
+                    if (step.questId == "TUNNEL_Q") {
+                        sawTunnelUnlock = true;
+                        assert(!step.reason.empty());
+                    }
+                }
+                assert(sawTunnelUnlock);
+
+                // Reciprocal direction A -> B must exist from the gwZone pair and carry the lock.
+                GameState gA = g;
+                gA.levelId = mapA.id;
+                SaveState svA;
+                svA.valid = true;
+                svA.revision = 3902;
+                svA.lastLevel = mapA.id;
+                svA.tracked = qFromA.id;
+                svA.trackedMap = mapA.id;
+                svA.cargoTelemetryValid = true;
+                RoutePlannerState plA;
+                plA.levelId = mapA.id;
+                std::vector<LevelInfo> sibsB{mapB};
+                const MapLogistics lA =
+                    BuildMapLogistics(mapA, gA, svA, cfg, strings, sibsB, &plA);
+                const HorizonMapForecast* mB = nullptr;
+                for (const auto& mf : lA.campaign.maps) {
+                    if (mf.mapId == mapB.id) mB = &mf;
+                }
+                assert(mB != nullptr && mB->reachable && mB->hops == 1);
+                assert(std::find(mB->lockedGatewayQuestIds.begin(),
+                                 mB->lockedGatewayQuestIds.end(),
+                                 std::string("TUNNEL_Q")) != mB->lockedGatewayQuestIds.end());
+                // Finishing the quest clears the gateway lock.
+                SaveState svDone = svA;
+                svDone.finished.insert("TUNNEL_Q");
+                const MapLogistics lADone =
+                    BuildMapLogistics(mapA, gA, svDone, cfg, strings, sibsB, &plA);
+                mB = nullptr;
+                for (const auto& mf : lADone.campaign.maps) {
+                    if (mf.mapId == mapB.id) mB = &mf;
+                }
+                assert(mB != nullptr && mB->reachable);
+                assert(mB->lockedGatewayQuestIds.empty());
+            }
+            // 37j. Unlock chain lists prerequisites before dependents and records the
+            // cargo unlock label for HUD quest bonuses.
+            {
+                LevelInfo ulLvl;
+                ulLvl.id = "level_unlock_order";
+                ulLvl.loaded = true;
+                Zone zDrop;
+                zDrop.name = "U_DROP";
+                zDrop.label = "Unlock Drop";
+                zDrop.x = 100.0f;
+                zDrop.z = 0.0f;
+                zDrop.types = {"dropoff"};
+                zDrop.typeMask = ComputeZoneTypeMask(zDrop.types);
+                ulLvl.zones = {zDrop};
+                ulLvl.zoneIndex[zDrop.name] = 0;
+
+                Quest qNeed;
+                qNeed.id = "Q_NEED";
+                qNeed.name = "Needs Locked Cargo";
+                qNeed.kind = "contract";
+                QuestStage ns;
+                ns.zones = {"U_DROP"};
+                ns.deliveries.push_back(
+                    StageDelivery{ulLvl.id, "U_DROP", "CargoBricks", 1});
+                qNeed.stages.push_back(ns);
+
+                Quest qTarget;
+                qTarget.id = "Q_TARGET";
+                qTarget.name = "Unlocks Cargo";
+                qTarget.kind = "contract";
+                qTarget.blockers = {"Q_MID"};
+                QuestUnlock uCargo;
+                uCargo.map = ulLvl.id;
+                uCargo.zone = "U_DROP";
+                uCargo.kind = "supply";
+                uCargo.loads.push_back(ZoneCargo{"CargoBricks", -1});
+                qTarget.unlocks.push_back(uCargo);
+                qTarget.stages.push_back(QuestStage{});
+
+                Quest qMid;
+                qMid.id = "Q_MID";
+                qMid.name = "Mid Prereq";
+                qMid.kind = "contract";
+                qMid.blockers = {"Q_OPEN"};
+                qMid.stages.push_back(QuestStage{});
+
+                Quest qOpen;
+                qOpen.id = "Q_OPEN";
+                qOpen.name = "Open Prereq";
+                qOpen.kind = "contract";
+                qOpen.stages.push_back(QuestStage{});
+
+                ulLvl.quests = {qNeed, qTarget, qMid, qOpen};
+                for (size_t i = 0; i < ulLvl.quests.size(); ++i)
+                    ulLvl.questIndex[ulLvl.quests[i].id] = i;
+
+                GameState ug;
+                ug.valid = true;
+                ug.levelId = ulLvl.id;
+                ug.position = {0.0f, 0.0f, 0.0f};
+                ug.forward = {1.0f, 0.0f, 0.0f};
+                SaveState usv;
+                usv.valid = true;
+                usv.revision = 3903;
+                usv.lastLevel = ulLvl.id;
+                usv.tracked = qNeed.id;
+                usv.trackedMap = ulLvl.id;
+                usv.cargoTelemetryValid = true;
+                Config ucfg;
+                RoutePlannerState upl;
+                upl.levelId = ulLvl.id;
+                const MapLogistics ulogi =
+                    BuildMapLogistics(ulLvl, ug, usv, ucfg, strings, {}, &upl);
+                assert(ulogi.campaign.valid);
+                int iOpen = -1, iMid = -1, iTarget = -1;
+                for (size_t i = 0; i < ulogi.campaign.unlockSteps.size(); ++i) {
+                    const HorizonUnlockStep& step = ulogi.campaign.unlockSteps[i];
+                    if (step.questId == "Q_OPEN") iOpen = static_cast<int>(i);
+                    if (step.questId == "Q_MID") iMid = static_cast<int>(i);
+                    if (step.questId == "Q_TARGET") {
+                        iTarget = static_cast<int>(i);
+                        assert(step.cargoId == "CargoBricks");
+                    }
+                }
+                assert(iOpen >= 0 && iMid > iOpen && iTarget > iMid);
+            }
+            // 37k. A mission vehicle relocated to this map by ObjectiveTruckResolver must use
+            // its live marker position even when its static trucks.json level is a sibling.
+            {
+                LevelInfo cur;
+                cur.id = "level_veh_cur";
+                cur.loaded = true;
+                LevelInfo sib;
+                sib.id = "level_veh_sib";
+                sib.loaded = true;
+                WorldVehicleEntry v;
+                v.id = "truck_x";
+                v.task = "TASK_VEH";
+                v.kind = "truck";
+                v.levelId = sib.id;
+                v.x = 10.0f;
+                v.z = 10.0f;
+                v.displayName = "Test Truck";
+                std::vector<WorldVehicleEntry> vehs{v};
+                std::vector<LevelInfo> sibs{sib};
+                GameState vg;
+                vg.valid = true;
+                vg.levelId = cur.id;
+                vg.position = {0.0f, 0.0f, 0.0f};
+                vg.forward = {1.0f, 0.0f, 0.0f};
+                SaveState vsv;
+                vsv.valid = true;
+                vsv.revision = 3904;
+                vsv.lastLevel = cur.id;
+                vsv.liveObjectiveTruckLevels["TASK_VEH"] = cur.id;
+                vsv.liveObjectivePositions["TASK_VEH"] = Vec3{123.0f, 0.0f, 456.0f};
+                Config vcfg;
+                RoutePlannerState vpl;
+                vpl.levelId = cur.id;
+                const MapLogistics vlogi =
+                    BuildMapLogistics(cur, vg, vsv, vcfg, strings, sibs, &vpl, &vehs);
+                const WorldVehicleEntry* found = nullptr;
+                for (const WorldVehicleEntry& wv : vlogi.progression.vehicles) {
+                    if (wv.task == "TASK_VEH" || wv.id == "truck_x") found = &wv;
+                }
+                assert(found != nullptr);
+                assert(found->levelId == cur.id);
+                assert(std::fabs(found->x - 123.0f) < 0.01f);
+                assert(std::fabs(found->z - 456.0f) < 0.01f);
+            }
             std::cout << "[PASS] Suite 37: Mission vs Bulk Hauling Mode verified (hub="
                       << logiHaul.route.bulkHubName << ", haulPeak=" << logiHaul.route.peakSlots
                       << "s, synPreStagePeak=" << synLogiH.route.peakSlots

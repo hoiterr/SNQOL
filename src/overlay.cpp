@@ -285,6 +285,7 @@ void HandleHotkeys() {
     }
     if (!g_routePlannerInit) {
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
+        g_routePlanner.slotBudgetManual = g_config.routeSlotBudgetManual;
         g_routePlanner.routeMode = SanitizeRouteMode(g_config.routeMode);
         g_routePlanner.haulScope = std::clamp(g_config.haulScope, 0, 2);
         g_routePlannerInit = true;
@@ -299,6 +300,76 @@ void HandleHotkeys() {
             g_routePlanner.haulScope = cfgScope;
             ++g_routePlanner.revision;
         }
+        if (g_routePlanner.slotBudget != g_config.routeSlotBudget ||
+            g_routePlanner.slotBudgetManual != g_config.routeSlotBudgetManual) {
+            g_routePlanner.slotBudget = g_config.routeSlotBudget;
+            g_routePlanner.slotBudgetManual = g_config.routeSlotBudgetManual;
+            ++g_routePlanner.revision;
+        }
+    }
+
+    auto applyBoardAction = [&](BoardKeyAction act, int capturedVk = 0) {
+        const int prevSlotBudget = g_config.routeSlotBudget;
+        const bool prevBudgetManual = g_config.routeSlotBudgetManual;
+        const BoardActionResult res = HandleBoardKeyAction(g_boardNav, g_config, act, capturedVk);
+        if (res.closeRequested) {
+            g_config.showLogisticsBoard = false;
+            g_boardPage = 0;
+            g_boardNav.boardPage = 0;
+        }
+        if (res.configChanged) {
+            if (g_config.routeSlotBudget != prevSlotBudget &&
+                g_config.routeSlotBudgetManual == prevBudgetManual) {
+                // Editing the numeric budget implicitly switches off auto live capacity.
+                g_config.routeSlotBudgetManual = true;
+            }
+            MarkConfigDirty();
+            g_overpackRadiusMeters.store(g_config.overpackRadiusMeters,
+                                         std::memory_order_relaxed);
+            g_routePlanner.slotBudget = g_config.routeSlotBudget;
+            g_routePlanner.slotBudgetManual = g_config.routeSlotBudgetManual;
+            ++g_routePlanner.revision;
+        }
+        if (res.tabChanged || res.filterChanged) {
+            g_boardPage = 0;
+            g_boardNav.boardPage = 0;
+        }
+        if (!res.toastText.empty()) {
+            PushToast(res.toastText,
+                      res.configChanged ? IM_COL32(46, 213, 125, 255)
+                                        : IM_COL32(64, 198, 255, 255));
+        }
+    };
+
+    // Settings hotkey-capture modal owns the keyboard while active: never let a global
+    // hotkey or gamepad chord fire and mutate state during a rebind.
+    if (g_config.showLogisticsBoard && g_config.boardTab == kBoardTabSettings &&
+        g_boardNav.settings.capturingHotkey) {
+        if (Pressed(VK_ESCAPE)) {
+            applyBoardAction(BoardKeyAction::Escape);
+            g_captureDetector.Reset();
+        } else {
+            bool down[256]{};
+            for (int vk = 0; vk < 256; ++vk) {
+                down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            }
+            const int captured = g_captureDetector.Poll(down);
+            if (captured != 0) {
+                applyBoardAction(BoardKeyAction::CaptureKey, captured);
+                g_captureDetector.Reset();
+            }
+        }
+        return;
+    }
+    g_captureDetector.Reset();
+
+    // Drop a stale Bulk Hub override once the active hub list no longer offers it.
+    if (!g_routePlanner.locked && !g_routePlanner.bulkHubOverrideZoneId.empty() &&
+        g_frameLogiLevel == g_routePlanner.levelId && !g_overlayFeedback.bulkHubIds.empty() &&
+        std::find(g_overlayFeedback.bulkHubIds.begin(), g_overlayFeedback.bulkHubIds.end(),
+                  g_routePlanner.bulkHubOverrideZoneId) == g_overlayFeedback.bulkHubIds.end()) {
+        g_routePlanner.bulkHubOverrideZoneId.clear();
+        ++g_routePlanner.revision;
     }
 
     // Route planner hotkeys:
@@ -425,6 +496,7 @@ void HandleHotkeys() {
                 g_routePlanner.slotBudgetManual = true;
                 g_routePlanner.slotBudget = kBudgets[0];
                 g_config.routeSlotBudget = kBudgets[0];
+                g_config.routeSlotBudgetManual = true;
                 MarkConfigDirty();
                 ++g_routePlanner.revision;
                 PushToast("Route Slot Budget: 2 slots", IM_COL32(64, 198, 255, 255));
@@ -441,6 +513,7 @@ void HandleHotkeys() {
                     g_routePlanner.slotBudgetManual = false;
                     g_routePlanner.slotBudget = 4;
                     g_config.routeSlotBudget = 4;
+                    g_config.routeSlotBudgetManual = false;
                     MarkConfigDirty();
                     ++g_routePlanner.revision;
                     PushToast("Route Slot Budget: Auto (live rig)", IM_COL32(64, 198, 255, 255));
@@ -449,6 +522,7 @@ void HandleHotkeys() {
                     const int next = (idx >= 0) ? kBudgets[idx + 1] : 4;
                     g_routePlanner.slotBudget = next;
                     g_config.routeSlotBudget = next;
+                    g_config.routeSlotBudgetManual = true;
                     MarkConfigDirty();
                     ++g_routePlanner.revision;
                     PushToast(next > 0
@@ -462,7 +536,8 @@ void HandleHotkeys() {
     }
     if (AltPressed('L')) {
         if (!g_routePlanner.locked) {
-            if (!g_frameLogi.route.active || g_frameLogi.route.stops.empty()) {
+            if (g_frameLogiLevel != g_routePlanner.levelId || g_config.hudPreset == 3 ||
+                !g_frameLogi.route.active || g_frameLogi.route.stops.empty()) {
                 PushToast("No active route to lock", IM_COL32(244, 184, 37, 255));
             } else {
                 g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
@@ -567,9 +642,11 @@ void HandleHotkeys() {
         }
     }
     if (Pressed(g_config.hotkeyDrawerPeek)) {
-        g_hudState.drawer.stoppedOpen = !g_hudState.drawer.stoppedOpen;
+        const bool nextOpen = !g_hudState.drawer.stoppedOpen;
+        g_hudState.drawer.stoppedOpen = nextOpen;
+        g_hudState.drawer.manualPeek = nextOpen;
         g_hudState.drawer.belowThreshSec = 0.0f;
-        PushToast(g_hudState.drawer.stoppedOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED",
+        PushToast(nextOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED",
                   IM_COL32(64, 198, 255, 255), 1.6f);
     }
     if (Pressed(g_config.hotkeyToggleSettings)) {
@@ -607,16 +684,19 @@ void HandleHotkeys() {
             static constexpr const char* kPresetNames[4] = {"Full", "Focused", "Minimal", "Hidden"};
             PushToast(std::string("HUD Preset: ") + kPresetNames[g_config.hudPreset]);
         } else if (chord == GamepadChord::ToggleDrawerPeek) {
-            g_hudState.drawer.stoppedOpen = !g_hudState.drawer.stoppedOpen;
+            const bool nextOpen = !g_hudState.drawer.stoppedOpen;
+            g_hudState.drawer.stoppedOpen = nextOpen;
+            g_hudState.drawer.manualPeek = nextOpen;
             g_hudState.drawer.belowThreshSec = 0.0f;
-            PushToast(g_hudState.drawer.stoppedOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED");
+            PushToast(nextOpen ? "Dispatch Drawer OPEN" : "Dispatch Drawer CLOSED");
         } else if (chord == GamepadChord::ToggleDispatchBoard) {
             g_config.showLogisticsBoard = !g_config.showLogisticsBoard;
             g_boardNav.settings.capturingHotkey = false;
             g_boardPage = 0;
         } else if (chord == GamepadChord::TogglePlanLock) {
             if (!g_routePlanner.locked) {
-                if (g_frameLogi.route.active && !g_frameLogi.route.stops.empty()) {
+                if (g_frameLogiLevel == g_routePlanner.levelId && g_config.hudPreset != 3 &&
+                    g_frameLogi.route.active && !g_frameLogi.route.stops.empty()) {
                     g_lockedPlan = CaptureLockedPlan(g_frameLogi, g_routePlanner.levelId);
                     g_routePlanner.locked = true;
                     g_lockedPlanApplied = false;
@@ -635,35 +715,6 @@ void HandleHotkeys() {
 
     // Keyboard-only 5-tab Dispatch Board & Settings navigation (no mouse usage needed)
     if (g_config.showLogisticsBoard) {
-        auto applyBoardAction = [&](BoardKeyAction act, int capturedVk = 0) {
-            const BoardActionResult res = HandleBoardKeyAction(g_boardNav, g_config, act, capturedVk);
-            if (res.closeRequested) {
-                g_config.showLogisticsBoard = false;
-                g_boardPage = 0;
-                g_boardNav.boardPage = 0;
-            }
-            if (res.configChanged) {
-                MarkConfigDirty();
-                g_overpackRadiusMeters.store(g_config.overpackRadiusMeters,
-                                             std::memory_order_relaxed);
-                g_routePlanner.slotBudget = g_config.routeSlotBudget;
-                ++g_routePlanner.revision;
-            }
-            if (res.tabChanged || res.filterChanged) {
-                g_boardPage = 0;
-                g_boardNav.boardPage = 0;
-            }
-            if (!res.toastText.empty()) {
-                PushToast(res.toastText,
-                          res.configChanged ? IM_COL32(46, 213, 125, 255)
-                                            : IM_COL32(64, 198, 255, 255));
-            }
-        };
-
-        if (g_boardNav.settings.capturingHotkey && g_config.boardTab == kBoardTabSettings) {
-            if (Pressed(VK_ESCAPE)) {
-                applyBoardAction(BoardKeyAction::Escape);
-            } else {
                 for (int vk = 0x08; vk <= 0xDF; ++vk) {
                     const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
                     const bool edge = down && !g_captureDown[vk];
@@ -672,12 +723,7 @@ void HandleHotkeys() {
                         applyBoardAction(BoardKeyAction::CaptureKey, vk);
                         break;
                     }
-                }
-            }
-            return;
-        }
         std::fill(std::begin(g_captureDown), std::end(g_captureDown), false);
-
         if (Pressed(VK_ESCAPE)) applyBoardAction(BoardKeyAction::Escape);
         if (g_config.showLogisticsBoard) {
             if (Pressed(g_config.hotkeyBoardNextTab) || Pressed(0xBF) || Pressed(VK_DIVIDE)) {
@@ -765,27 +811,35 @@ void HandleHotkeys() {
                         if (g_routePlanner.locked) {
                             PushToast("Plan locked · Alt+L to unlock",
                                       IM_COL32(244, 184, 37, 255));
-                        } else if (g_overlayFeedback.bulkHubIds.size() > 1) {
-                            const size_t nHubs = g_overlayFeedback.bulkHubIds.size();
-                            size_t curIdx = 0;
-                            const std::string curId =
-                                !g_routePlanner.bulkHubOverrideZoneId.empty()
-                                    ? g_routePlanner.bulkHubOverrideZoneId
-                                    : g_frameLogi.loadPlan.zoneId;
-                            for (size_t hi = 0; hi < nHubs; ++hi) {
-                                if (g_overlayFeedback.bulkHubIds[hi] == curId) {
-                                    curIdx = hi;
-                                    break;
+                        } else if (!g_overlayFeedback.bulkHubIds.empty()) {
+                            const int nHubs =
+                                static_cast<int>(g_overlayFeedback.bulkHubIds.size());
+                            int curIdx = -1;  // -1 = Auto Best
+                            if (!g_routePlanner.bulkHubOverrideZoneId.empty()) {
+                                for (int hi = 0; hi < nHubs; ++hi) {
+                                    if (g_overlayFeedback.bulkHubIds[static_cast<size_t>(hi)] ==
+                                        g_routePlanner.bulkHubOverrideZoneId) {
+                                        curIdx = hi;
+                                        break;
+                                    }
                                 }
                             }
-                            const size_t nextIdx = (curIdx + 1) % nHubs;
-                            g_routePlanner.bulkHubOverrideZoneId =
-                                (nextIdx == 0) ? std::string{}
-                                               : g_overlayFeedback.bulkHubIds[nextIdx];
+                            const int nextIdx = (curIdx + 1 >= nHubs) ? -1 : curIdx + 1;
+                            if (nextIdx < 0) {
+                                g_routePlanner.bulkHubOverrideZoneId.clear();
+                                PushToast("Bulk Hub: Auto Best", IM_COL32(96, 210, 248, 255));
+                            } else {
+                                g_routePlanner.bulkHubOverrideZoneId =
+                                    g_overlayFeedback.bulkHubIds[static_cast<size_t>(nextIdx)];
+                                const std::string hubName =
+                                    static_cast<size_t>(nextIdx) <
+                                            g_overlayFeedback.bulkHubNames.size()
+                                        ? g_overlayFeedback.bulkHubNames[static_cast<size_t>(nextIdx)]
+                                        : g_routePlanner.bulkHubOverrideZoneId;
+                                PushToast("Bulk Hub: " + hubName + " (Override)",
+                                          IM_COL32(96, 210, 248, 255));
+                            }
                             ++g_routePlanner.revision;
-                            PushToast("Bulk Hub: " + g_overlayFeedback.bulkHubNames[nextIdx] +
-                                          (nextIdx == 0 ? " (Auto Best)" : " (Override)"),
-                                      IM_COL32(96, 210, 248, 255));
                         }
                     }
                     if (Pressed('S')) {
@@ -969,6 +1023,7 @@ void HandleHotkeys() {
         g_configAutoSaver.Clear();
         g_overpackRadiusMeters.store(g_config.overpackRadiusMeters, std::memory_order_relaxed);
         g_routePlanner.slotBudget = g_config.routeSlotBudget;
+        g_routePlanner.slotBudgetManual = g_config.routeSlotBudgetManual;
         ++g_routePlanner.revision;
         g_logisticsQueue.Reset();
         g_frameLogiGen = 0;

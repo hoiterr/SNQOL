@@ -90,6 +90,7 @@ struct Config {
     float gatewayAlertMeters = 260.0f;
     float overpackRadiusMeters = 26.0f;  // detects packed + loose/floating overpacked cargo near truck
     int routeSlotBudget = 4;  // 0 = unlimited; default 4 slots (truck bed + trailer or 4-slot bed)
+    bool routeSlotBudgetManual = false;  // true = use routeSlotBudget; false = auto live rig capacity
 
     int hotkeyToggleMinimap = 0x77;   // VK_F8
     int hotkeyToggleStatus = 0x78;    // VK_F9
@@ -597,6 +598,7 @@ struct CarriedCargo {
     int packedCount = 0;   // snapped into truck/trailer bed slots
     int looseCount = 0;    // unpacked / overpacked / crane-held within overpackRadiusMeters of truck
     float minDistMeters = 0.0f;
+    bool rigEnvelope = false;  // true when loose cargo qualified via truck+trailer rig envelope
     int total() const { return packedCount + looseCount; }
 };
 

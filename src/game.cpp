@@ -2325,8 +2325,9 @@ bool ReadS3dStringAt(uintptr_t addr, std::string& out) {
 }
 
 void ReadLiveCarriedCargos(uintptr_t base, uintptr_t rigidBodyVtableRva, uintptr_t poolBase,
-                           uintptr_t netMgr, const Vec3& truckPos, float overpackRadiusMeters,
-                           SaveState& out, CargoProbeStats* diag = nullptr) {
+                           uintptr_t netMgr, const Vec3& truckPos, const Vec3& truckForward,
+                           bool trailerAttached, float overpackRadiusMeters, SaveState& out,
+                           CargoProbeStats* diag = nullptr) {
     SslObjHeader nmh;
     const int idxLoadedCargo =
         ReadSslObjHeader(poolBase, netMgr, nmh)
@@ -2484,6 +2485,7 @@ void ReadLiveCarriedCargos(uintptr_t base, uintptr_t rigidBodyVtableRva, uintptr
             ++rec.packedCount;
         } else {
             ++rec.looseCount;
+            rec.rigEnvelope = true;
             ++out.totalLooseUnits;
         }
         ++out.totalCarriedUnits;
@@ -2568,7 +2570,7 @@ struct HudSlotDiagEntry {
 
 int LogTrunksPerLoad(const std::string& cargoId) {
     if (cargoId == "CargoLogsShort" || cargoId == "CargoLogsMedium" ||
-        cargoId == "CargoLogsLong") {
+        cargoId == "CargoLogsLong" || cargoId == "CargoLogsMedium_Burnt") {
         return 3;
     }
     return 1;
@@ -3257,6 +3259,7 @@ bool ReadHudPackedCargos(uintptr_t poolBase, uintptr_t gameSession, const String
 // leave that dict, so packed counts come from ReadHudPackedCargos above, with
 // ObservePackedCargo as the fallback when the HUD path is unreadable.
 void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3& truckPos,
+                           const Vec3& truckForward, bool trailerAttached,
                            float overpackRadiusMeters, float truckSpeedKmh,
                            const StringTable* strings, SaveState& out,
                            const std::string& liveLevel, CargoProbeStats* diag = nullptr,
@@ -3300,7 +3303,6 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
         diag->totalEntries = entries.size();
     }
     float maxHoriz = std::clamp(overpackRadiusMeters, 8.0f, 80.0f);
-    if (truckSpeedKmh > 8.0f) maxHoriz = std::min(maxHoriz, 12.0f);
     constexpr float kMaxVertMeters = 20.0f;
     std::unordered_map<std::string, int> worldUnits;  // whole level, per cargo id
     std::unordered_map<std::string, int> rawLooseTrunks;
@@ -3373,6 +3375,7 @@ void ReadLiveSpawnedCargos(uintptr_t poolBase, uintptr_t gameSession, const Vec3
         } else {
             rec.minDistMeters = std::min(rec.minDistMeters, horizDist);
         }
+        rec.rigEnvelope = true;
         const int trunksPerLoad = LogTrunksPerLoad(cargoId);
         if (trunksPerLoad > 1) {
             ++rawLooseTrunks[cargoId];
@@ -5563,7 +5566,8 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             }
             if (netMgr != 0) {
                 ReadLiveCarriedCargos(base, addrs.rigidBodyVtableRva, poolBase, netMgr,
-                                      gs->position, overpackRadiusMeters, fresh);
+                                      gs->position, gs->forward, fresh.trailerAttached,
+                                      overpackRadiusMeters, fresh);
                 if (fresh.totalCarriedUnits == 0) fresh.cargoTelemetryValid = false;
             }
             // Co-op: only fall back to the level dict when the network source yielded nothing.
@@ -5571,8 +5575,9 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings,
             bool worldOk = false;
             if (!fresh.cargoTelemetryValid) {
                 ReadLiveSpawnedCargos(poolBase, g_sslCache.gameSessionObj, gs->position,
-                                      overpackRadiusMeters, gs->speedKmh, strings, fresh,
-                                      gs->levelId, nullptr, !readOnlyProbe, &worldNow, &worldOk,
+                                      gs->forward, fresh.trailerAttached, overpackRadiusMeters,
+                                      gs->speedKmh, strings, fresh, gs->levelId, nullptr,
+                                      !readOnlyProbe, &worldNow, &worldOk,
                                       readOnlyProbe ? nullptr : &s_hwDelivered);
             }
             // The game's own HUD slot views are authoritative for identifiable packed units.
@@ -5820,7 +5825,8 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
             SaveState diagSave;
             CargoProbeStats cdiag;
             ReadLiveCarriedCargos(base, addrs.rigidBodyVtableRva, g_sslCache.poolBase, netMgr,
-                                  probeGs.position, 26.0f, diagSave, &cdiag);
+                                  probeGs.position, probeGs.forward, false, 26.0f, diagSave,
+                                  &cdiag);
             std::fprintf(
                 f,
                 "\n--- Cargo Telemetry Diagnostics (MrNetEntityManager[8]) ---\n"
@@ -5886,8 +5892,8 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
             SaveState sdiag;
             CargoProbeStats sd;
             ReadLiveSpawnedCargos(g_sslCache.poolBase, g_sslCache.gameSessionObj,
-                                  probeGs.position, 26.0f, probeGs.speedKmh, strings, sdiag,
-                                  probeGs.levelId, &sd, false);
+                                  probeGs.position, probeGs.forward, false, 26.0f,
+                                  probeGs.speedKmh, strings, sdiag, probeGs.levelId, &sd, false);
             std::string hudStatus;
             std::vector<HudSlotDiagEntry> slotDiags;
             const bool hudOk = ReadHudPackedCargos(

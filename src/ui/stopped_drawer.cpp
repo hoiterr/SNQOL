@@ -447,7 +447,7 @@ void DrawDrawerKeycapFooter(ImDrawList* dl, float& cy, const DrawerLayout& d, co
     const bool overOn = (planner != nullptr && planner->allowOverpack);
     const bool haulOn =
         (planner != nullptr ? planner->routeMode : logi.route.routeMode) == RouteMode::Hauling;
-    const std::string modeCap = "ALT+" + FormatVirtualKeyName(cfg.hotkeyCycleRouteMode);
+    const std::string modeCap = FormatAltChordName(cfg.hotkeyCycleRouteMode);
     const std::string boardCap = FormatVirtualKeyName(cfg.hotkeyToggleBoard);
     struct KeyHint {
         const char* cap;
