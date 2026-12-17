@@ -227,6 +227,10 @@ void RoadNavGrid::Clear() {
     mapZ_ = 0.0f;
     minPassableCost_ = 1.0f;
     cells_.clear();
+    hasTerrainLayers_ = false;
+    snowClass_.clear();
+    waterClass_.clear();
+    mudClass_.clear();
     baseComponentId_.clear();
     baseCosts_.clear();
     searchBaseCosts_.clear();
@@ -995,7 +999,7 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
     uint16_t gw = 0, gh = 0, blockerCount = 0;
     float cellM = 0.0f, mx = 0.0f, mz = 0.0f;
     uint32_t rleLen = 0;
-    if (!ReadPod(data, size, off, version) || version != 1) return false;
+    if (!ReadPod(data, size, off, version) || (version != 1 && version != 2)) return false;
     if (!ReadPod(data, size, off, gw) || !ReadPod(data, size, off, gh)) return false;
     if (!ReadPod(data, size, off, cellM) || !ReadPod(data, size, off, mx) ||
         !ReadPod(data, size, off, mz)) {
@@ -1055,6 +1059,43 @@ bool RoadNavGrid::LoadFromMemory(const uint8_t* data, size_t size) {
     if (writePos != totalCells) {
         Clear();
         return false;
+    }
+    off += rleLen;
+
+    // v2 extension: real snow/water/mud layer RLEs (each pair = runLen u8, value u8).
+    if (version >= 2 && off + 12 <= size) {
+        uint32_t snowLen = 0, waterLen = 0, mudLen = 0;
+        if (ReadPod(data, size, off, snowLen) && ReadPod(data, size, off, waterLen) &&
+            ReadPod(data, size, off, mudLen) && off + snowLen + waterLen + mudLen <= size &&
+            (snowLen & 1u) == 0 && (waterLen & 1u) == 0 && (mudLen & 1u) == 0) {
+            auto decodeLayer = [&](size_t srcOff, uint32_t len, std::vector<uint8_t>& dst,
+                                   uint8_t maxV) -> bool {
+                dst.assign(totalCells, 0);
+                size_t wp = 0;
+                for (uint32_t i = 0; i + 1 < len; i += 2) {
+                    const uint8_t run = data[srcOff + i];
+                    const uint8_t val = data[srcOff + i + 1];
+                    const uint8_t clamped = std::min(val, maxV);
+                    if (wp + run > totalCells) return false;
+                    std::memset(dst.data() + wp, clamped, run);
+                    wp += run;
+                }
+                return wp == totalCells;
+            };
+            const size_t snowOff = off;
+            const size_t waterOff = off + snowLen;
+            const size_t mudOff = off + snowLen + waterLen;
+            std::vector<uint8_t> sc, wc, mc;
+            const bool snowOk = snowLen == 0 || decodeLayer(snowOff, snowLen, sc, 3);
+            const bool waterOk = waterLen == 0 || decodeLayer(waterOff, waterLen, wc, 2);
+            const bool mudOk = mudLen == 0 || decodeLayer(mudOff, mudLen, mc, 2);
+            if (snowOk && waterOk && mudOk) {
+                hasTerrainLayers_ = true;
+                snowClass_ = std::move(sc);
+                waterClass_ = std::move(wc);
+                mudClass_ = std::move(mc);
+            }
+        }
     }
 
     gridW_ = gw;
@@ -1321,6 +1362,35 @@ float RoadNavGrid::SampleCostAt(float wx, float wz) const {
     int ix = 0, iz = 0;
     WorldToCell(wx, wz, ix, iz);
     return baseCosts_[static_cast<size_t>(iz) * gridW_ + static_cast<size_t>(ix)];
+}
+
+uint8_t RoadNavGrid::SampleSnowClassAt(float wx, float wz) const {
+    if (!loaded_ || !hasTerrainLayers_ || snowClass_.empty()) return 0;
+    int ix = 0, iz = 0;
+    WorldToCell(wx, wz, ix, iz);
+    return snowClass_[static_cast<size_t>(iz) * gridW_ + static_cast<size_t>(ix)];
+}
+
+uint8_t RoadNavGrid::SampleWaterClassAt(float wx, float wz) const {
+    if (!loaded_ || !hasTerrainLayers_ || waterClass_.empty()) return 0;
+    int ix = 0, iz = 0;
+    WorldToCell(wx, wz, ix, iz);
+    return waterClass_[static_cast<size_t>(iz) * gridW_ + static_cast<size_t>(ix)];
+}
+
+float RoadNavGrid::SampleWaterDepthAt(float wx, float wz) const {
+    switch (SampleWaterClassAt(wx, wz)) {
+        case 2: return 2.5f;
+        case 1: return 1.0f;
+        default: return 0.0f;
+    }
+}
+
+uint8_t RoadNavGrid::SampleMudClassAt(float wx, float wz) const {
+    if (!loaded_ || !hasTerrainLayers_ || mudClass_.empty()) return 0;
+    int ix = 0, iz = 0;
+    WorldToCell(wx, wz, ix, iz);
+    return mudClass_[static_cast<size_t>(iz) * gridW_ + static_cast<size_t>(ix)];
 }
 
 float RoadNavGrid::SampleEffectiveCostAt(float wx, float wz, uint64_t blockerMask,

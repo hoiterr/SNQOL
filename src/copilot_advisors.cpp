@@ -725,7 +725,49 @@ RouteHazardSummary AnalyzeRouteHazards(const std::vector<Vec2>& polyline, float 
             }
 
             // Normalize cost invariant to blocker-layer offroad scaling (2.0x) and blocker pads.
-            if (effCost > 0.0f && effCost <= 1.28f) {
+            const bool realLayers = grid.HasTerrainLayers();
+            if (realLayers) {
+                // ---- Ground-truth hazard classification from the level pak rasters ----
+                // DeepWater: real water depth > 1.6 m (water_height_map - height_map).
+                // HeavySnow: real snow depth >= 128 (snow_map.pct).
+                // DeepMud:   real extrude/mud depth class 2 (extrude_map.pct), summer maps only
+                //            (on winter maps extrude is a soft-ground mask; snow_map governs).
+                // Anything else (off-road, grass, rocks, light mud) is NOT a hazard.
+                const uint8_t wCls = grid.SampleWaterClassAt(mx, mz);
+                const uint8_t sCls = grid.SampleSnowClassAt(mx, mz);
+                const uint8_t mCls = grid.SampleMudClassAt(mx, mz);
+                rs.normCost = baseCost;
+
+                if (wCls >= 2 && !nearBuiltBridge) {
+                    rs.isHazard = true;
+                    rs.kind = HazardKind::DeepWater;
+                    rs.severity = 1.0f;
+                    out.worstCost = std::max(out.worstCost, 25.0f);
+                } else if (!isSnowMap && mCls >= 2) {
+                    rs.isHazard = true;
+                    rs.kind = HazardKind::DeepMud;
+                    rs.severity = std::clamp(0.55f + 0.45f * (mCls == 2 ? 1.0f : 0.0f), 0.4f, 1.0f);
+                    out.worstCost = std::max(out.worstCost, rs.normCost);
+                } else if (sCls >= 3) {
+                    rs.isHazard = true;
+                    rs.kind = HazardKind::HeavySnow;
+                    rs.severity = std::clamp(0.45f + 0.55f * ((sCls - 2) / 2.0f), 0.4f, 1.0f);
+                    out.worstCost = std::max(out.worstCost, rs.normCost);
+                } else if (baseCost > 0.0f && baseCost <= 3.2f && effCost <= 3.2f &&
+                           baseCost >= 2.35f) {
+                    // Steep graded road (build_roads.py raises road cost with slope grade).
+                    rs.isHazard = true;
+                    rs.kind = HazardKind::SteepSlope;
+                    rs.severity = std::clamp((baseCost - 2.15f) / 0.85f, 0.30f, 0.85f);
+                    out.worstCost = std::max(out.worstCost, rs.normCost);
+                } else if (wCls == 0 && mCls == 0 && sCls == 0 && baseCost >= 18.0f) {
+                    // Steep off-road bank (cost raised by slope grade only).
+                    rs.isHazard = true;
+                    rs.kind = HazardKind::SteepSlope;
+                    rs.severity = std::clamp((baseCost - 14.0f) / 10.0f, 0.55f, 1.0f);
+                    out.worstCost = std::max(out.worstCost, rs.normCost);
+                }
+            } else if (effCost > 0.0f && effCost <= 1.28f) {
                 // Paved tarmac or built bridge deck: clean road.
                 rs.normCost = effCost;
                 out.worstCost = std::max(out.worstCost, rs.normCost);
@@ -752,7 +794,7 @@ RouteHazardSummary AnalyzeRouteHazards(const std::vector<Vec2>& polyline, float 
                     rs.severity = 1.0f;
                 }
             } else if (baseCost > 3.2f) {
-                // Off-road / mud / snow bog / shallow water crossing / steep off-road bank.
+                // Legacy v1 path (no real terrain layers): off-road cost heuristics.
                 rs.normCost = baseCost;
                 out.worstCost = std::max(out.worstCost, rs.normCost);
                 const bool nearWater =
