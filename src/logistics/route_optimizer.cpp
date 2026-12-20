@@ -2508,7 +2508,16 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
     // 3. Zero-Planning "What's Next?" Seamless Auto-Pilot
     bool autoSuggestedRoute = false;
     std::string autoSuggestedTitle;
-    EmitAutoPilotLeg(ctx, legs, autoSuggestedRoute, autoSuggestedTitle);
+    // An authoritative campaign trip already supplies the next action; do not let
+    // the zero-planning autopilot append a different run's cargo after it.
+    if (!ctx.campaignRouteAuthoritative) {
+        EmitAutoPilotLeg(ctx, legs, autoSuggestedRoute, autoSuggestedTitle);
+    }
+
+    if (legs.empty() && ctx.routeMode == RouteMode::Mission &&
+        ctx.out.route.stops.empty()) {
+        ApplyCampaignMissionPlanToOutput(ctx);
+    }
 
     if (legs.empty()) {
         ctx.out.route.routeMode = ctx.routeMode;
@@ -2520,7 +2529,7 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
         // materialized the chosen hub's pickup/dropoffs in ctx.out.route. Keep them and
         // recompute the active stop from completion state instead of returning a route with
         // active=true and activeStopIndex=-1.
-        if (ctx.routeMode == RouteMode::Hauling && !ctx.out.route.stops.empty()) {
+        if (!ctx.out.route.stops.empty()) {
             RoutePlan& plan = ctx.out.route;
             plan.active = true;
             int firstPending = -1;
@@ -2589,7 +2598,6 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
     // kind+zone) so tracked off-hub work and the bulk filler coexist.
     const std::vector<RouteStop> bulkStops =
         ctx.routeMode == RouteMode::Hauling ? ctx.out.route.stops : std::vector<RouteStop>{};
-
     ctx.out.route = AssembleFinalRoutePlan(
         ctx, rawStops, doneStops, pendingStops, bestOrder, initCarried, separateTripsMeters,
         bundledQuestIds, autoSuggestedRoute, autoSuggestedTitle, extraReloadHints);
@@ -2694,14 +2702,16 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                         return true;
                     }
                 }
-                // Aggregate per (cargo, quest): legacy auto-suggested route items carry
-                // stageIndex -1 for the same physical job as a stage-tagged campaign item.
+                // A same-zone pickup with different cargo/quest belongs to another run:
+                // appending it to this pickup would combine two trip loads. Keep it a
+                // separate stop so the optimizer replays each run within capacity.
+                if (rs.kind == RouteStopKind::Pickup) continue;
+                // A dropoff at the same zone is only skipped when the existing stop
+                // already covers its exact cargo/quest quantities.
                 std::map<std::pair<std::string, std::string>, int> bulkCounts;
-                std::map<std::pair<std::string, std::string>, int> bulkSlots;
                 for (const RouteStopItem& bi : bs.items) {
-                    const auto key = std::make_pair(bi.cargoId, bi.questId);
-                    bulkCounts[key] += std::max(0, bi.count);
-                    bulkSlots[key] += std::max(0, bi.slots);
+                    bulkCounts[std::make_pair(bi.cargoId, bi.questId)] +=
+                        std::max(0, bi.count);
                 }
                 std::map<std::pair<std::string, std::string>, int> existingCounts;
                 for (const RouteStopItem& ri : rs.items) {
@@ -2716,51 +2726,6 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                     }
                 }
                 if (allCovered) return true;
-                if (rs.kind != RouteStopKind::Pickup) continue;
-                bool changed = false;
-                for (const auto& [key, need] : bulkCounts) {
-                    RouteStopItem* match = nullptr;
-                    for (RouteStopItem& ri : rs.items) {
-                        if (ri.cargoId == key.first && ri.questId == key.second) {
-                            match = &ri;
-                            break;
-                        }
-                    }
-                    if (match == nullptr) {
-                        const auto bit = std::find_if(
-                            bs.items.begin(), bs.items.end(), [&](const RouteStopItem& bi) {
-                                return bi.cargoId == key.first && bi.questId == key.second;
-                            });
-                        if (bit != bs.items.end()) {
-                            rs.items.push_back(*bit);
-                            changed = true;
-                        }
-                    } else if (match->count < need) {
-                        match->count = need;
-                        match->slots = bulkSlots[key];
-                            for (const RouteStopItem& bi : bs.items) {
-                            if (bi.cargoId == key.first && bi.questId == key.second) {
-                                match->stageIndex = bi.stageIndex;
-                                match->note = bi.note;
-                                match->isPreStage = bi.isPreStage;
-                                match->isLocked = bi.isLocked;
-                                match->action = bi.action;
-                                break;
-                            }
-                        }
-                        changed = true;
-                    }
-                }
-                if (changed) {
-                    int slotsSum = 0;
-                    for (const RouteStopItem& ri : rs.items) slotsSum += std::max(0, ri.slots);
-                    rs.deltaSlots = slotsSum;
-                    if (!bs.detail.empty()) {
-                        if (!rs.detail.empty()) rs.detail += " + ";
-                        rs.detail += bs.detail;
-                    }
-                }
-                return true;
             }
             return false;
         };

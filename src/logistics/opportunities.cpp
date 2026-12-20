@@ -3422,7 +3422,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         }
     }
 
-    if (ctx.autoBundle) {
+    // An authoritative campaign first trip owns the visible load; auto-fill must not add
+    // cargo from another run into it. Explicitly selected keys still get their own legs.
+    if (ctx.autoBundle && !ctx.campaignRouteAuthoritative) {
         const int maxBundleLegs = haulAutoFill ? 6 : 3;
         int autoAdded = static_cast<int>(ctx.activeBundledKeys.size());
         auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
@@ -3536,13 +3538,16 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
 
     // Backfill selected state onto LoadPlanAllocation receipts so F12 Route Builder shows
     // exact active/excluded checkboxes per destination leg.
+    const bool campaignLoadActive = ctx.campaignRouteAuthoritative &&
+        ctx.out.campaign.valid && ctx.out.campaign.mode == RouteMode::Hauling;
     for (LoadPlanItem& li : ctx.out.loadPlan.items) {
         for (LoadPlanAllocation& alloc : li.allocations) {
             const bool excluded =
                 ctx.planner != nullptr && ctx.planner->excludedKeys.count(alloc.tripKey) != 0;
             alloc.selected =
                 !excluded &&
-                (alloc.isTracked || ctx.activeBundledKeys.count(alloc.tripKey) != 0 ||
+                (alloc.isTracked || campaignLoadActive ||
+                 ctx.activeBundledKeys.count(alloc.tripKey) != 0 ||
                  (ctx.planner != nullptr && ctx.planner->selectedKeys.count(alloc.tripKey) != 0));
         }
     }

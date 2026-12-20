@@ -367,6 +367,7 @@ struct LogisticsBuildContext {
     std::vector<TripSuggestion> postUnloadCandidates;
     std::vector<TripSuggestion> uniqueCandidates;
     bool autoBundle = false;
+    bool campaignRouteAuthoritative = false;
     int overpackCandidates = 0;
     float overpackTripMeters = 0.0f;
     std::set<std::string> activeBundledKeys;
@@ -447,6 +448,7 @@ void BuildAfterDropPreview(LogisticsBuildContext& ctx);
 void BuildCampaignHorizon(LogisticsBuildContext& ctx);
 void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx);
 bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx);
+void ApplyCampaignMissionPlanToOutput(LogisticsBuildContext& ctx);
 
 // --- Stage 4: opportunities.cpp ---
 void EvaluateOpportunities(LogisticsBuildContext& ctx);

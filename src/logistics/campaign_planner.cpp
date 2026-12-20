@@ -3117,6 +3117,7 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
     }
 
     ctx.out.loadPlan = std::move(lp);
+    ctx.campaignRouteAuthoritative = true;
     // Merge the horizon's real multi-trip alternatives with the legacy hub
     // options (deduplicated by zone) so the H-key selector can switch to a hub
     // the horizon found, not only the ones the single-trip heuristic saw.
@@ -3145,6 +3146,8 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
     ctx.bulkHubZoneName = trip->hubZoneName;
     return true;
 }
+
+void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip& trip);
 
 void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
     if (ctx.routeMode != RouteMode::Hauling) return;
@@ -3192,8 +3195,12 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         }
         if (trip == nullptr) return;
     }
+    MaterializeCampaignTripStops(ctx, *trip);
+}
+
+void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip& trip) {
     // Preserve whatever route the tracked plan already anchored and append the
-    // chosen hub trip's stops (pickup + dropoffs), deduped by (kind, zone), so
+    // chosen trip's stops (pickup + dropoffs), deduped by (kind, zone), so
     // tracked off-hub work and the bulk filler both stay on the route.
     std::vector<RouteStop>& stops = ctx.out.route.stops;
     auto hasStop = [&](RouteStopKind kind, const std::string& zoneId) {
@@ -3275,7 +3282,10 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         (void)anyDeliver;
         if (!detail.empty()) rs.detail = detail;
         if (kind == RouteStopKind::Pickup) {
-            rs.headline = std::string(allRetrieve ? "RETRIEVE & PACK @ " : "PICK UP @ ") + zoneName;
+            rs.headline = isCraft ? ("CRAFT @ " + zoneName)
+                                  : (std::string(allRetrieve ? "RETRIEVE & PACK @ "
+                                                             : "PICK UP @ ") +
+                                     zoneName);
         } else if (kind == RouteStopKind::Accept) {
             rs.headline = "ACCEPT @ " + zoneName;
         } else if (kind == RouteStopKind::Visit) {
@@ -3292,28 +3302,29 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
     // Materialize the trip's pickup before its drops (only when the trip does not
     // already carry an explicit hub pickup stop).
     const bool tripCarriesHubStop = std::any_of(
-        trip->stops.begin(), trip->stops.end(),
+        trip.stops.begin(), trip.stops.end(),
         [&](const HorizonTripStop& hs) {
-            return hs.kind == RouteStopKind::Pickup && hs.zoneId == trip->hubZoneId;
+            return hs.kind == RouteStopKind::Pickup && hs.zoneId == trip.hubZoneId;
         });
-    if (!trip->hubZoneId.empty() && !tripCarriesHubStop) {
-        appendStop(RouteStopKind::Pickup, trip->hubZoneId, trip->hubZoneName,
-                   trip->pickupX, trip->pickupZ, toStopItems(trip->load),
-                   trip->loadSlots, false, false, "Load bulk haul", trip->tentative);
+    if (!trip.hubZoneId.empty() && !tripCarriesHubStop) {
+        appendStop(RouteStopKind::Pickup, trip.hubZoneId, trip.hubZoneName,
+                   trip.pickupX, trip.pickupZ, toStopItems(trip.load),
+                   trip.loadSlots, false, false, "Load bulk haul", trip.tentative);
     }
     auto slotsOf = [](const std::vector<RouteStopItem>& items) {
         int total = 0;
         for (const RouteStopItem& it : items) total += std::max(0, it.slots);
         return total;
     };
-    for (const HorizonTripStop& hs : trip->stops) {
+    for (const HorizonTripStop& hs : trip.stops) {
+        if (!hs.mapId.empty() && hs.mapId != ctx.level.id) continue;
         const std::vector<RouteStopItem> items = toStopItems(hs.items);
         const int stopSlots = hs.kind == RouteStopKind::Pickup ? slotsOf(items) : -slotsOf(items);
         appendStop(hs.kind, hs.zoneId, hs.zoneName, hs.x, hs.z, items, stopSlots, hs.isCraft,
                    hs.isGateway, hs.reason, hs.tentative);
     }
-    float px = ctx.gs.valid ? ctx.gs.position.x : trip->pickupX;
-    float pz = ctx.gs.valid ? ctx.gs.position.z : trip->pickupZ;
+    float px = ctx.gs.valid ? ctx.gs.position.x : trip.pickupX;
+    float pz = ctx.gs.valid ? ctx.gs.position.z : trip.pickupZ;
     for (size_t k = 0; k < stops.size(); ++k) {
         stops[k].stepNumber = static_cast<int>(k) + 1;
         stops[k].distFromPrev = Dist2D(stops[k].x - px, stops[k].z - pz);
@@ -3321,5 +3332,121 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         pz = stops[k].z;
     }
     ctx.out.route.active = !ctx.out.route.stops.empty();
+}
+
+void ApplyCampaignMissionPlanToOutput(LogisticsBuildContext& ctx) {
+    if (ctx.routeMode != RouteMode::Mission) return;
+    if (ctx.out.onboardHold || !ctx.out.route.stops.empty()) return;
+    const CampaignHorizonPlan& camp = ctx.out.campaign;
+    if (!camp.valid || camp.mode != RouteMode::Mission || camp.trips.empty()) return;
+    const HorizonTrip* trip = nullptr;
+    for (const HorizonTrip& t : camp.trips) {
+        if (t.stops.empty()) continue;
+        bool onCurrentMap = false;
+        for (const HorizonTripStop& hs : t.stops) {
+            if (hs.mapId.empty() || hs.mapId == ctx.level.id) {
+                onCurrentMap = true;
+                break;
+            }
+        }
+        if (onCurrentMap) {
+            trip = &t;
+            break;
+        }
+    }
+    if (trip == nullptr) return;
+
+    LoadPlan lp;
+    lp.valid = true;
+    lp.slotBudget = ctx.slotBudget;
+    lp.overpack = ctx.allowOverpack;
+    lp.units = trip->loadUnits;
+    lp.slots = trip->loadSlots;
+    lp.requiredSlots = trip->overCapacity ? std::max(trip->loadSlots, trip->capacitySlots + 1)
+                                          : trip->loadSlots;
+    lp.overCapacity = trip->overCapacity;
+    lp.hasLogs = trip->hasLogs;
+    lp.needsLogTrailer = trip->hasLogs && (trip->needsTrailer || camp.needsTrailer);
+    lp.trailerName = camp.trailerName;
+    lp.hasTrailerPos = !camp.trailerName.empty();
+    lp.trailerX = camp.trailerX;
+    lp.trailerZ = camp.trailerZ;
+    lp.trailerDist = camp.trailerDist;
+    for (const HorizonTripStop& hs : trip->stops) {
+        if (!hs.mapId.empty() && hs.mapId != ctx.level.id) continue;
+        if (hs.kind != RouteStopKind::Pickup) continue;
+        lp.zoneId = hs.zoneId;
+        lp.zoneName = hs.zoneName;
+        lp.zoneX = hs.x;
+        lp.zoneZ = hs.z;
+        if (ctx.gs.valid) {
+            lp.dist = Dist2D(hs.x - ctx.gs.position.x, hs.z - ctx.gs.position.z);
+        }
+        break;
+    }
+    for (const HorizonTripItem& it : trip->load) {
+        LoadPlanItem* item = nullptr;
+        for (LoadPlanItem& li : lp.items) {
+            if (li.cargoId == it.cargoId) {
+                item = &li;
+                break;
+            }
+        }
+        if (item == nullptr) {
+            LoadPlanItem ni;
+            ni.cargoId = it.cargoId;
+            ni.cargoName = it.cargoName;
+            ni.stock = -1;
+            ni.slotsPerUnit = it.isLog ? 0 : std::max(1, it.slotsPerUnit);
+            lp.items.push_back(std::move(ni));
+            item = &lp.items.back();
+        }
+        item->take += it.count;
+        LoadPlanAllocation* alloc = nullptr;
+        for (LoadPlanAllocation& cur : item->allocations) {
+            if (cur.questId == it.questId && cur.dropoffZoneId == it.dropoffZoneId &&
+                cur.dropoffZoneName == it.dropoffZoneName) {
+                alloc = &cur;
+                break;
+            }
+        }
+        if (alloc == nullptr) {
+            LoadPlanAllocation a;
+            a.questId = it.questId;
+            a.questTitle = it.questTitle;
+            a.dropoffZoneId = it.dropoffZoneId;
+            a.dropoffZoneName = it.dropoffZoneName;
+            a.isTracked = it.tracked;
+            a.isPreStage = it.preStage;
+            a.isLocked = it.locked;
+            a.action = (it.preStage || it.locked) ? RouteItemAction::StageNearby
+                                                  : RouteItemAction::Deliver;
+            a.stageLabel = std::string("Deliver · Stg ") + std::to_string(it.stageIndex + 1);
+            a.tripKey = it.questId + "\n" + it.cargoId;
+            item->allocations.push_back(std::move(a));
+            alloc = &item->allocations.back();
+        }
+        alloc->count += it.count;
+        alloc->slots += it.slots;
+        if (alloc->roadMeters <= 0.0f) {
+            float dx = 0.0f, dz = 0.0f;
+            const LevelInfo* useLv = (it.dropoffMapId == ctx.level.id) ? &ctx.level : nullptr;
+            for (const auto& lv : ctx.siblings) {
+                if (lv.id == it.dropoffMapId) {
+                    useLv = &lv;
+                    break;
+                }
+            }
+            const Zone* z = useLv ? useLv->FindZone(it.dropoffZoneId) : nullptr;
+            if (z != nullptr) {
+                dx = z->x - lp.zoneX;
+                dz = z->z - lp.zoneZ;
+                alloc->roadMeters = Dist2D(dx, dz);
+            }
+        }
+    }
+    ctx.out.loadPlan = std::move(lp);
+    MaterializeCampaignTripStops(ctx, *trip);
+    ctx.campaignRouteAuthoritative = true;
 }
 } // namespace logistics_detail

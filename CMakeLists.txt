@@ -88,6 +88,7 @@ sr_add_host_test(test_game_resolvers tools/test_game_resolvers.cpp)
 sr_add_host_test(test_copilot_advisors tools/test_copilot_advisors.cpp)
 sr_add_host_test(test_invariants tools/test_invariants.cpp)
 sr_add_host_test(test_data_integrity tools/test_data_integrity.cpp)
+sr_add_host_test(test_planner_invariants tools/test_planner_invariants.cpp)
 
 enable_testing()
 
@@ -142,5 +143,11 @@ add_test(
 add_test(
     NAME test_data_integrity
     COMMAND test_data_integrity
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_test(
+    NAME test_planner_invariants
+    COMMAND test_planner_invariants
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
