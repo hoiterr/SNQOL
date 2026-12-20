@@ -3612,8 +3612,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         if (!plan.shortfalls.empty() || plan.truncated) plan.coverageComplete = false;
     }
 
-    // Final connected itinerary costing: selected trips are always costed with the road
-    // service (bypassing the search budget) from the real start position and previous trip end.
+    // Final connected itinerary costing: selected trips use the unified travel-cost service
+    // from the real start position and previous trip end. Route projection separately forces
+    // exact road costs for the visible route even if the search budget was exhausted.
     {
         bool havePrev = ctx.gs.valid;
         std::string prevMap = plan.currentMapId;
