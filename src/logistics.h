@@ -102,6 +102,7 @@ struct TrackedCargoRow {
     int onTruckPacked = 0;       // units snapped into truck/trailer bed slots
     int onTruckLoose = 0;        // unpacked / overpacked / crane-held units near truck
     int actionId = 0;
+    bool sourceIsStaged = false; // source is confirmed staged cargo at a map location
 };
 
 struct TrackedJobSummary {
@@ -244,6 +245,17 @@ struct CargoDemandRow {
 
 // One stop's worth of loading: everything the player should take at a single zone to cover
 // current and future demand, so the HUD answers "what do I pick up now" in one line.
+enum class RouteItemAction : uint8_t { Deliver, StageNearby, RetrieveAndPack };
+
+inline const char* RouteItemActionLabel(RouteItemAction action) noexcept {
+    switch (action) {
+        case RouteItemAction::StageNearby: return "Stage nearby";
+        case RouteItemAction::RetrieveAndPack: return "Retrieve & pack";
+        case RouteItemAction::Deliver: return "Deliver";
+    }
+    return "Deliver";
+}
+
 // One mission leg consuming crates from a LoadPlanItem ("Why am I loading X planks?").
 struct LoadPlanAllocation {
     std::string questId;
@@ -259,6 +271,7 @@ struct LoadPlanAllocation {
     bool isPreStage = false;
     bool isLocked = false;
     bool selected = false;
+    RouteItemAction action = RouteItemAction::Deliver;
 };
 
 struct LoadPlanItem {
@@ -350,6 +363,9 @@ struct TripSuggestion {
     bool isWorldCargoPickup = false;
     bool isPreloadedTrailerPickup = false;
     bool isBulkPreStage = false;    // Bulk Hauling mode: future-stage / locked-quest pre-staging cargo
+    bool isPreStage = false;        // future-stage cargo that must be staged nearby, not delivered
+    bool isLocked = false;          // locked-quest pre-staging cargo
+    bool isStagedRetrieval = false; // pickup is retrieving confirmed staged cargo
     bool fromBulkHub = false;       // pickup consolidated at the chosen single Bulk Hauling hub
     bool couldOverpackFull = false; // truncated by slotBudget without overpack; Alt+O would collect the full mission in 1 run
     int additionalSlots = 0;        // extra slots beyond already-carried cargo needed for this leg (for autoBundle budget)
@@ -413,6 +429,9 @@ struct RouteStopItem {
     std::string note;  // e.g. "Accept task" or "Deliver truck"
     int stageIndex = -1;
     int actionId = 0;
+    bool isPreStage = false;
+    bool isLocked = false;
+    RouteItemAction action = RouteItemAction::Deliver;
 };
 
 struct RouteStop {
@@ -749,6 +768,46 @@ struct LogisticsBuildTimings {
     double progressionMs = 0.0;
 };
 
+// Reconciled staged-cargo stock (map + location + cargo + quantity). `reserved` is debited by
+// the current plan exactly once; stale/uncertain/unrecoverable/infeasible records never yield
+// available stock.
+struct StagedCargoRecord {
+    std::string mapId;
+    std::string locationId;
+    std::string locationName;
+    std::string cargoId;
+    std::string cargoName;
+    int quantity = 0;
+    int reserved = 0;
+    float x = 0.0f;
+    float z = 0.0f;
+    bool reachable = false;
+    bool unloadReloadFeasible = false;
+    bool recoverable = false;
+    bool userConfirmed = false;
+    bool uncertain = false;
+    bool stale = false;
+    uint64_t evidenceRevision = 0;
+
+    bool Usable() const noexcept {
+        return !stale && !uncertain && recoverable && reachable && unloadReloadFeasible &&
+               quantity > 0;
+    }
+    int Available() const noexcept {
+        return Usable() ? std::max(0, quantity - reserved) : 0;
+    }
+};
+
+std::vector<StagedCargoRecord> ReconcileStagedCargo(
+    const SaveState& save, const LevelInfo& level, const StringTable& strings,
+    const std::vector<LevelInfo>& siblings = {});
+bool ReserveStagedCargo(std::vector<StagedCargoRecord>& records, const std::string& mapId,
+                        const std::string& locationId, const std::string& cargoId, int quantity);
+void ReleaseStagedReservations(std::vector<StagedCargoRecord>& records);
+bool StageTargetActiveAtArrival(const LevelInfo* level, const SaveState& save,
+                                const std::string& questId, int stageIndex);
+void RecheckRouteStopArrivalFlags(RouteStop& stop, const LevelInfo* level, const SaveState& save);
+
 struct MapLogistics {
     TrackedJobSummary tracked;
     CampaignHorizonPlan campaign;
@@ -820,6 +879,7 @@ struct MapLogistics {
         std::string summary;              // concise action label (without distance suffix)
         std::string questId;
     } afterDrop;
+    std::vector<StagedCargoRecord> stagedCargo;
 };
 
 // Alt+L plan lock: a snapshot of the route/load plan/quick wins taken when the player has

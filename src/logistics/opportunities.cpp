@@ -441,7 +441,7 @@ void CollectQuestStageNeeds(LogisticsBuildContext& ctx, const Quest& q, bool isT
     }
 }
 
-void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
+void EmitQuestCargoTrips(LogisticsBuildContext& ctx, const Quest& q,
                          const std::string& qTitle, QuestStatus status,
                          const ObjectiveState* activeObj, const Zone* taskGiverZone,
                          const QuestScanData& qd,
@@ -590,6 +590,8 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         bool usedSpawnPickup = false;
         bool usedWorldCargo = false;
         bool usedPreloadedTrailer = false;
+        bool usedStagedPickup = false;
+        const LocalSource* stagedToReserve = nullptr;
         std::vector<std::string> extraPalletZoneIds;
         std::vector<PickupSpot> extraPalletSpots;
 
@@ -620,6 +622,10 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
             pkStock = qwBestWorld->count;
         } else if (chosenSrc && chosenSrc->zone &&
                    (spawnSpots.empty() || chosenSrc->dist <= nearestSpawnDist)) {
+            if (chosenSrc->isStaged) {
+                usedStagedPickup = true;
+                stagedToReserve = chosenSrc;
+            }
             pk = chosenSrc->zone;
             hasPk = true;
             pkZoneId = pk->name;
@@ -732,6 +738,11 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         }
 
         if (pkZoneId == dp->name) continue;
+        if (stagedToReserve != nullptr &&
+            !ReserveStagedSource(ctx, *stagedToReserve, cid, pickTarget)) {
+            if (carriedNow > 0) emitDeliveryOnly();
+            continue;
+        }
         const float haul = Dist2D(dp->x - pkX, dp->z - pkZ) + extraPalletHaul;
         const GiverTripEval gEval = EvalPickupDropoffWithGiver(
             ctx, taskGiverZone, pkX, pkZ, dp->x, dp->z, pkDist, haul, pickupSpawnsOnAccept);
@@ -814,6 +825,7 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         ts.isSpawnPickup = usedSpawnPickup;
         ts.isWorldCargoPickup = usedWorldCargo;
         ts.isPreloadedTrailerPickup = usedPreloadedTrailer;
+        ts.isStagedRetrieval = usedStagedPickup;
         ts.couldOverpackFull = overpackWouldFinish;
         ts.additionalSlots = extraSlotsNeeded;
         ts.stopCount = 2 + extraPalletStops + (gEval.needsGiverStop ? 1 : 0);
@@ -850,7 +862,13 @@ void EmitQuestCargoTrips(const LogisticsBuildContext& ctx, const Quest& q,
         ts.isBackhaul = backhaul;
         ts.clearsTrackedDetour = bonus.clearsDetour;
         ts.unlocksTrackedCargo = bonus.unlocksTrackedCargo;
-        if (shouldTopUpFirst) {
+        if (usedStagedPickup) {
+            ts.actionHint = "Retrieve & pack " + cdb.cargoName + " x" +
+                            std::to_string(deliverTarget);
+            if (shouldTopUpFirst) {
+                ts.actionHint += " (drop x" + std::to_string(deliverTarget) + ")";
+            }
+        } else if (shouldTopUpFirst) {
             ts.actionHint = "Collect +" + std::to_string(canPickMore) + " " + cdb.cargoName +
                             " (drop x" + std::to_string(deliverTarget) + ")";
         } else if (bonus.clearsDetour) {
@@ -2422,7 +2440,7 @@ void BuildBulkLoadPlan(LogisticsBuildContext& ctx) {
         if (ait == ctx.sources.all.end() || ait->second.empty()) continue;
         const int perSlot = (row.slots < 0) ? 0 : std::max(1, row.slots);
         for (const LocalSource& src : ait->second) {
-            if (src.isCraft || !src.zone || src.stock == 0) continue;
+            if (src.isCraft || src.isStaged || !src.zone || src.stock == 0) continue;
             auto& cand = byZone[src.zone->name];
             if (!cand.zone) {
                 cand.zone = src.zone;
@@ -2789,7 +2807,11 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
         if (it != surplusCarried.end()) it->second = std::max(0, it->second - ts.countNeeded);
     }
 
-    // 1. Pre-stage / advance dropoffs for later stages or locked quests on this map
+    // 1. Pre-stage / advance dropoffs for later stages or locked quests on this map.
+    //    Hauling scope gates this even for onboard cargo: 1 = open only, 0 = open + future,
+    //    2 = also locked. Mission mode keeps its existing broad hints.
+    const int onboardHaulScope = std::clamp(ctx.haulScope, 0, 2);
+    const bool onboardHauling = (ctx.routeMode == RouteMode::Hauling);
     std::set<std::string> seenPreStageKey;
     for (const Quest& q : ctx.level.quests) {
         if (ctx.save.HasFinishedQuest(q.id)) continue;
@@ -2797,6 +2819,10 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
         const auto aIt = ctx.activeById.find(q.id);
         const bool isAct = (aIt != ctx.activeById.end());
         const bool blocked = !isAct && QuestBlocked(q, ctx.save);
+        if (onboardHauling) {
+            if (onboardHaulScope == 1) continue;
+            if (blocked && onboardHaulScope < 2) continue;
+        }
         size_t startStage = 0;
         if (!blocked) {
             if (isAct) {
@@ -2829,6 +2855,8 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
                 ts.infraTag = q.infraTag;
                 ts.status = isAct ? QuestStatus::Active : QuestStatus::Contract;
                 ts.badge = TripBadgeKind::Onboard;
+                ts.isPreStage = true;
+                ts.isLocked = blocked;
                 ts.hasPickup = false;
                 ts.stopCount = 1;
                 ts.cargoId = sd.cargo;
@@ -2855,12 +2883,13 @@ void ApplySmartOnboardMode(LogisticsBuildContext& ctx,
                             break;
                         }
                     }
-                    ts.actionHint = "Pre-stage " + ts.cargoName + " x" +
+                    ts.actionHint = "Stage nearby " + ts.cargoName + " x" +
                                     std::to_string(deliverable) +
                                     (bName.empty() ? " (locked)" : (" (after " + bName + ")"));
                 } else {
-                    ts.actionHint = "Pre-stage for Stage " + std::to_string(si + 1) + ": " +
-                                    ts.cargoName + " x" + std::to_string(deliverable);
+                    ts.actionHint = "Stage nearby " + ts.cargoName + " x" +
+                                    std::to_string(deliverable) + " (Stg " +
+                                    std::to_string(si + 1) + ")";
                 }
                 ts.score = (blocked ? 13800 : 15200) + (dpOnRoute ? 900 : 0) -
                            static_cast<int>(dist * 0.5f);
@@ -2962,7 +2991,10 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
     std::unordered_map<std::string, int> hubStock;
     for (const auto& [cid, vec] : ctx.sources.all) {
         for (const LocalSource& src : vec) {
-            if (src.isCraft || !src.zone || src.zone->name != hubZone->name) continue;
+            if (src.isCraft || src.isStaged || !src.zone ||
+                src.zone->name != hubZone->name) {
+                continue;
+            }
             if (src.stock == 0) continue;
             auto it = hubStock.find(cid);
             if (it == hubStock.end() || src.stock < 0 ||
@@ -2987,6 +3019,7 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
         hasCapForOpen ? std::max(0, ctx.bundleBudget - ctx.out.tracked.occupiedSlots) : 0;
     std::set<std::string> seenQuestCargo;
     for (TripSuggestion& ts : tripCandidates) {
+        if (ts.isStagedRetrieval) continue;  // staged pickup already normalized at its spot
         seenQuestCargo.insert(ts.questId + "\n" + ts.cargoId);
         if (ts.hasLogs) continue;
         if (!ts.hasPickup || ts.isSpawnPickup || ts.isWorldCargoPickup ||
@@ -3086,6 +3119,8 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
                 ts.badge = TripBadgeKind::SameCargo;
                 ts.hasPickup = true;
                 ts.isBulkPreStage = true;
+                ts.isPreStage = true;
+                ts.isLocked = blocked;
                 ts.fromBulkHub = true;
                 ts.samePickupWarehouse = true;
                 ts.stopCount = 2;
@@ -3116,11 +3151,12 @@ void ApplyBulkHaulingMode(LogisticsBuildContext& ctx,
                 ts.onRoute = true;
                 ts.sharesTrackedCargo = ctx.trackedCargos.count(sd.cargo) != 0;
                 if (blocked) {
-                    ts.actionHint = "Pre-stage (future) " + ts.cargoName + " x" +
-                                    std::to_string(take);
+                    ts.actionHint = "Stage nearby " + ts.cargoName + " x" +
+                                    std::to_string(take) + " (locked)";
                 } else {
-                    ts.actionHint = "Pre-stage (Stg " + std::to_string(si + 1) + ") " +
-                                    ts.cargoName + " x" + std::to_string(take);
+                    ts.actionHint = "Stage nearby " + ts.cargoName + " x" +
+                                    std::to_string(take) + " (Stg " +
+                                    std::to_string(si + 1) + ")";
                 }
                 tripCandidates.push_back(std::move(ts));
             }
@@ -3363,8 +3399,8 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     if (haulAutoFill && !ctx.bulkHubZoneId.empty()) {
         for (const auto& [cid, vec] : ctx.sources.all) {
             for (const LocalSource& src : vec) {
-                if (!src.isCraft && src.zone && src.zone->name == ctx.bulkHubZoneId &&
-                    src.stock > 0) {
+                if (!src.isCraft && !src.isStaged && src.zone &&
+                    src.zone->name == ctx.bulkHubZoneId && src.stock > 0) {
                     remainingHubStock[cid] = std::max(remainingHubStock[cid], src.stock);
                 }
             }

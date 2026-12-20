@@ -7406,6 +7406,548 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- 41. Honest Staging: haul-scope gating, stage/lock flags, arrival recheck,
+    //         staged ledger reconciliation/reservation/confirmation, retrieval -> delivery,
+    //         missing cargo, and mixed stops -------------------------------------------
+    {
+        auto mkZone = [](const std::string& id, const std::string& lbl, float x, float z,
+                         std::vector<std::string> types,
+                         std::vector<ZoneCargo> loads = {}) {
+            Zone zn;
+            zn.name = id;
+            zn.label = lbl;
+            zn.x = x;
+            zn.z = z;
+            zn.types = std::move(types);
+            zn.typeMask = ComputeZoneTypeMask(zn.types);
+            zn.loads = std::move(loads);
+            return zn;
+        };
+
+        LevelInfo stLvl;
+        stLvl.id = "level_suite41_stage";
+        stLvl.loaded = true;
+        stLvl.zones = {
+            mkZone("S41_HUB", "S41 Warehouse", 0.0f, 0.0f, {"pickup"},
+                   {{"CargoWoodenPlanks", -1}, {"CargoBricks", -1}}),
+            mkZone("S41_STAGE", "S41 Staging Spot", 150.0f, 0.0f, {"dropoff"}),
+            mkZone("S41_DROP", "S41 Build Site", 300.0f, 0.0f, {"dropoff"}),
+        };
+        for (size_t i = 0; i < stLvl.zones.size(); ++i) {
+            stLvl.zoneIndex[stLvl.zones[i].name] = i;
+        }
+
+        Quest qFuture;
+        qFuture.id = "S41_Q_FUTURE";
+        qFuture.name = "Future Stage Planks";
+        qFuture.kind = "task";
+        QuestStage qf0;
+        qf0.deliveries = {{stLvl.id, "S41_DROP", "CargoBricks", 1}};
+        QuestStage qf1;
+        qf1.deliveries = {{stLvl.id, "S41_DROP", "CargoWoodenPlanks", 2}};
+        qFuture.stages = {qf0, qf1};
+
+        Quest qLocked;
+        qLocked.id = "S41_Q_LOCKED";
+        qLocked.name = "Locked Stage Planks";
+        qLocked.kind = "contract";
+        qLocked.blockers = {"S41_Q_UNFINISHED"};
+        QuestStage ql0;
+        ql0.deliveries = {{stLvl.id, "S41_DROP", "CargoWoodenPlanks", 2}};
+        qLocked.stages = {ql0};
+
+        stLvl.quests = {qFuture, qLocked};
+        for (size_t i = 0; i < stLvl.quests.size(); ++i) {
+            stLvl.questIndex[stLvl.quests[i].id] = i;
+        }
+
+        GameState stGs;
+        stGs.valid = true;
+        stGs.levelId = stLvl.id;
+        stGs.position = {0.0f, 0.0f, 0.0f};
+        stGs.forward = {1.0f, 0.0f, 0.0f};
+
+        // 41a. HaulScope gates onboard pre-stage suggestions too.
+        {
+            SaveState onSave;
+            onSave.valid = true;
+            onSave.revision = 4100;
+            onSave.lastLevel = stLvl.id;
+            onSave.cargoTelemetryValid = true;
+            onSave.cargoCapacityValid = true;
+            onSave.truckCargoCapacity = 4;
+            onSave.carriedCargos["CargoWoodenPlanks"] =
+                CarriedCargo{"CargoWoodenPlanks", 2, 0, 0.0f};
+            onSave.totalCarriedUnits = 2;
+
+            Config onCfg;
+            onCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            onCfg.haulScope = 0;
+
+            auto buildScope = [&](int scope) {
+                RoutePlannerState pl;
+                pl.levelId = stLvl.id;
+                pl.routeMode = RouteMode::Hauling;
+                pl.haulScope = scope;
+                pl.slotBudget = 4;
+                return BuildMapLogistics(stLvl, stGs, onSave, onCfg, strings, {}, &pl);
+            };
+            auto findStageQW = [](const MapLogistics& lg, const std::string& qid,
+                                  const std::string& cid) -> const TripSuggestion* {
+                for (const TripSuggestion& qw : lg.quickWins) {
+                    if (qw.questId == qid && qw.cargoId == cid) return &qw;
+                }
+                return nullptr;
+            };
+
+            const MapLogistics lg1 = buildScope(1);
+            assert(findStageQW(lg1, qFuture.id, "CargoWoodenPlanks") == nullptr);
+            assert(findStageQW(lg1, qLocked.id, "CargoWoodenPlanks") == nullptr);
+            for (const TripSuggestion& qw : lg1.quickWins) {
+                assert(qw.actionHint.rfind("Stage nearby", 0) != 0);
+            }
+
+            const MapLogistics lg0 = buildScope(0);
+            const TripSuggestion* fut = findStageQW(lg0, qFuture.id, "CargoWoodenPlanks");
+            assert(fut != nullptr);
+            assert(fut->isPreStage && !fut->isLocked);
+            assert(fut->actionHint.rfind("Stage nearby", 0) == 0);
+            assert(findStageQW(lg0, qLocked.id, "CargoWoodenPlanks") == nullptr);
+
+            const MapLogistics lg2 = buildScope(2);
+            const TripSuggestion* lck = findStageQW(lg2, qLocked.id, "CargoWoodenPlanks");
+            assert(lck != nullptr);
+            assert(lck->isPreStage && lck->isLocked);
+            assert(lck->actionHint.rfind("Stage nearby", 0) == 0);
+            assert(findStageQW(lg2, qFuture.id, "CargoWoodenPlanks") != nullptr);
+        }
+
+        // 41b. Locked pre-stage carries flags/actions into loadPlan/router, never credits
+        //      staged cargo as delivered, and rechecks unlocks on arrival.
+        {
+            LevelInfo lockedLvl = stLvl;
+            lockedLvl.quests = {qLocked};
+            lockedLvl.questIndex.clear();
+            lockedLvl.questIndex[qLocked.id] = 0;
+
+            SaveState lockedSave;
+            lockedSave.valid = true;
+            lockedSave.revision = 4200;
+            lockedSave.lastLevel = lockedLvl.id;
+            lockedSave.cargoTelemetryValid = true;
+            lockedSave.cargoCapacityValid = true;
+            lockedSave.truckCargoCapacity = 4;
+
+            Config lockedCfg;
+            lockedCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            lockedCfg.haulScope = 2;
+            lockedCfg.routeSlotBudget = 4;
+            RoutePlannerState lockedPlan;
+            lockedPlan.levelId = lockedLvl.id;
+            lockedPlan.routeMode = RouteMode::Hauling;
+            lockedPlan.haulScope = 2;
+            lockedPlan.slotBudget = 4;
+
+            const MapLogistics lockedLogi =
+                BuildMapLogistics(lockedLvl, stGs, lockedSave, lockedCfg, strings, {}, &lockedPlan);
+            assert(lockedLogi.campaign.valid);
+            assert(lockedLogi.loadPlan.valid);
+            const LoadPlanAllocation* lockedAlloc = nullptr;
+            for (const LoadPlanItem& li : lockedLogi.loadPlan.items) {
+                for (const LoadPlanAllocation& al : li.allocations) {
+                    if (al.questId == qLocked.id) lockedAlloc = &al;
+                }
+            }
+            assert(lockedAlloc != nullptr);
+            assert(lockedAlloc->isLocked);
+            assert(lockedAlloc->action == RouteItemAction::StageNearby);
+            assert(lockedAlloc->stageLabel.find("Stage nearby") != std::string::npos);
+
+            const RouteStop* stagedDrop = nullptr;
+            for (const RouteStop& st : lockedLogi.route.stops) {
+                if (st.kind == RouteStopKind::Dropoff && st.zoneId == "S41_DROP") {
+                    stagedDrop = &st;
+                }
+            }
+            assert(stagedDrop != nullptr);
+            assert(stagedDrop->headline.find("STAGE NEARBY") != std::string::npos);
+            assert(!stagedDrop->completed);
+            bool sawLockedItem = false;
+            for (const RouteStopItem& it : stagedDrop->items) {
+                if (it.questId == qLocked.id && it.cargoId == "CargoWoodenPlanks") {
+                    sawLockedItem = true;
+                    assert(it.isLocked);
+                    assert(it.action == RouteItemAction::StageNearby);
+                }
+            }
+            assert(sawLockedItem);
+
+            const LockedPlan snapshot = CaptureLockedPlan(lockedLogi, lockedLvl.id);
+            SaveState unlockedSave = lockedSave;
+            unlockedSave.revision = 4201;
+            unlockedSave.finished.insert("S41_Q_UNFINISHED");
+            unlockedSave.tracked = qLocked.id;
+            unlockedSave.trackedMap = lockedLvl.id;
+            unlockedSave.trackedMaps.insert(lockedLvl.id);
+            ObjectiveState obj;
+            obj.id = qLocked.id;
+            obj.map = lockedLvl.id;
+            obj.stageIndex = 0;
+            obj.zones = {"S41_DROP"};
+            obj.cargos.push_back(
+                CargoNeed{lockedLvl.id, "S41_DROP", "CargoWoodenPlanks", 0, 2, 0});
+            unlockedSave.active.push_back(obj);
+
+            MapLogistics rechecked = lockedLogi;
+            ApplyLockedPlan(rechecked, snapshot, unlockedSave, nullptr, &lockedLvl, &strings,
+                            &stGs);
+            const RouteStop* recheckedDrop = nullptr;
+            for (const RouteStop& st : rechecked.route.stops) {
+                if (st.kind == RouteStopKind::Dropoff && st.zoneId == "S41_DROP") {
+                    recheckedDrop = &st;
+                }
+            }
+            assert(recheckedDrop != nullptr);
+            assert(!recheckedDrop->completed);  // unlock alone is not delivery credit
+            bool sawDeliverItem = false;
+            for (const RouteStopItem& it : recheckedDrop->items) {
+                if (it.questId == qLocked.id && it.cargoId == "CargoWoodenPlanks") {
+                    sawDeliverItem = true;
+                    assert(!it.isLocked && !it.isPreStage);
+                    assert(it.action == RouteItemAction::Deliver);
+                }
+            }
+            assert(sawDeliverItem);
+        }
+
+        // 41c. Reconcile observed/user-confirmed stock by map/location/cargo/quantity,
+        //      reserve once, invalidate stale evidence, and surface uncertain matches.
+        {
+            SaveState evSave;
+            evSave.valid = true;
+            evSave.revision = 4300;
+            evSave.lastLevel = stLvl.id;
+            StagedCargoEvidence observed;
+            observed.mapId = stLvl.id;
+            observed.locationId = "";
+            observed.cargoId = "CargoWoodenPlanks";
+            observed.quantity = 2;
+            observed.x = 154.0f;
+            observed.z = 2.0f;
+            observed.observed = true;
+            observed.userConfirmed = false;
+            observed.recoverable = false;
+            observed.reachable = true;
+            observed.unloadReloadFeasible = false;
+            observed.evidenceRevision = evSave.revision;
+            evSave.stagedCargoEvidence = {observed};
+
+            std::vector<StagedCargoRecord> recs =
+                ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs.size() == 1);
+            assert(recs[0].locationId == "S41_STAGE");
+            assert(recs[0].uncertain);
+            assert(recs[0].Available() == 0);  // loose pallet not assumed recoverable
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+
+            StagedCargoEvidence confirmed = observed;
+            confirmed.userConfirmed = true;
+            confirmed.recoverable = true;
+            confirmed.unloadReloadFeasible = true;
+            evSave.stagedCargoEvidence = {confirmed};
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs.size() == 1);
+            assert(!recs[0].uncertain);
+            assert(recs[0].Available() == 2);
+            assert(ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+            assert(recs[0].Available() == 1);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 2));
+            assert(ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+            assert(recs[0].Available() == 0);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+            ReleaseStagedReservations(recs);
+            assert(recs[0].Available() == 2);
+
+            // Unreachable spot / no feasible unload-reload method -> no usable stock.
+            StagedCargoEvidence unreachable = confirmed;
+            unreachable.reachable = false;
+            evSave.stagedCargoEvidence = {unreachable};
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs[0].Available() == 0);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+            StagedCargoEvidence infeasible = confirmed;
+            infeasible.unloadReloadFeasible = false;
+            evSave.stagedCargoEvidence = {infeasible};
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs[0].Available() == 0);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+
+            // Missing cargo: insufficient confirmed stock never satisfies a larger demand.
+            StagedCargoEvidence shortEv = confirmed;
+            shortEv.quantity = 1;
+            evSave.stagedCargoEvidence = {shortEv};
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs[0].Available() == 1);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 2));
+
+            // Stale evidence is invalidated once the save revision advances.
+            evSave.stagedCargoEvidence = {confirmed};
+            evSave.revision = 4301;
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(recs[0].stale);
+            assert(recs[0].Available() == 0);
+            assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 1));
+
+            // Observed loose world cargo near a zone is surfaced as an uncertain match only.
+            SaveState worldSave;
+            worldSave.valid = true;
+            worldSave.revision = 4310;
+            worldSave.lastLevel = stLvl.id;
+            worldSave.worldCargoPositionsValid = true;
+            worldSave.worldCargoPositions["CargoWoodenPlanks"] = {
+                Vec3{152.0f, 1.0f, 2.0f}};
+            recs = ReconcileStagedCargo(worldSave, stLvl, strings);
+            assert(recs.size() == 1);
+            assert(recs[0].locationId == "S41_STAGE");
+            assert(recs[0].uncertain);
+            assert(recs[0].Available() == 0);
+        }
+
+        // 41d. Locked/staged -> unlocked -> Retrieve & pack -> Deliver lifecycle, plus
+        //      missing cargo and uncertain-match confirmation on the real planner output.
+        {
+            LevelInfo retLvl = stLvl;
+            retLvl.quests.clear();
+            retLvl.questIndex.clear();
+            Zone* hub = nullptr;
+            for (Zone& z : retLvl.zones) {
+                if (z.name == "S41_HUB") hub = &z;
+            }
+            assert(hub != nullptr);
+            hub->loads.clear();
+
+            Quest qActive;
+            qActive.id = "S41_Q_ACTIVE";
+            qActive.name = "Active Planks";
+            qActive.kind = "task";
+            QuestStage qa0;
+            qa0.deliveries = {{retLvl.id, "S41_DROP", "CargoWoodenPlanks", 2}};
+            qActive.stages = {qa0};
+            retLvl.quests = {qActive};
+            retLvl.questIndex[qActive.id] = 0;
+
+            SaveState retSave;
+            retSave.valid = true;
+            retSave.revision = 4400;
+            retSave.lastLevel = retLvl.id;
+            retSave.cargoTelemetryValid = true;
+            retSave.cargoCapacityValid = true;
+            retSave.truckCargoCapacity = 4;
+            retSave.tracked = qActive.id;
+            retSave.trackedMap = retLvl.id;
+            retSave.trackedMaps.insert(retLvl.id);
+            ObjectiveState obj;
+            obj.id = qActive.id;
+            obj.map = retLvl.id;
+            obj.stageIndex = 0;
+            obj.zones = {"S41_DROP"};
+            obj.cargos.push_back(
+                CargoNeed{retLvl.id, "S41_DROP", "CargoWoodenPlanks", 0, 2, 0});
+            retSave.active.push_back(obj);
+
+            StagedCargoEvidence staged;
+            staged.mapId = retLvl.id;
+            staged.locationId = "S41_STAGE";
+            staged.cargoId = "CargoWoodenPlanks";
+            staged.quantity = 2;
+            staged.observed = true;
+            staged.userConfirmed = true;
+            staged.recoverable = true;
+            staged.reachable = true;
+            staged.unloadReloadFeasible = true;
+            staged.evidenceRevision = retSave.revision;
+
+            Config retCfg;
+            retCfg.routeMode = static_cast<int>(RouteMode::Mission);
+            RoutePlannerState retPlan;
+            retPlan.levelId = retLvl.id;
+            retPlan.routeMode = RouteMode::Mission;
+            retPlan.slotBudget = 4;
+
+            // Uncertain observed-only match: shown, not used.
+            StagedCargoEvidence uncertain = staged;
+            uncertain.userConfirmed = false;
+            uncertain.recoverable = false;
+            uncertain.unloadReloadFeasible = false;
+            retSave.stagedCargoEvidence = {uncertain};
+            MapLogistics uncertainLogi =
+                BuildMapLogistics(retLvl, stGs, retSave, retCfg, strings, {}, &retPlan);
+            assert(uncertainLogi.stagedCargo.size() == 1);
+            assert(uncertainLogi.stagedCargo[0].uncertain);
+            assert(uncertainLogi.stagedCargo[0].Available() == 0);
+            for (const RouteStop& st : uncertainLogi.route.stops) {
+                assert(st.zoneId != "S41_STAGE");
+            }
+
+            // Confirmed staged stock: Retrieve & pack -> Deliver, reserved once, no credit yet.
+            retSave.stagedCargoEvidence = {staged};
+            const MapLogistics retrieveLogi =
+                BuildMapLogistics(retLvl, stGs, retSave, retCfg, strings, {}, &retPlan);
+            assert(retrieveLogi.stagedCargo.size() == 1);
+            assert(retrieveLogi.stagedCargo[0].reserved == 2);
+            assert(retrieveLogi.stagedCargo[0].Available() == 0);
+            const RouteStop* retrievePk = nullptr;
+            const RouteStop* deliverDrop = nullptr;
+            for (const RouteStop& st : retrieveLogi.route.stops) {
+                if (st.kind == RouteStopKind::Pickup && st.zoneId == "S41_STAGE") {
+                    retrievePk = &st;
+                }
+                if (st.kind == RouteStopKind::Dropoff && st.zoneId == "S41_DROP") {
+                    deliverDrop = &st;
+                }
+            }
+            assert(retrievePk != nullptr && deliverDrop != nullptr);
+            assert(retrievePk->headline.find("RETRIEVE & PACK") != std::string::npos);
+            bool sawRetrieve = false;
+            for (const RouteStopItem& it : retrievePk->items) {
+                if (it.cargoId == "CargoWoodenPlanks") {
+                    sawRetrieve = true;
+                    assert(it.action == RouteItemAction::RetrieveAndPack);
+                    assert(!it.isPreStage && !it.isLocked);
+                }
+            }
+            assert(sawRetrieve);
+            bool sawDeliver = false;
+            for (const RouteStopItem& it : deliverDrop->items) {
+                if (it.cargoId == "CargoWoodenPlanks") {
+                    sawDeliver = true;
+                    assert(it.action == RouteItemAction::Deliver);
+                }
+            }
+            assert(sawDeliver);
+            assert(!deliverDrop->completed);
+            assert(!retrieveLogi.tracked.cargoRows.empty());
+            assert(retrieveLogi.tracked.cargoRows.front().cur == 0);
+
+            // Missing staged cargo: confirmed 1 < needed 2 -> do not promise a 2-unit pickup.
+            StagedCargoEvidence shortStaged = staged;
+            shortStaged.quantity = 1;
+            retSave.stagedCargoEvidence = {shortStaged};
+            const MapLogistics missingLogi =
+                BuildMapLogistics(retLvl, stGs, retSave, retCfg, strings, {}, &retPlan);
+            assert(missingLogi.stagedCargo.size() == 1);
+            assert(missingLogi.stagedCargo[0].Available() == 1);
+            for (const RouteStop& st : missingLogi.route.stops) {
+                assert(!(st.kind == RouteStopKind::Pickup && st.zoneId == "S41_STAGE"));
+            }
+
+            // Delivered: objective fulfilled, evidence consumed/cleared -> no retrieval, no
+            // staging credit; stale record stays unavailable.
+            SaveState doneSave = retSave;
+            doneSave.revision = 4401;
+            doneSave.active[0].cargos[0].cur = 2;
+            StagedCargoEvidence cleared = staged;
+            cleared.cleared = true;
+            cleared.evidenceRevision = doneSave.revision;
+            doneSave.stagedCargoEvidence = {cleared};
+            const MapLogistics doneLogi =
+                BuildMapLogistics(retLvl, stGs, doneSave, retCfg, strings, {}, &retPlan);
+            assert(doneLogi.stagedCargo.size() == 1);
+            assert(doneLogi.stagedCargo[0].stale);
+            assert(doneLogi.stagedCargo[0].Available() == 0);
+            for (const RouteStop& st : doneLogi.route.stops) {
+                assert(!(st.kind == RouteStopKind::Pickup && st.zoneId == "S41_STAGE"));
+            }
+        }
+
+        // 41e. Mixed stop keeps per-item flags/actions through campaign + route merge.
+        {
+            LevelInfo mixLvl = stLvl;
+            mixLvl.quests.clear();
+            mixLvl.questIndex.clear();
+            Quest qOpenMix;
+            qOpenMix.id = "S41_Q_OPEN_MIX";
+            qOpenMix.name = "Open Planks";
+            qOpenMix.kind = "task";
+            QuestStage qom;
+            qom.deliveries = {{mixLvl.id, "S41_DROP", "CargoWoodenPlanks", 2}};
+            qOpenMix.stages = {qom};
+            Quest qFutureMix;
+            qFutureMix.id = "S41_Q_FUTURE_MIX";
+            qFutureMix.name = "Future Bricks";
+            qFutureMix.kind = "task";
+            QuestStage qfm0;
+            qfm0.zones = {"S41_DROP"};
+            QuestStage qfm1;
+            qfm1.deliveries = {{mixLvl.id, "S41_DROP", "CargoBricks", 1}};
+            qFutureMix.stages = {qfm0, qfm1};
+            mixLvl.quests = {qOpenMix, qFutureMix};
+            mixLvl.questIndex[qOpenMix.id] = 0;
+            mixLvl.questIndex[qFutureMix.id] = 1;
+
+            SaveState mixSave;
+            mixSave.valid = true;
+            mixSave.revision = 4500;
+            mixSave.lastLevel = mixLvl.id;
+            mixSave.cargoTelemetryValid = true;
+            mixSave.cargoCapacityValid = true;
+            mixSave.truckCargoCapacity = 4;
+            Config mixCfg;
+            mixCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+            mixCfg.haulScope = 0;
+            mixCfg.routeSlotBudget = 4;
+            RoutePlannerState mixPlan;
+            mixPlan.levelId = mixLvl.id;
+            mixPlan.routeMode = RouteMode::Hauling;
+            mixPlan.haulScope = 0;
+            mixPlan.slotBudget = 4;
+
+            const MapLogistics mixLogi =
+                BuildMapLogistics(mixLvl, stGs, mixSave, mixCfg, strings, {}, &mixPlan);
+            const RouteStop* mixDrop = nullptr;
+            for (const RouteStop& st : mixLogi.route.stops) {
+                if (st.kind == RouteStopKind::Dropoff && st.zoneId == "S41_DROP") {
+                    mixDrop = &st;
+                }
+            }
+            assert(mixDrop != nullptr);
+            bool openDeliver = false, futureStage = false;
+            for (const RouteStopItem& it : mixDrop->items) {
+                if (it.questId == qOpenMix.id) {
+                    openDeliver = true;
+                    assert(it.action == RouteItemAction::Deliver);
+                    assert(!it.isPreStage && !it.isLocked);
+                } else if (it.questId == qFutureMix.id) {
+                    futureStage = true;
+                    assert(it.action == RouteItemAction::StageNearby);
+                    assert(it.isPreStage && !it.isLocked);
+                }
+            }
+            assert(openDeliver && futureStage);
+            // Same flags/actions survive into loadPlan allocations.
+            bool allocOpen = false, allocFuture = false;
+            for (const LoadPlanItem& li : mixLogi.loadPlan.items) {
+                for (const LoadPlanAllocation& al : li.allocations) {
+                    if (al.questId == qOpenMix.id) {
+                        allocOpen = true;
+                        assert(al.action == RouteItemAction::Deliver);
+                        assert(!al.isPreStage && !al.isLocked);
+                    } else if (al.questId == qFutureMix.id) {
+                        allocFuture = true;
+                        assert(al.action == RouteItemAction::StageNearby);
+                        assert(al.isPreStage && !al.isLocked);
+                    }
+                }
+            }
+            assert(allocOpen && allocFuture);
+        }
+
+        std::cout << "[PASS] Suite 41: Honest staging verified (HaulScope gating, stage/lock "
+                     "flags + labels, arrival unlock recheck, staged reconciliation/reservation/"
+                     "stale/uncertain confirmation, Retrieve & pack -> Deliver lifecycle, "
+                     "missing cargo, mixed stops)\n";
+    }
+
     ImGui::DestroyContext();
     return 0;
 }

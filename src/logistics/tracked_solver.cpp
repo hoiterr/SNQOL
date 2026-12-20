@@ -279,10 +279,17 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
             }
         }
     } else if (chosen && chosen->zone) {
+        const int chosenStock = chosen->stock;
+        if (chosen->isStaged &&
+            !ReserveStagedSource(ctx, *chosen, row.cargoId,
+                                 std::min(std::max(1, toLoad), chosenStock))) {
+            return;  // staged stock cannot be claimed twice / not actually recoverable
+        }
         row.hasLocalSource = true;
         row.sourceIsCraft = chosen->isCraft;
         row.sourceIsWorldCargo = false;
         row.sourceIsPreloadedTrailer = false;
+        row.sourceIsStaged = chosen->isStaged;
         row.craftRecipeHint = chosen->craftHint;
         row.craftInputs = chosen->craftInputs;
         row.craftOutCount = chosen->craftOutCount;
@@ -292,7 +299,7 @@ void PopulateTrackedCargoSource(LogisticsBuildContext& ctx, const Quest* tq,
         row.sourceZ = chosen->zone->z;
         row.sourceDist = chosen->dist;
         row.sourceRelAngle = chosen->relAngle;
-        row.sourceStock = chosen->stock;
+        row.sourceStock = chosenStock;
         if (toLoad > 0) ctx.trackedPickupZones.insert(chosen->zone->name);
     } else {
         if (auto uit = ctx.sources.unlockableBy.find(row.cargoId);

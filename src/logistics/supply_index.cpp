@@ -576,7 +576,7 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
             const int stock = LookupZoneStock(save, level.id, z.name, ld.cargo, ld.count);
             if (stock == 0) return;  // depleted warehouse
             res.availableCargos.insert(ld.cargo);
-            const LocalSource src{&z, zDisplay, false, stock, d, ang, {}, {}, 1};
+            const LocalSource src{&z, zDisplay, false, stock, d, ang, {}, {}, 1, false, {}};
             auto& vec = res.all[ld.cargo];
             bool dupZone = false;
             for (LocalSource& ex : vec) {
@@ -602,7 +602,9 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
                                   ang,
                                   FormatCraftHint(cr, strings),
                                   cr.inputs,
-                                  std::max(1, cr.outCount)};
+                                  std::max(1, cr.outCount),
+                                  false,
+                                  {}};
             auto& vec = res.all[cr.output];
             bool dupZone = false;
             for (LocalSource& ex : vec) {
@@ -630,14 +632,53 @@ EffectiveLevelSources IndexLevelSources(const LevelInfo& level, const GameState&
     return res;
 }
 
+static void AddStagedCargoSources(LogisticsBuildContext& ctx) {
+    for (const StagedCargoRecord& rec : ctx.out.stagedCargo) {
+        if (rec.mapId != ctx.level.id || rec.Available() <= 0) continue;
+        const Zone* z = ctx.level.FindZone(rec.locationId);
+        if (z == nullptr) continue;
+        LocalSource src;
+        src.zone = z;
+        src.zoneDisplayName = rec.locationName.empty() ? ctx.strings.ZoneName(*z)
+                                                       : rec.locationName;
+        src.isCraft = false;
+        src.isStaged = true;
+        src.stagedLocationId = rec.locationId;
+        src.stock = rec.Available();
+        const float dx = z->x - ctx.gs.position.x;
+        const float dz = z->z - ctx.gs.position.z;
+        src.dist = ctx.gs.valid ? Dist2D(dx, dz) : 0.0f;
+        src.relAngle = ctx.gs.valid ? RelativeBearingRad(ctx.gs, ctx.cfg, dx, dz) : 0.0f;
+        ctx.sources.availableCargos.insert(rec.cargoId);
+        auto& vec = ctx.sources.all[rec.cargoId];
+        bool dup = false;
+        for (LocalSource& ex : vec) {
+            if (ex.isStaged && ex.zone == z) {
+                ex.stock = std::max(ex.stock, src.stock);
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) vec.push_back(src);
+        auto bit = ctx.sources.best.find(rec.cargoId);
+        if (bit == ctx.sources.best.end() ||
+            (!bit->second.isCraft && src.dist < bit->second.dist)) {
+            ctx.sources.best[rec.cargoId] = src;
+        }
+    }
+}
+
 void BuildSupplyAndRegionIndex(LogisticsBuildContext& ctx) {
     BuildVehicleIndices(ctx);
     ScanQuestFacilityUnlocks(ctx);
     ScanGatewaysFuelAndGarage(ctx);
     BuildActiveObjectiveIndex(ctx);
+    ctx.out.stagedCargo =
+        ReconcileStagedCargo(ctx.save, ctx.level, ctx.strings, ctx.siblings);
     ctx.sources = IndexLevelSources(ctx.level, ctx.gs, ctx.save, ctx.cfg, ctx.strings, true,
                                     ctx.haveRoadGrid ? ctx.routeCache : nullptr, &ctx.siblings,
                                     ctx.levelClearedMask);
+    AddStagedCargoSources(ctx);
     BuildRegionalMemo(ctx);
 }
 
@@ -935,6 +976,37 @@ RemoteCandidate FindRemoteSource(const LogisticsBuildContext& ctx, const std::st
     return best;
 }
 
+bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
+                         const std::string& cargoId, int quantity) {
+    if (!src.isStaged || src.zone == nullptr || quantity <= 0) return false;
+    const std::string locationId =
+        src.stagedLocationId.empty() ? src.zone->name : src.stagedLocationId;
+    if (!ReserveStagedCargo(ctx.out.stagedCargo, ctx.level.id, locationId, cargoId, quantity)) {
+        return false;
+    }
+    int avail = 0;
+    for (const StagedCargoRecord& rec : ctx.out.stagedCargo) {
+        if (rec.mapId == ctx.level.id && rec.locationId == locationId &&
+            rec.cargoId == cargoId) {
+            avail = rec.Available();
+            break;
+        }
+    }
+    if (auto it = ctx.sources.all.find(cargoId); it != ctx.sources.all.end()) {
+        for (LocalSource& ls : it->second) {
+            if (ls.isStaged && ls.zone != nullptr && ls.zone->name == src.zone->name) {
+                ls.stock = avail;
+            }
+        }
+    }
+    if (auto bit = ctx.sources.best.find(cargoId);
+        bit != ctx.sources.best.end() && bit->second.isStaged && bit->second.zone != nullptr &&
+        bit->second.zone->name == src.zone->name) {
+        bit->second.stock = avail;
+    }
+    return true;
+}
+
 const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std::string& cargoId,
                                     bool hasDrop, float dropX, float dropZ, int neededCount,
                                     const std::set<std::string>& preferredZones, bool useRoadHaul) {
@@ -945,7 +1017,13 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
     const auto ait = ctx.sources.all.find(cargoId);
     if (ait == ctx.sources.all.end() || ait->second.empty()) return nullptr;
     const auto& cands = ait->second;
-    if (cands.size() == 1) return &cands[0];
+    auto stagedInsufficient = [&](const LocalSource& src) {
+        return src.isStaged && neededCount > 0 && src.stock >= 0 && src.stock < neededCount;
+    };
+    if (cands.size() == 1) {
+        if (!cands[0].zone || stagedInsufficient(cands[0])) return nullptr;
+        return &cands[0];
+    }
 
     const LocalSource* bestSrc = nullptr;
     float bestCost = 1e30f;
@@ -957,7 +1035,7 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
         std::vector<size_t> order;
         order.reserve(cands.size());
         for (size_t i = 0; i < cands.size(); ++i) {
-            if (cands[i].zone) order.push_back(i);
+            if (cands[i].zone && !stagedInsufficient(cands[i])) order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const float da = Dist2D(dropX - cands[a].zone->x, dropZ - cands[a].zone->z) +
@@ -985,7 +1063,7 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
         float bestCost = 1e30f;
         for (size_t i = 0; i < cands.size(); ++i) {
             const LocalSource& src = cands[i];
-            if (!src.zone) continue;
+            if (!src.zone || stagedInsufficient(src)) continue;
             const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);
             const float haulEst = roadEst[i] >= 0.0f ? roadEst[i] : straight;
             float cost = src.dist + haulEst;
@@ -1003,7 +1081,7 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
         return bestSrc;
     }
     for (const LocalSource& src : cands) {
-        if (!src.zone) continue;
+        if (!src.zone || stagedInsufficient(src)) continue;
         float haulEst = 0.0f;
         if (hasDrop) {
             const float straight = Dist2D(dropX - src.zone->x, dropZ - src.zone->z);

@@ -67,6 +67,204 @@ float RelativeBearingRad(const GameState& gs, const Config& cfg, float dx, float
     return HeadingFrame::From(gs, cfg).BearingRad(dx, dz);
 }
 
+std::vector<StagedCargoRecord> ReconcileStagedCargo(
+    const SaveState& save, const LevelInfo& level, const StringTable& strings,
+    const std::vector<LevelInfo>& siblings) {
+    std::map<std::string, StagedCargoRecord> byKey;
+    auto resolveLevel = [&](const std::string& mapId) -> const LevelInfo* {
+        if (mapId.empty() || mapId == level.id) return &level;
+        for (const LevelInfo& sib : siblings) {
+            if (sib.id == mapId) return &sib;
+        }
+        return nullptr;
+    };
+    for (const StagedCargoEvidence& ev : save.stagedCargoEvidence) {
+        if (ev.cargoId.empty()) continue;
+        const std::string mapId = ev.mapId.empty() ? level.id : ev.mapId;
+        const LevelInfo* lv = resolveLevel(mapId);
+        const Zone* zone = lv ? lv->FindZone(ev.locationId) : nullptr;
+        bool locationResolved = (zone != nullptr);
+        if (!locationResolved && lv != nullptr && (ev.x != 0.0f || ev.z != 0.0f)) {
+            float bestDist = 120.0f;
+            const Zone* bestZone = nullptr;
+            for (const Zone& z : lv->zones) {
+                const float d = std::hypot(z.x - ev.x, z.z - ev.z);
+                if (d <= bestDist) {
+                    bestDist = d;
+                    bestZone = &z;
+                }
+            }
+            if (bestZone != nullptr) {
+                zone = bestZone;
+                locationResolved = true;
+            }
+        }
+        StagedCargoRecord rec;
+        rec.mapId = mapId;
+        rec.locationId = zone ? zone->name : ev.locationId;
+        rec.locationName = zone ? strings.ZoneName(*zone) : PrettifyName(ev.locationId);
+        rec.cargoId = ev.cargoId;
+        rec.cargoName = strings.CargoName(ev.cargoId);
+        rec.quantity = std::max(0, ev.quantity);
+        rec.x = zone ? zone->x : ev.x;
+        rec.z = zone ? zone->z : ev.z;
+        rec.reachable = locationResolved && ev.reachable;
+        rec.unloadReloadFeasible = ev.unloadReloadFeasible;
+        rec.recoverable = ev.recoverable;
+        rec.userConfirmed = ev.userConfirmed;
+        rec.uncertain = !ev.userConfirmed;
+        rec.stale = ev.cleared ||
+                    (ev.evidenceRevision != 0 && save.revision != 0 &&
+                     ev.evidenceRevision < save.revision) ||
+                    lv == nullptr || rec.locationId.empty();
+        rec.evidenceRevision = ev.evidenceRevision;
+        const std::string key = mapId + "|" + rec.locationId + "|" + rec.cargoId;
+        auto it = byKey.find(key);
+        if (it == byKey.end()) {
+            byKey.emplace(key, std::move(rec));
+            continue;
+        }
+        StagedCargoRecord& ex = it->second;
+        if (rec.userConfirmed && !ex.userConfirmed) {
+            ex = std::move(rec);
+            ex.reserved = 0;
+        } else if (rec.userConfirmed == ex.userConfirmed) {
+            if (rec.evidenceRevision > ex.evidenceRevision) {
+                ex = std::move(rec);
+                ex.reserved = 0;
+            } else if (rec.evidenceRevision == ex.evidenceRevision) {
+                ex.quantity = std::max(ex.quantity, rec.quantity);
+                ex.recoverable = ex.recoverable || rec.recoverable;
+                ex.reachable = ex.reachable || rec.reachable;
+                ex.unloadReloadFeasible =
+                    ex.unloadReloadFeasible || rec.unloadReloadFeasible;
+                ex.uncertain = ex.uncertain && rec.uncertain;
+                ex.stale = ex.stale || rec.stale;
+            }
+        }
+    }
+    // Observed loose world cargo near a known zone is surfaced as an uncertain staged match
+    // for confirmation. It never becomes usable stock automatically (a loose pallet is not
+    // assumed recoverable and has no established unload/reload method).
+    if (save.worldCargoPositionsValid) {
+        for (const auto& [cid, pts] : save.worldCargoPositions) {
+            if (cid.empty() || pts.empty()) continue;
+            std::map<std::string, int> countsByZone;
+            for (const Vec3& p : pts) {
+                const Zone* bestZone = nullptr;
+                float bestDist = 120.0f;
+                for (const Zone& z : level.zones) {
+                    const float d = std::hypot(z.x - p.x, z.z - p.z);
+                    if (d <= bestDist) {
+                        bestDist = d;
+                        bestZone = &z;
+                    }
+                }
+                if (bestZone != nullptr) ++countsByZone[bestZone->name];
+            }
+            const int trunksPerLoad = std::max(1, logistics_detail::LogTrunksPerLoadFor(cid));
+            for (const auto& [zoneName, rawCount] : countsByZone) {
+                const int units = rawCount / trunksPerLoad;
+                if (units <= 0) continue;
+                const std::string key = level.id + "|" + zoneName + "|" + cid;
+                if (byKey.find(key) != byKey.end()) continue;  // explicit evidence wins
+                const Zone* z = level.FindZone(zoneName);
+                StagedCargoRecord rec;
+                rec.mapId = level.id;
+                rec.locationId = zoneName;
+                rec.locationName = strings.ZoneName(*z);
+                rec.cargoId = cid;
+                rec.cargoName = strings.CargoName(cid);
+                rec.quantity = units;
+                rec.x = z->x;
+                rec.z = z->z;
+                rec.reachable = true;
+                rec.unloadReloadFeasible = false;
+                rec.recoverable = false;
+                rec.userConfirmed = false;
+                rec.uncertain = true;
+                rec.stale = false;
+                rec.evidenceRevision = save.revision;
+                byKey.emplace(key, std::move(rec));
+            }
+        }
+    }
+    std::vector<StagedCargoRecord> out;
+    out.reserve(byKey.size());
+    for (auto& [_, rec] : byKey) out.push_back(std::move(rec));
+    return out;
+}
+
+bool ReserveStagedCargo(std::vector<StagedCargoRecord>& records, const std::string& mapId,
+                        const std::string& locationId, const std::string& cargoId,
+                        int quantity) {
+    if (quantity <= 0) return false;
+    for (StagedCargoRecord& rec : records) {
+        if (rec.mapId != mapId || rec.locationId != locationId || rec.cargoId != cargoId) continue;
+        if (!rec.Usable()) return false;
+        if (rec.reserved + quantity > rec.quantity) return false;
+        rec.reserved += quantity;
+        return true;
+    }
+    return false;
+}
+
+void ReleaseStagedReservations(std::vector<StagedCargoRecord>& records) {
+    for (StagedCargoRecord& rec : records) rec.reserved = 0;
+}
+
+bool StageTargetActiveAtArrival(const LevelInfo* level, const SaveState& save,
+                                const std::string& questId, int stageIndex) {
+    if (questId.empty()) return false;
+    if (save.HasFinishedQuest(questId)) return false;
+    const ObjectiveState* activeObj = nullptr;
+    for (const ObjectiveState& obj : save.active) {
+        if (obj.finished) continue;
+        if (obj.id == questId ||
+            SaveState::EqualsIgnoreCaseAscii(obj.id, questId)) {
+            activeObj = &obj;
+            break;
+        }
+    }
+    if (activeObj != nullptr) {
+        if (stageIndex < 0) return true;
+        if (activeObj->stageIndex >= 0) return stageIndex <= activeObj->stageIndex;
+        if (level != nullptr) {
+            if (const Quest* q = level->FindQuest(questId)) {
+                const int cur = MatchStage(*q, activeObj->zones, activeObj);
+                if (cur >= 0) return stageIndex <= cur;
+            }
+        }
+        return stageIndex == 0;
+    }
+    if (stageIndex <= 0) {
+        if (level != nullptr) {
+            if (const Quest* q = level->FindQuest(questId)) {
+                return !logistics_detail::QuestBlocked(*q, save);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void RecheckRouteStopArrivalFlags(RouteStop& stop, const LevelInfo* level, const SaveState& save) {
+    for (RouteStopItem& it : stop.items) {
+        if (it.cargoId.empty()) continue;
+        if (it.isPreStage || it.isLocked || it.action == RouteItemAction::StageNearby) {
+            if (StageTargetActiveAtArrival(level, save, it.questId, it.stageIndex)) {
+                it.isPreStage = false;
+                it.isLocked = false;
+                it.action = RouteItemAction::Deliver;
+            } else {
+                it.action = RouteItemAction::StageNearby;
+            }
+        } else if (it.action != RouteItemAction::RetrieveAndPack) {
+            it.action = RouteItemAction::Deliver;
+        }
+    }
+}
+
 uint64_t ComputePartialClearedBlockerMask(const LevelInfo& level, const SaveState& save) {
     if (!level.roadGrid || !level.roadGrid->loaded()) return 0ULL;
     const auto& blockers = level.roadGrid->blockers();

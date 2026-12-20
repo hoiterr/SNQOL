@@ -158,6 +158,8 @@ struct LocalSource {
     std::string craftHint;
     std::vector<ZoneCargo> craftInputs;
     int craftOutCount = 1;
+    bool isStaged = false;
+    std::string stagedLocationId;
 };
 
 struct EffectiveLevelSources {
@@ -405,6 +407,10 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
                                     bool hasDrop, float dropX, float dropZ, int neededCount,
                                     const std::set<std::string>& preferredZones,
                                     bool useRoadHaul = false);
+// Reserve staged stock for a planned pickup once and debit the visible LocalSource stocks so
+// later suggestions/rows in the same build cannot claim the same units again.
+bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
+                         const std::string& cargoId, int quantity);
 std::vector<SpawnSpotEntry> CollectUnpickedSpawnSpots(const LogisticsBuildContext& ctx,
                                                       const QuestStage& st,
                                                       const std::string& cargoId,

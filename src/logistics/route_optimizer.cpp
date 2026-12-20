@@ -55,6 +55,7 @@ struct LegSpec {
     bool isGatewayPickup = false;
     bool isWorldCargoPickup = false;
     bool isPreloadedTrailerPickup = false;
+    bool isStagedPickup = false;
     std::string craftRecipeHint;
     std::string craftTargetZoneId;
     RouteStopKind dropKind = RouteStopKind::Dropoff;
@@ -514,7 +515,7 @@ bool TryEmitSplitFiniteWarehouseLegs(LogisticsBuildContext& ctx, const TrackedCa
             int nextAvail = 0;
             float bestScore = 1e30f;
             for (const LocalSource& cand : ait->second) {
-                if (!cand.zone || cand.isCraft) continue;
+                if (!cand.zone || cand.isCraft || cand.isStaged) continue;
                 if (cand.zone->name == dz->name) continue;
                 if (usedWh.count(cand.zone->name)) continue;
                 const std::string cKey = cand.zone->name + "|" + row.cargoId;
@@ -771,6 +772,7 @@ void EmitTrackedCargoLegs(LogisticsBuildContext& ctx, const Zone* fallbackDrop,
                     continue;
                 }
                 leg.hasPickup = true;
+                leg.isStagedPickup = row.sourceIsStaged;
                 leg.pickupCount = tripPick;
                 leg.item.baselineCarried = covered;
                 leg.pickupZoneId = pz->name;
@@ -1064,6 +1066,7 @@ void EmitCrossMapReturnLegs(const LogisticsBuildContext& ctx,
         leg.hasPickup = true;
         leg.isWorldCargoPickup = row.sourceIsWorldCargo;
         leg.isPreloadedTrailerPickup = row.sourceIsPreloadedTrailer;
+        leg.isStagedPickup = row.sourceIsStaged;
         leg.pickupCount = take;
         leg.pickupZoneId = row.sourceIsWorldCargo ? row.sourceZoneId : pz->name;
         leg.pickupZoneName =
@@ -1162,6 +1165,11 @@ void EmitBundledSuggestionLegs(const LogisticsBuildContext& ctx,
         leg.item.questTitle = ts.questTitle;
         leg.item.isTracked = false;
         leg.item.note = ts.actionHint;
+        leg.item.isPreStage = ts.isPreStage;
+        leg.item.isLocked = ts.isLocked;
+        leg.item.action = (ts.isPreStage || ts.isLocked) ? RouteItemAction::StageNearby
+                                                         : RouteItemAction::Deliver;
+        leg.isStagedPickup = ts.isStagedRetrieval;
         leg.pickupCount = ts.countNeeded;
         if (!ts.cargoId.empty() && ts.countNeeded > 0) {
             int& availCarried = remainingCarried[ts.cargoId];
@@ -1321,6 +1329,7 @@ void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& le
     leg.hasPickup = bestAuto->hasPickup;
     leg.isWorldCargoPickup = bestAuto->isWorldCargoPickup;
     leg.isPreloadedTrailerPickup = bestAuto->isPreloadedTrailerPickup;
+    leg.isStagedPickup = bestAuto->isStagedRetrieval;
     leg.dropKind = (bestAuto->badge == TripBadgeKind::Accept)
                        ? RouteStopKind::Accept
                        : ((!bestAuto->cargoId.empty() || bestAuto->isVehicleRecovery)
@@ -1343,6 +1352,11 @@ void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& le
     leg.item.questTitle = bestAuto->questTitle;
     leg.item.isTracked = false;
     leg.item.note = bestAuto->actionHint;
+    leg.item.isPreStage = bestAuto->isPreStage;
+    leg.item.isLocked = bestAuto->isLocked;
+    leg.item.action = (bestAuto->isPreStage || bestAuto->isLocked)
+                          ? RouteItemAction::StageNearby
+                          : RouteItemAction::Deliver;
     leg.pickupCount = bestAuto->countNeeded;
     if (leg.dropKind != RouteStopKind::Accept && !bestAuto->giverZoneId.empty() &&
         bestAuto->giverZoneId != bestAuto->dropoffZoneId &&
@@ -1409,6 +1423,12 @@ void CoalesceLegsIntoRawStops(const LogisticsBuildContext& ctx, const std::vecto
             pkIdx = findOrCreateStop(RouteStopKind::Pickup, leg.pickupZoneId, leg.pickupZoneName,
                                      leg.pickupX, leg.pickupZ);
             RouteStopItem pickupItem = leg.item;
+            if (leg.isStagedPickup) {
+                pickupItem.action = RouteItemAction::RetrieveAndPack;
+                pickupItem.isPreStage = false;
+                pickupItem.isLocked = false;
+                if (pickupItem.note.empty()) pickupItem.note = "Retrieve & pack";
+            }
             if (leg.pickupCount > 0 && leg.pickupCount < pickupItem.count) {
                 const int perUnit = pickupItem.count > 0 ? pickupItem.slots / pickupItem.count : 0;
                 pickupItem.count = leg.pickupCount;
@@ -1831,6 +1851,16 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
     st.isPreloadedTrailer = rs.isPreloadedTrailer;
     st.craftRecipeHint = rs.craftRecipeHint;
     st.items = rs.items;
+    // Recheck unlock/stage flags against the live save at arrival. A staged item never gets
+    // credited as a delivery until its target stage is actually active/unlocked.
+    RecheckRouteStopArrivalFlags(st, &ctx.level, ctx.save);
+    bool allStageNearby = !st.items.empty();
+    bool allRetrieve = !st.items.empty();
+    for (const RouteStopItem& it : st.items) {
+        if (it.cargoId.empty()) continue;
+        allStageNearby = allStageNearby && it.action == RouteItemAction::StageNearby;
+        allRetrieve = allRetrieve && it.action == RouteItemAction::RetrieveAndPack;
+    }
 
     if (rs.kind == RouteStopKind::Visit && !rs.isGateway) {
         if (const Zone* vz = ctx.level.FindZone(rs.zoneId)) {
@@ -1850,9 +1880,11 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
                           : (rs.isPreloadedTrailer
                                  ? (rs.completed ? "LOADED" : "TRAILER")
                                  : (rs.isCraft ? (rs.completed ? "CRAFTED" : "CRAFT")
-                                               : (rs.completed ? "LOADED" : "PICK UP"))));
+                                               : (allRetrieve ? "RETRIEVE & PACK"
+                                                              : (rs.completed ? "LOADED"
+                                                                             : "PICK UP")))));
     } else if (rs.kind == RouteStopKind::Dropoff) {
-        verb = st.isGateway ? "GATEWAY" : "DROP OFF";
+        verb = st.isGateway ? "GATEWAY" : (allStageNearby ? "STAGE NEARBY" : "DROP OFF");
     } else if (rs.kind == RouteStopKind::Accept) {
         verb = "ACCEPT";
     }
@@ -1927,7 +1959,10 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
                 st.reason = primaryItem->note + " · " + why;
             } else {
                 st.reason =
-                    (rs.kind == RouteStopKind::Pickup ? "load for " : "deliver for ") + why;
+                    (rs.kind == RouteStopKind::Pickup
+                         ? (allRetrieve ? "retrieve & pack for " : "load for ")
+                         : (allStageNearby ? "stage nearby for " : "deliver for ")) +
+                    why;
             }
         }
     }
@@ -1941,18 +1976,24 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
             int slots = 0;
             bool hasLogs = false;
             bool hasTracked = false;
+            RouteItemAction action = RouteItemAction::Deliver;
             std::vector<std::string> quests;
         };
         std::unordered_map<std::string, MergedCargo> mc;
         std::vector<std::string> order;
-        for (const RouteStopItem& it : rs.items) {
+        for (const RouteStopItem& it : st.items) {
             if (!it.cargoId.empty() && it.count <= 0) continue;
-            const std::string key = it.cargoId.empty() ? it.note : it.cargoId;
+            const std::string key =
+                it.cargoId.empty()
+                    ? it.note
+                    : (it.cargoId + "|" +
+                       std::to_string(static_cast<int>(it.action)));
             auto mit = mc.find(key);
             if (mit == mc.end()) {
                 order.push_back(key);
                 mit = mc.emplace(key, MergedCargo{}).first;
                 mit->second.name = it.cargoName.empty() ? it.note : it.cargoName;
+                mit->second.action = it.action;
             }
             mit->second.count += it.count;
             mit->second.slots += it.slots;
@@ -1971,6 +2012,10 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
             if (m.count > 0) det += " x" + std::to_string(m.count);
             if (m.hasLogs) det += " [LOG]";
             else if (m.slots > 0) det += " [" + std::to_string(m.slots) + "s]";
+            if (m.action != RouteItemAction::Deliver) {
+                det += " · ";
+                det += RouteItemActionLabel(m.action);
+            }
             if (rs.kind == RouteStopKind::Dropoff && !m.quests.empty()) {
                 det += " -> " + m.quests[0];
                 if (m.quests.size() > 1) {
@@ -2314,6 +2359,10 @@ bool IsLockedStopDeliveredInSave(
     bool hasKnownItem = false;
     for (const RouteStopItem& it : st.items) {
         if (it.questId.empty()) return false;
+        if (st.kind == RouteStopKind::Dropoff &&
+            it.action == RouteItemAction::StageNearby) {
+            return false;  // staging is never credited as a delivery
+        }
         if (save.HasFinishedQuest(it.questId)) {
             hasKnownItem = true;
             continue;
@@ -2664,10 +2713,13 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                     } else if (match->count < need) {
                         match->count = need;
                         match->slots = bulkSlots[key];
-                        for (const RouteStopItem& bi : bs.items) {
+                            for (const RouteStopItem& bi : bs.items) {
                             if (bi.cargoId == key.first && bi.questId == key.second) {
                                 match->stageIndex = bi.stageIndex;
                                 match->note = bi.note;
+                                match->isPreStage = bi.isPreStage;
+                                match->isLocked = bi.isLocked;
+                                match->action = bi.action;
                                 break;
                             }
                         }
@@ -2770,6 +2822,24 @@ void ApplyLockedPlan(MapLogistics& logi, const LockedPlan& locked, const SaveSta
 
     logi.route = locked.route;
     logi.route.locked = true;
+    for (RouteStop& st : logi.route.stops) {
+        RecheckRouteStopArrivalFlags(st, level, save);
+        if (st.kind == RouteStopKind::Dropoff && !st.items.empty()) {
+            bool allStage = true;
+            for (const RouteStopItem& it : st.items) {
+                if (it.cargoId.empty()) continue;
+                if (it.action != RouteItemAction::StageNearby) {
+                    allStage = false;
+                    break;
+                }
+            }
+            if (allStage) {
+                if (st.headline.rfind("DROP OFF @ ", 0) == 0) {
+                    st.headline = "STAGE NEARBY @ " + st.headline.substr(11);
+                }
+            }
+        }
+    }
     logi.route.capacityShrankWhileLocked = false;
     logi.route.capacityNotice.clear();
     logi.loadPlan = locked.loadPlan;

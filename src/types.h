@@ -705,6 +705,25 @@ struct HudEmptyReadDebouncer {
     void Reset() { *this = HudEmptyReadDebouncer{}; }
 };
 
+// Evidence for cargo physically left at a map location (staged) for a future/locked job.
+// Observed entries are treated as uncertain until the user confirms the match; loose pallets
+// are not considered recoverable unless a feasible unload/reload method was established.
+struct StagedCargoEvidence {
+    std::string mapId;
+    std::string locationId;  // zone id (or synthetic spot id) where cargo was staged
+    std::string cargoId;
+    int quantity = 0;
+    float x = 0.0f;
+    float z = 0.0f;
+    bool observed = true;
+    bool userConfirmed = false;
+    bool recoverable = false;
+    bool reachable = false;
+    bool unloadReloadFeasible = false;
+    bool cleared = false;
+    uint64_t evidenceRevision = 0;
+};
+
 struct SlowSaveData {
     std::unordered_map<std::string, std::unordered_map<std::string, int>> cargoStock;
     std::unordered_map<std::string, std::set<std::string>> discoveredWatchpoints;
@@ -756,6 +775,7 @@ struct SaveState {
     std::unordered_map<std::string, std::unordered_map<std::string, int>> cargoStock;
     std::unordered_map<std::string, std::set<std::string>> discoveredWatchpoints;
     std::unordered_map<std::string, std::set<std::string>> collectedUpgrades;
+    std::vector<StagedCargoEvidence> stagedCargoEvidence;
     std::shared_ptr<const SlowSaveData> slowData;
     uint64_t slowDataHash = 0;
     bool slowDataHashValid = false;

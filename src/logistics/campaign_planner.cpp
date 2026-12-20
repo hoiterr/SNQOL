@@ -1252,8 +1252,10 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         if (els == nullptr) continue;
         for (const auto& [cid, vec] : els->all) {
             for (const LocalSource& src : vec) {
-                if (src.isCraft || src.zone == nullptr || src.stock == 0) continue;
-            const std::string key = lv->id + "|" + src.zone->name;
+                if (src.isCraft || src.isStaged || src.zone == nullptr || src.stock == 0) {
+                    continue;
+                }
+                const std::string key = lv->id + "|" + src.zone->name;
                 auto it = hubIndexByMapZone.find(key);
                 size_t hi = 0;
                 if (it == hubIndexByMapZone.end()) {
@@ -2409,6 +2411,11 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
     lp.trailerDist = camp.trailerDist;
 
     for (const HorizonTripItem& it : trip->load) {
+        const bool unlockedAtArrival =
+            (it.preStage || it.locked) &&
+            StageTargetActiveAtArrival(&ctx.level, ctx.save, it.questId, it.stageIndex);
+        const bool effPreStage = it.preStage && !unlockedAtArrival;
+        const bool effLocked = it.locked && !unlockedAtArrival;
         LoadPlanItem* item = nullptr;
         for (LoadPlanItem& li : lp.items) {
             if (li.cargoId == it.cargoId) {
@@ -2426,13 +2433,16 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
             item = &lp.items.back();
         }
         item->take += it.count;
-        item->forLater = item->forLater || it.preStage || it.locked;
+        item->forLater = item->forLater || effPreStage || effLocked;
 
         LoadPlanAllocation* alloc = nullptr;
         for (LoadPlanAllocation& cur : item->allocations) {
             if (cur.questId == it.questId && cur.dropoffZoneId == it.dropoffZoneId &&
                 cur.dropoffZoneName == it.dropoffZoneName &&
-                cur.isPreStage == it.preStage && cur.isLocked == it.locked) {
+                cur.isPreStage == effPreStage && cur.isLocked == effLocked &&
+                cur.action == ((effPreStage || effLocked)
+                                   ? RouteItemAction::StageNearby
+                                   : RouteItemAction::Deliver)) {
                 alloc = &cur;
                 break;
             }
@@ -2443,14 +2453,22 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
             a.questTitle = it.questTitle;
             a.dropoffZoneId = it.dropoffZoneId;
             a.dropoffZoneName = it.dropoffZoneName;
-            a.stageLabel = it.locked ? "Locked"
-                                     : (it.phase == HorizonNeedPhase::Now
-                                            ? (it.tracked ? "Tracked" : "Open")
-                                            : ("Stg " + std::to_string(it.stageIndex + 1)));
-            a.tripKey = it.questId + "\n" + it.cargoId;
             a.isTracked = it.tracked;
-            a.isPreStage = it.preStage;
-            a.isLocked = it.locked;
+            a.isPreStage = effPreStage;
+            a.isLocked = effLocked;
+            a.action = (effPreStage || effLocked) ? RouteItemAction::StageNearby
+                                                  : RouteItemAction::Deliver;
+            if (a.action == RouteItemAction::StageNearby) {
+                a.stageLabel = std::string("Stage nearby · ") +
+                               (effLocked ? "Locked"
+                                          : ("Stg " + std::to_string(it.stageIndex + 1)));
+            } else {
+                a.stageLabel = std::string("Deliver · ") +
+                               (it.phase == HorizonNeedPhase::Now
+                                    ? (it.tracked ? "Tracked" : "Open")
+                                    : ("Stg " + std::to_string(it.stageIndex + 1)));
+            }
+            a.tripKey = it.questId + "\n" + it.cargoId;
             a.selected = false;
             item->allocations.push_back(std::move(a));
             alloc = &item->allocations.back();
@@ -2561,7 +2579,7 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         }
         return false;
     };
-    auto toStopItems = [](const std::vector<HorizonTripItem>& src) {
+    auto toStopItems = [&](const std::vector<HorizonTripItem>& src) {
         std::vector<RouteStopItem> out;
         out.reserve(src.size());
         for (const HorizonTripItem& hi : src) {
@@ -2574,8 +2592,16 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
             it.questId = hi.questId;
             it.questTitle = hi.questTitle;
             it.isTracked = hi.tracked;
-            it.note = hi.stageIndex >= 0 ? ("stage " + std::to_string(hi.stageIndex)) : std::string();
             it.stageIndex = hi.stageIndex;
+            const bool unlockedAtArrival =
+                (hi.preStage || hi.locked) &&
+                StageTargetActiveAtArrival(&ctx.level, ctx.save, hi.questId, hi.stageIndex);
+            it.isPreStage = hi.preStage && !unlockedAtArrival;
+            it.isLocked = hi.locked && !unlockedAtArrival;
+            it.action = (it.isPreStage || it.isLocked) ? RouteItemAction::StageNearby
+                                                       : RouteItemAction::Deliver;
+            it.note = (hi.isCraftInput && !hi.note.empty()) ? hi.note
+                                                            : RouteItemActionLabel(it.action);
             out.push_back(std::move(it));
         }
         return out;
@@ -2605,22 +2631,35 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         rs.deltaSlots = deltaSlots;
         rs.items = items;
         rs.reason = reason;
+        bool allStageNearby = !rs.items.empty();
+        bool allRetrieve = !rs.items.empty();
+        bool anyDeliver = false;
         std::string detail;
         for (size_t k = 0; k < rs.items.size(); ++k) {
             if (k) detail += " + ";
             detail += rs.items[k].cargoName + " x" + std::to_string(rs.items[k].count);
             if (rs.items[k].hasLogs) detail += " [log]";
             else detail += " [" + std::to_string(rs.items[k].slots) + "s]";
+            if (rs.items[k].action != RouteItemAction::Deliver) {
+                detail += " · ";
+                detail += RouteItemActionLabel(rs.items[k].action);
+            }
+            allStageNearby = allStageNearby && rs.items[k].action == RouteItemAction::StageNearby;
+            allRetrieve = allRetrieve && rs.items[k].action == RouteItemAction::RetrieveAndPack;
+            anyDeliver = anyDeliver || rs.items[k].action == RouteItemAction::Deliver;
         }
+        (void)anyDeliver;
         if (!detail.empty()) rs.detail = detail;
         if (kind == RouteStopKind::Pickup) {
-            rs.headline = "PICK UP @ " + zoneName;
+            rs.headline = std::string(allRetrieve ? "RETRIEVE & PACK @ " : "PICK UP @ ") + zoneName;
         } else if (kind == RouteStopKind::Accept) {
             rs.headline = "ACCEPT @ " + zoneName;
         } else if (kind == RouteStopKind::Visit) {
             rs.headline = std::string(isGateway ? "GATEWAY @ " : "VISIT @ ") + zoneName;
         } else if (isCraft) {
             rs.headline = "CRAFT @ " + zoneName;
+        } else if (allStageNearby) {
+            rs.headline = "STAGE NEARBY @ " + zoneName;
         } else {
             rs.headline = "DROP @ " + zoneName;
         }
