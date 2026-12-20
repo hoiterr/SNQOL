@@ -2327,6 +2327,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 patternBest.lowerBound = lowerBound;
                 constexpr size_t kMaxPatterns = 256;
                 constexpr int kStateBudget = 4096;
+                int exactMinTrips = std::numeric_limits<int>::max();
                 for (size_t hi = 0; hi < hubs.size(); ++hi) {
                     const HubInfo& hub = hubs[hi];
                     if (overrideExists &&
@@ -2582,6 +2583,12 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         if (r > 0) buildOk = false;
                     }
                     if (!buildOk || trips.empty()) continue;
+                    // A complete pattern enumeration plus a non-truncated BFS level sweep
+                    // proves the minimum trip count even when the simple lower bound is loose.
+                    if (!patternCapHit && !budgetHit) {
+                        exactMinTrips =
+                            std::min(exactMinTrips, static_cast<int>(trips.size()));
+                    }
                     const size_t tripCount = trips.size();
                     bool better = !patternBest.valid || tripCount < patternBest.trips.size();
                     if (!better && patternBest.valid && tripCount == patternBest.trips.size()) {
@@ -2604,7 +2611,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 }
                 if (patternBest.valid) {
                     patternBest.proven =
-                        static_cast<int>(patternBest.trips.size()) <= patternBest.lowerBound;
+                        static_cast<int>(patternBest.trips.size()) <= patternBest.lowerBound ||
+                        (exactMinTrips != std::numeric_limits<int>::max() &&
+                         static_cast<int>(patternBest.trips.size()) <= exactMinTrips);
                 }
             }
             patternBest.searchMs =

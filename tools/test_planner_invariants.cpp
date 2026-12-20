@@ -6,9 +6,12 @@
 #include "types.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -272,6 +275,37 @@ ReplayResult ReplayRoute(const MapLogistics& o) {
     }
     for (const auto& [cid, qty] : carried) {
         if (qty != 0) r.unbalanced = true;
+    }
+    return r;
+}
+
+ReplayResult ReplayCampaign(const MapLogistics& o) {
+    ReplayResult r;
+    for (const HorizonTrip& t : o.campaign.trips) {
+        std::map<std::string, int> carried;
+        int occupied = 0;
+        for (const HorizonTripStop& st : t.stops) {
+            for (const HorizonTripItem& it : st.items) {
+                if (it.cargoId.empty() || it.count <= 0) continue;
+                const int slots = std::max(0, it.slots);
+                if (st.kind == RouteStopKind::Pickup) {
+                    occupied += slots;
+                    carried[it.cargoId] += it.count;
+                    r.picked[it.cargoId] += it.count;
+                } else if (st.kind == RouteStopKind::Dropoff) {
+                    occupied -= slots;
+                    carried[it.cargoId] -= it.count;
+                    r.dropped[it.cargoId] += it.count;
+                    if (carried[it.cargoId] < 0) r.negative = true;
+                }
+            }
+            if (occupied < 0) r.negative = true;
+            r.peak = std::max(r.peak, occupied);
+        }
+        for (const auto& [cid, qty] : carried) {
+            (void)cid;
+            if (qty != 0) r.unbalanced = true;
+        }
     }
     return r;
 }
@@ -1867,6 +1901,8 @@ void TestConstraints(StringTable& st) {
         }
         Check(qbPlanned == 2, name,
               "selected quest not planned, qb=" + std::to_string(qbPlanned));
+        Check(qaPlanned == 0, name,
+              "unselected quest consumed scarce stock, qa=" + std::to_string(qaPlanned));
         Check(PickupCountFor(o, "SEL_HUB", "CargoWoodenPlanks") == 2, name,
               "total pickup exceeds stock");
         Check(!o.campaign.coverageComplete, name,
@@ -1999,6 +2035,459 @@ void TestConstraints(StringTable& st) {
     }
 }
 
+struct OracleRng {
+    uint64_t state = 0;
+    explicit OracleRng(uint64_t seed) : state(seed) {}
+    uint32_t Next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return static_cast<uint32_t>(state);
+    }
+    int Range(int lo, int hi) {
+        return lo + static_cast<int>(Next() % static_cast<uint32_t>(hi - lo + 1));
+    }
+};
+
+int OracleMinTrips(const std::vector<int>& demand, const std::vector<int>& slots, int cap) {
+    std::map<std::vector<int>, int> memo;
+    std::function<int(const std::vector<int>&)> solve = [&](const std::vector<int>& rem) -> int {
+        bool allZero = true;
+        for (int v : rem) {
+            if (v > 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero) return 0;
+        if (const auto it = memo.find(rem); it != memo.end()) return it->second;
+        int first = 0;
+        while (first < static_cast<int>(rem.size()) && rem[static_cast<size_t>(first)] <= 0) {
+            ++first;
+        }
+        int best = 1000000;
+        const int m = static_cast<int>(rem.size());
+        std::vector<int> take(static_cast<size_t>(m), 0);
+        std::function<void(int, int)> gen = [&](int idx, int left) {
+            if (idx == m) {
+                if (take[static_cast<size_t>(first)] <= 0) return;
+                std::vector<int> next = rem;
+                for (int i = 0; i < m; ++i) next[static_cast<size_t>(i)] -= take[static_cast<size_t>(i)];
+                best = std::min(best, 1 + solve(next));
+                return;
+            }
+            int minTake = (idx == first) ? 1 : 0;
+            int maxTake = std::min(rem[static_cast<size_t>(idx)], left / slots[static_cast<size_t>(idx)]);
+            for (int k = minTake; k <= maxTake; ++k) {
+                take[static_cast<size_t>(idx)] = k;
+                gen(idx + 1, left - k * slots[static_cast<size_t>(idx)]);
+            }
+            take[static_cast<size_t>(idx)] = 0;
+        };
+        gen(0, cap);
+        memo.emplace(rem, best);
+        return best;
+    };
+    return solve(demand);
+}
+
+void TestRandomizedOracle(StringTable& st) {
+    // Captured seed corpus: deterministic xorshift stream over small synthetic Haul
+    // problems (2-4 cargo types, capacity 1..8, finite/unlimited stock, 2-3 drop
+    // destinations, chained prerequisite quests and multi-stage quests).
+    const uint64_t kOracleSeed = 0x51A7C0DEULL;
+    struct CargoDef {
+        const char* id;
+    };
+    const CargoDef pool[] = {
+        {"CargoWoodenPlanks"}, {"CargoConcreteBlocks"}, {"CargoMetalPlanks"},
+        {"CargoConcreteSlab"}, {"CargoTransformer"},
+    };
+    OracleRng rng(kOracleSeed);
+    const int kCases = 24;
+    for (int ci = 0; ci < kCases; ++ci) {
+        const std::string name = "oracle.randomized_small_problems";
+        const std::string tag = "case=" + std::to_string(ci) + " seed=" + std::to_string(kOracleSeed);
+        const int cap = rng.Range(1, 8);
+        std::vector<std::string> avail;
+        for (const CargoDef& cd : pool) {
+            const int slots = std::max(1, st.CargoSlots(cd.id));
+            if (slots <= cap) avail.emplace_back(cd.id);
+        }
+        // cap 1 still has two 1-slot cargo choices in the pool; all capacities have >=2.
+        for (int i = static_cast<int>(avail.size()) - 1; i > 0; --i) {
+            std::swap(avail[static_cast<size_t>(i)],
+                      avail[static_cast<size_t>(rng.Range(0, i))]);
+        }
+        const int nTypes = std::min<int>(static_cast<int>(avail.size()), rng.Range(2, 4));
+        avail.resize(static_cast<size_t>(nTypes));
+        std::vector<int> slots;
+        for (const std::string& cid : avail) {
+            slots.push_back(std::max(1, st.CargoSlots(cid)));
+        }
+        const int numDrops = rng.Range(2, 3);
+        const int numQuests = rng.Range(2, 3);
+        const int numDeliveries = rng.Range(std::max(nTypes, 4), std::min(6, nTypes + 3));
+        std::vector<int> stagesPerQuest(static_cast<size_t>(numQuests), 1);
+        int totalStages = numQuests;
+        for (int q = 0; q < numQuests && totalStages < numDeliveries; ++q) {
+            if (rng.Range(0, 1) == 1 || q == 0) {
+                ++stagesPerQuest[static_cast<size_t>(q)];
+                ++totalStages;
+            }
+        }
+        while (totalStages < numDeliveries && totalStages < numQuests * 2) {
+            for (int q = 0; q < numQuests && totalStages < numDeliveries; ++q) {
+                if (stagesPerQuest[static_cast<size_t>(q)] < 2) {
+                    ++stagesPerQuest[static_cast<size_t>(q)];
+                    ++totalStages;
+                }
+            }
+        }
+
+        struct OracleDelivery {
+            int cargoIdx = 0;
+            int count = 1;
+            int dropIdx = 0;
+            int questIdx = 0;
+            int stageIdx = 0;
+        };
+        std::vector<OracleDelivery> deliveries;
+        std::vector<std::pair<int, int>> stageSlots;
+        for (int q = 0; q < numQuests; ++q) {
+            for (int s = 0; s < stagesPerQuest[static_cast<size_t>(q)]; ++s) {
+                stageSlots.emplace_back(q, s);
+            }
+        }
+        for (int i = 0; i < numDeliveries; ++i) {
+            OracleDelivery d;
+            d.cargoIdx = (i < nTypes) ? i : rng.Range(0, nTypes - 1);
+            d.count = 1;
+            if (numDeliveries <= 4 && i == 0 && rng.Range(0, 1) == 1) d.count = 2;
+            d.dropIdx = (i < numDrops) ? i : rng.Range(0, numDrops - 1);
+            const auto [q, s] = stageSlots[static_cast<size_t>(i % totalStages)];
+            d.questIdx = q;
+            d.stageIdx = s;
+            deliveries.push_back(d);
+        }
+        std::vector<int> demand(static_cast<size_t>(nTypes), 0);
+        for (const OracleDelivery& d : deliveries) {
+            demand[static_cast<size_t>(d.cargoIdx)] += d.count;
+        }
+        const int oracleMin = OracleMinTrips(demand, slots, cap);
+        const bool finite = rng.Range(0, 1) == 1;
+
+        LevelInfo lvl;
+        lvl.id = "level_oracle_" + std::to_string(ci);
+        lvl.loaded = true;
+        std::vector<ZoneCargo> hubLoads;
+        for (int t = 0; t < nTypes; ++t) {
+            hubLoads.push_back({avail[static_cast<size_t>(t)],
+                                finite ? demand[static_cast<size_t>(t)] : -1});
+        }
+        lvl.zones.push_back(MkZone("O_HUB", "Oracle Hub", 0.0f, 0.0f, {"pickup"}, hubLoads));
+        for (int d = 0; d < numDrops; ++d) {
+            lvl.zones.push_back(MkZone("O_DROP_" + std::to_string(d),
+                                       "Oracle Drop " + std::to_string(d),
+                                       140.0f + 45.0f * d, 90.0f + 20.0f * d, {"dropoff"}));
+        }
+        for (size_t i = 0; i < lvl.zones.size(); ++i) {
+            lvl.zoneIndex[lvl.zones[i].name] = i;
+        }
+        std::vector<Quest> quests(static_cast<size_t>(numQuests));
+        for (int q = 0; q < numQuests; ++q) {
+            Quest& quest = quests[static_cast<size_t>(q)];
+            quest.id = "O_Q_" + std::to_string(q);
+            quest.name = "Oracle Quest " + std::to_string(q);
+            quest.kind = "task";
+            if (q > 0) quest.blockers.push_back("O_Q_" + std::to_string(q - 1));
+            quest.stages.resize(static_cast<size_t>(stagesPerQuest[static_cast<size_t>(q)]));
+        }
+        for (const OracleDelivery& d : deliveries) {
+            QuestStage& stage = quests[static_cast<size_t>(d.questIdx)]
+                                    .stages[static_cast<size_t>(d.stageIdx)];
+            const int dropIdx = d.dropIdx % numDrops;
+            stage.deliveries.push_back(
+                {lvl.id, "O_DROP_" + std::to_string(dropIdx),
+                 avail[static_cast<size_t>(d.cargoIdx)], d.count});
+        }
+        lvl.quests = quests;
+        for (int q = 0; q < numQuests; ++q) {
+            lvl.questIndex[lvl.quests[static_cast<size_t>(q)].id] = q;
+        }
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 8000 + static_cast<uint64_t>(ci);
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = cap;
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 2;
+        cfg.routeSlotBudget = cap;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 2;
+        plan.slotBudget = cap;
+        plan.autoBundle = (rng.Range(0, 1) != 0);
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+
+        std::string summary = tag + " cap=" + std::to_string(cap) +
+                              " types=" + std::to_string(nTypes) +
+                              " drops=" + std::to_string(numDrops) +
+                              " quests=" + std::to_string(numQuests) +
+                              " deliveries=" + std::to_string(numDeliveries) +
+                              " finite=" + std::to_string(finite ? 1 : 0) +
+                              " oracle=" + std::to_string(oracleMin) +
+                              " actual=" + std::to_string(o.campaign.trips.size());
+        Check(o.campaign.valid, name, "campaign invalid " + summary);
+        Check(static_cast<int>(o.campaign.trips.size()) == oracleMin, name, summary);
+        Check(o.campaign.coverageComplete, name, "coverage incomplete " + summary);
+        Check(!o.campaign.truncated, name, "unexpected truncation " + summary);
+        Check(!o.campaign.searchBudgetHit, name, "unexpected search budget hit " + summary);
+        Check(o.campaign.unservedCargoUnits == 0, name,
+              "unserved=" + std::to_string(o.campaign.unservedCargoUnits) + " " + summary);
+        Check(o.campaign.objectiveLowerBoundTrips <= oracleMin, name,
+              "lowerBound=" + std::to_string(o.campaign.objectiveLowerBoundTrips) + " " + summary);
+        Check(o.campaign.provenOptimal, name, "solver did not prove optimum " + summary);
+        const ReplayResult rr = ReplayCampaign(o);
+        Check(rr.peak <= cap && !rr.negative && !rr.unbalanced, name,
+              "campaign replay peak=" + std::to_string(rr.peak) +
+                  " neg=" + std::to_string(rr.negative ? 1 : 0) +
+                  " unbal=" + std::to_string(rr.unbalanced ? 1 : 0) + " " + summary);
+        auto replayCount = [](const std::map<std::string, int>& m, const std::string& key) {
+            const auto it = m.find(key);
+            return it == m.end() ? 0 : it->second;
+        };
+        for (int t = 0; t < nTypes; ++t) {
+            Check(replayCount(rr.picked, avail[static_cast<size_t>(t)]) ==
+                          demand[static_cast<size_t>(t)] &&
+                      replayCount(rr.dropped, avail[static_cast<size_t>(t)]) ==
+                          demand[static_cast<size_t>(t)],
+                  name, "cargo replay mismatch for " + avail[static_cast<size_t>(t)] + " " +
+                            summary);
+        }
+        for (const HorizonTrip& trip : o.campaign.trips) {
+            Check(trip.loadSlots <= cap, name,
+                  "trip loadSlots=" + std::to_string(trip.loadSlots) + " " + summary);
+        }
+    }
+}
+
+void TestScaleAndDeterminism(StringTable& st) {
+    // 24 cargo groups, 5 hubs, 240 units at capacity 2 -> 120 trips. Must complete
+    // deterministically without pattern-search truncation or silent cargo loss.
+    {
+        const std::string name = "stress.100plus_trips_20plus_groups_many_hubs";
+        LevelInfo lvl;
+        lvl.id = "level_invariant_stress";
+        lvl.loaded = true;
+        for (int h = 0; h < 5; ++h) {
+            lvl.zones.push_back(MkZone(
+                "ST_HUB_" + std::to_string(h), "Stress Hub " + std::to_string(h),
+                20.0f * h, 15.0f * h, {"pickup"}, {{"CargoWoodenPlanks", 60}}));
+        }
+        for (int d = 0; d < 4; ++d) {
+            lvl.zones.push_back(MkZone(
+                "ST_DROP_" + std::to_string(d), "Stress Drop " + std::to_string(d),
+                300.0f + 40.0f * d, 180.0f + 15.0f * d, {"dropoff"}));
+        }
+        for (size_t i = 0; i < lvl.zones.size(); ++i) lvl.zoneIndex[lvl.zones[i].name] = i;
+        for (int q = 0; q < 24; ++q) {
+            Quest quest;
+            quest.id = "ST_Q_" + std::to_string(q);
+            quest.name = "Stress Quest " + std::to_string(q);
+            quest.kind = "task";
+            QuestStage stage;
+            stage.deliveries.push_back({lvl.id, "ST_DROP_" + std::to_string(q % 4),
+                                        "CargoWoodenPlanks", 10});
+            quest.stages = {stage};
+            lvl.quests.push_back(quest);
+            lvl.questIndex[quest.id] = q;
+        }
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 9000;
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = 2;
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 2;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 2;
+        auto fingerprint = [](const MapLogistics& o) {
+            std::string fp;
+            for (const HorizonTrip& t : o.campaign.trips) {
+                fp += t.hubZoneId;
+                fp += "|";
+                fp += std::to_string(t.loadSlots);
+                fp += "|";
+                fp += std::to_string(t.loadUnits);
+                fp += "|";
+                fp += std::to_string(t.stops.size());
+                fp += "|";
+                fp += std::to_string(static_cast<int>(std::lround(t.estimatedMeters)));
+                for (const HorizonTripItem& it : t.load) {
+                    fp += "|";
+                    fp += it.questId;
+                    fp += ":";
+                    fp += it.cargoId;
+                    fp += ":";
+                    fp += std::to_string(it.count);
+                }
+                fp += ";";
+            }
+            return fp;
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        const double firstMs = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+        int groupCount = 0;
+        for (const HorizonQuestForecast& qf : o.campaign.quests) {
+            groupCount += static_cast<int>(qf.cargoNeeds.size());
+        }
+        Check(groupCount >= 20, name, "groups=" + std::to_string(groupCount));
+        Check(o.campaign.trips.size() == 120, name,
+              "trips=" + std::to_string(o.campaign.trips.size()));
+        Check(o.campaign.coverageComplete && !o.campaign.truncated, name,
+              "stress campaign incomplete/truncated");
+        Check(!o.campaign.searchBudgetHit, name, "unexpected search budget hit");
+        Check(o.campaign.unservedCargoUnits == 0, name,
+              "unserved=" + std::to_string(o.campaign.unservedCargoUnits));
+        Check(o.campaign.shortfalls.empty(), name,
+              "shortfalls=" + std::to_string(o.campaign.shortfalls.size()));
+        Check(!o.campaign.provenOptimal && o.campaign.objectiveLowerBoundTrips == 0, name,
+              "large greedy-only case must not claim pattern proof");
+        std::set<std::string> hubsUsed;
+        int units = 0;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            Check(t.loadSlots <= 2, name,
+                  "trip loadSlots=" + std::to_string(t.loadSlots));
+            if (!t.hubZoneId.empty()) hubsUsed.insert(t.hubZoneId);
+            for (const HorizonTripItem& it : t.load) units += it.count;
+        }
+        Check(units == 240, name, "units=" + std::to_string(units));
+        Check(hubsUsed.size() >= 4, name,
+              "distinct hubs used=" + std::to_string(hubsUsed.size()));
+        const ReplayResult rr = ReplayCampaign(o);
+        const int pickedPlanks =
+            rr.picked.count("CargoWoodenPlanks") ? rr.picked.at("CargoWoodenPlanks") : 0;
+        const int droppedPlanks =
+            rr.dropped.count("CargoWoodenPlanks") ? rr.dropped.at("CargoWoodenPlanks") : 0;
+        Check(rr.peak <= 2 && !rr.negative && !rr.unbalanced &&
+                  pickedPlanks == 240 && droppedPlanks == 240,
+              name, "stress campaign replay invariant failed");
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const MapLogistics o2 = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        const double secondMs = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t1)
+                                    .count();
+        Check(fingerprint(o) == fingerprint(o2), name,
+              "identical inputs produced different stress plans");
+        std::cout << "[INFO] stress 120 trips / 24 groups / 5 hubs: first=" << firstMs
+                  << "ms second=" << secondMs << "ms\n";
+        Check(firstMs < 8000.0, name,
+              "stress build too slow: " + std::to_string(firstMs) + "ms");
+    }
+
+    // A bounded pattern search must publish its budget status, not hide truncation.
+    {
+        const std::string name = "stress.search_budget_status_is_explicit";
+        LevelInfo lvl;
+        lvl.id = "level_invariant_budget";
+        lvl.loaded = true;
+        std::vector<ZoneCargo> loads = {{"CargoWoodenPlanks", 12},
+                                        {"CargoConcreteBlocks", 12},
+                                        {"CargoMetalPlanks", 12},
+                                        {"CargoTransformer", 12}};
+        lvl.zones.push_back(MkZone("BD_HUB", "Budget Hub", 0.0f, 0.0f, {"pickup"}, loads));
+        for (int d = 0; d < 4; ++d) {
+            lvl.zones.push_back(MkZone("BD_DROP_" + std::to_string(d),
+                                       "Budget Drop " + std::to_string(d),
+                                       150.0f + 20.0f * d, 100.0f, {"dropoff"}));
+        }
+        for (size_t i = 0; i < lvl.zones.size(); ++i) lvl.zoneIndex[lvl.zones[i].name] = i;
+        const char* cargos[] = {"CargoWoodenPlanks", "CargoConcreteBlocks",
+                                "CargoMetalPlanks", "CargoTransformer"};
+        for (int q = 0; q < 4; ++q) {
+            Quest quest;
+            quest.id = "BD_Q_" + std::to_string(q);
+            quest.kind = "task";
+            QuestStage stage;
+            stage.deliveries.push_back(
+                {lvl.id, "BD_DROP_" + std::to_string(q), cargos[q], 12});
+            quest.stages = {stage};
+            lvl.quests.push_back(quest);
+            lvl.questIndex[quest.id] = q;
+        }
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 9001;
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = 8;
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 8;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 8;
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        const int totalDemand = 48;
+        int planned = 0;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            for (const HorizonTripItem& it : t.load) planned += it.count;
+        }
+        Check(o.campaign.searchBudgetHit, name, "pattern budget hit not reported");
+        Check(o.campaign.truncated, name, "budget hit did not mark truncated");
+        Check(!o.campaign.coverageComplete, name,
+              "budget hit presented as coverage complete");
+        Check(planned + o.campaign.unservedCargoUnits == totalDemand, name,
+              "planned=" + std::to_string(planned) +
+                  " unserved=" + std::to_string(o.campaign.unservedCargoUnits));
+        if (o.campaign.unservedCargoUnits > 0) {
+            bool budgetShortfall = false;
+            for (const CampaignShortfall& sf : o.campaign.shortfalls) {
+                if (sf.reason.find("Search budget") != std::string::npos) {
+                    budgetShortfall = true;
+                    break;
+                }
+            }
+            Check(budgetShortfall, name, "unserved cargo lacks search-budget shortfall");
+        }
+    }
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -2083,6 +2572,8 @@ int main() {
     TestSecondPickupChoice(strings);
     TestRoadDistances(strings);
     TestConstraints(strings);
+    TestRandomizedOracle(strings);
+    TestScaleAndDeterminism(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "
