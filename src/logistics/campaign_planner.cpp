@@ -691,7 +691,6 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
         // Determine current stage.
         const int stageCount = static_cast<int>(q.stages.size());
         int currentStage = 0;
-        bool trackedStageFromLive = false;
         if (stageCount > 0) {
             if (activeObj != nullptr) {
                 const int matched = MatchStage(q, activeObj->zones, activeObj);
@@ -704,7 +703,6 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
                 const int matched = MatchStage(q, ctx.save.trackedZones, nullptr);
                 if (matched >= 0) {
                     currentStage = matched;
-                    trackedStageFromLive = true;
                 }
             }
             currentStage = std::clamp(currentStage, 0, stageCount - 1);
@@ -859,7 +857,7 @@ void BuildCampaignHorizon(LogisticsBuildContext& ctx) {
         // Future / inactive stages from quest data (cargo deliveries only; non-cargo work
         // is solved by the legacy tracked/route optimizer on the current map).
         const int stageStart =
-            ((activeObj != nullptr || trackedStageFromLive) && stageCount > 0)
+            ((activeObj != nullptr || tracked) && stageCount > 0)
                 ? (currentStage + 1)
                 : 0;
         for (int si = stageStart; si < stageCount; ++si) {
@@ -1227,6 +1225,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
     auto mapDisplay = [&](const std::string& mapId) -> std::string {
         const auto it = mapFcById.find(mapId);
         return it != mapFcById.end() ? it->second->mapName : MapDisplayName(ctx, mapId);
+    };
+    auto resolveDeliveryMap = [](const std::string& m, const std::string& fallback) {
+        return m.empty() ? fallback : m;
     };
     auto scopeAllowsPhase = [&](HorizonNeedPhase phase) -> bool {
         if (plan.mode != RouteMode::Hauling) return true;
@@ -2218,7 +2219,12 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         // Bound lookahead work deterministically; later groups fall back to base scores.
         int lookaheadCandidateBudget = 24;
 
-        for (int iter = 0; iter < 96; ++iter) {
+        constexpr int kMaxHaulTrips = 4096;
+        for (int iter = 0;; ++iter) {
+            if (iter >= kMaxHaulTrips) {
+                plan.truncated = true;
+                break;
+            }
             CandTrip best;
             bool haveBest = false;
             const TravelPos startPos = currentStartPos();
@@ -2340,11 +2346,28 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             best.trip.index = static_cast<int>(plan.trips.size()) + 1;
             plan.trips.push_back(std::move(best.trip));
         }
+        int unservedAfterHaul = 0;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const int rem = gi < remainingByGroup.size() ? std::max(0, remainingByGroup[gi]) : 0;
+            if (rem <= 0) continue;
+            unservedAfterHaul += rem;
+            CampaignShortfall sf;
+            sf.questId = groups[gi].need.questId;
+            sf.cargoId = groups[gi].need.cargoId;
+            sf.mapId = groups[gi].need.mapId;
+            sf.zoneId = groups[gi].need.zoneId;
+            sf.missingUnits = rem;
+            sf.reason = plan.truncated ? "Search budget exhausted"
+                                       : "Insufficient stock or unreachable source";
+            plan.shortfalls.push_back(std::move(sf));
+        }
+        plan.unservedCargoUnits = unservedAfterHaul;
+        if (unservedAfterHaul > 0 || plan.truncated) plan.coverageComplete = false;
     }
 
-    // ---- Mission itinerary: simulate prerequisite/stage completion and newly unlocked
-    // sources, including acceptance, visits/actions, crafting and gateways. Later stops are
-    // marked tentative so a changed cargo/stage/map state replans the tail. ----
+    // ---- Mission itinerary: exact stage state machine. A stage completes only when every
+    // delivery and visit/action requirement is satisfied by actual projected stops. Partial
+    // deliveries accumulate across trips; shortfalls block dependent unlock planning. ----
     if (plan.mode == RouteMode::Mission) {
         std::unordered_map<std::string, std::pair<const Quest*, std::string>> questData;
         for (const LevelInfo* lv : regionLevels) {
@@ -2365,8 +2388,37 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             std::vector<ZoneCargo> craftInputs;
             int craftOutCount = 1;
         };
+        struct MissionNeedState {
+            std::string mapId;
+            std::string zoneId;
+            std::string zoneName;
+            std::string cargoId;
+            int remaining = 0;
+            int slotsPerUnit = 1;
+            bool isLog = false;
+        };
+        struct MissionVisitState {
+            std::string mapId;
+            std::string zoneId;
+            bool done = false;
+        };
+        struct MissionStageState {
+            std::vector<MissionNeedState> needs;
+            std::vector<MissionVisitState> visits;
+        };
         std::set<std::string> simulatedFinished;
         std::unordered_map<std::string, int> missionStockLeft;
+        std::unordered_map<std::string, int> missionCarriedLeft;
+        for (const auto& [cid, cc] : ctx.effectiveCarried) {
+            if (cc.total() > 0) missionCarriedLeft[cid] = cc.total();
+        }
+        int onboardSlots = 0;
+        for (const auto& [cid, cc] : ctx.effectiveCarried) {
+            const int slots = ctx.strings.CargoSlots(cid);
+            if (slots > 0) onboardSlots += cc.total() * slots;
+        }
+        const int capacitySlots = ctx.slotBudget > 0 ? ctx.slotBudget : 1000000;
+        constexpr int kMaxMissionTrips = 4096;
         auto missionStockKey = [](const std::string& mapId, const std::string& zoneId,
                                   const std::string& cargoId) {
             return mapId + "|" + zoneId + "|" + cargoId;
@@ -2402,7 +2454,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             considerMap(preferMap);
             considerMap(plan.currentMapId);
             for (const LevelInfo* lv : regionLevels) considerMap(lv->id);
-            // Newly accessible sources unlocked by prerequisite quests already simulated.
+            // Newly accessible sources unlocked by prerequisite quests that are actually
+            // complete in this simulation.
             for (const std::string& fid : simulatedFinished) {
                 const auto qit = questData.find(fid);
                 if (qit == questData.end()) continue;
@@ -2532,14 +2585,33 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             if (src.isCraft) {
                 const int outCnt = std::max(1, src.craftOutCount);
                 const int batches = std::max(1, (count + outCnt - 1) / outCnt);
+                const size_t stopsBefore = trip.stops.size();
+                const size_t gatewayBefore = trip.gatewayPath.size();
+                const std::string curMapBefore = curMap;
+                const auto stockBefore = missionStockLeft;
+                auto rollbackCraftInputs = [&]() {
+                    trip.stops.resize(stopsBefore);
+                    trip.gatewayPath.resize(gatewayBefore);
+                    curMap = curMapBefore;
+                    missionStockLeft = stockBefore;
+                };
+                bool inputsComplete = true;
                 for (const ZoneCargo& inp : src.craftInputs) {
                     if (inp.cargo.empty()) continue;
                     const int needIn = std::max(1, inp.count) * batches;
-                    addPickupChain(trip, inp.cargo, needIn, q, stageIndex, tentative, depth + 1,
-                                   src.mapId, curMap);
+                    const int gotIn = addPickupChain(trip, inp.cargo, needIn, q, stageIndex,
+                                                     tentative, depth + 1, src.mapId, curMap);
+                    if (gotIn < needIn) inputsComplete = false;
+                }
+                if (!inputsComplete) {
+                    rollbackCraftInputs();
+                    return 0;
                 }
                 const int made = missionAvailable(src, cargoId, count);
-                if (made <= 0) return 0;
+                if (made <= 0) {
+                    rollbackCraftInputs();
+                    return 0;
+                }
                 missionDebit(src, cargoId, made);
                 HorizonTripStop craft;
                 craft.kind = RouteStopKind::Pickup;
@@ -2574,6 +2646,62 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             return take;
         };
 
+        // Pure stage-state transition: only actual Dropoff/Visit stops in the projected trip
+        // advance progress; gateways never count as visits/actions.
+        auto applyMissionTripToStage = [](MissionStageState& state, const HorizonTrip& trip,
+                                          int stageIndex, const Quest& q) -> int {
+            int progress = 0;
+            for (const HorizonTripStop& s : trip.stops) {
+                if (s.kind == RouteStopKind::Dropoff) {
+                    for (const HorizonTripItem& it : s.items) {
+                        if (it.questId != q.id || it.stageIndex != stageIndex) continue;
+                        int left = it.count;
+                        for (MissionNeedState& need : state.needs) {
+                            if (left <= 0) break;
+                            if (need.remaining <= 0 || need.cargoId != it.cargoId) continue;
+                            if (!need.mapId.empty() && s.mapId != need.mapId) continue;
+                            if (!need.zoneId.empty() && s.zoneId != need.zoneId) continue;
+                            const int take = std::min(need.remaining, left);
+                            need.remaining -= take;
+                            left -= take;
+                            progress += take;
+                        }
+                    }
+                } else if (s.kind == RouteStopKind::Visit && !s.isGateway) {
+                    for (MissionVisitState& v : state.visits) {
+                        if (v.done || v.zoneId != s.zoneId) continue;
+                        if (!v.mapId.empty() && s.mapId != v.mapId) continue;
+                        v.done = true;
+                        ++progress;
+                        break;
+                    }
+                }
+            }
+            return progress;
+        };
+        auto missionStageComplete = [](const MissionStageState& state) {
+            for (const MissionNeedState& need : state.needs) {
+                if (need.remaining > 0) return false;
+            }
+            for (const MissionVisitState& visit : state.visits) {
+                if (!visit.done) return false;
+            }
+            return true;
+        };
+        auto recordMissionShortfall = [&](const std::string& questId,
+                                          const MissionNeedState& need, int missing,
+                                          const std::string& reason) {
+            if (missing <= 0) return;
+            CampaignShortfall sf;
+            sf.questId = questId;
+            sf.cargoId = need.cargoId;
+            sf.mapId = need.mapId;
+            sf.zoneId = need.zoneId;
+            sf.missingUnits = missing;
+            sf.reason = reason;
+            plan.shortfalls.push_back(std::move(sf));
+        };
+
         std::vector<std::string> itineraryQuests;
         std::set<std::string> queuedQuests;
         auto queueQuest = [&](const std::string& qid) {
@@ -2595,10 +2723,27 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
 
         std::string itineraryMap = plan.currentMapId;
         for (const std::string& qid : itineraryQuests) {
+            if (ctx.save.HasFinishedQuest(qid)) continue;
             const auto qitData = questData.find(qid);
             if (qitData == questData.end()) continue;
             const Quest& q = *qitData->second.first;
             const std::string homeMap = qitData->second.second;
+            const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
+            const bool tracked = ctx.save.IsTrackedQuest(q.id);
+            std::string missingBlocker;
+            for (const std::string& b : q.blockers) {
+                if (ctx.save.HasFinishedQuest(b) || simulatedFinished.count(b) != 0) continue;
+                missingBlocker = b;
+                break;
+            }
+            if (!missingBlocker.empty()) {
+                CampaignShortfall sf;
+                sf.questId = q.id;
+                sf.reason = "Blocked by prerequisite " + missingBlocker;
+                plan.shortfalls.push_back(std::move(sf));
+                continue;
+            }
+            if (q.stages.empty()) continue;
             const ObjectiveState* activeObj = nullptr;
             for (const ObjectiveState& o : ctx.save.active) {
                 if (!o.finished && (o.id == q.id ||
@@ -2607,8 +2752,6 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     break;
                 }
             }
-            const bool tracked = ctx.save.IsTrackedQuest(q.id);
-            const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
             int curStage = 0;
             if (activeObj != nullptr) {
                 const int matched = MatchStage(q, activeObj->zones, activeObj);
@@ -2619,132 +2762,277 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (matched >= 0) curStage = matched;
             }
             curStage = std::clamp(curStage, 0, std::max(0, static_cast<int>(q.stages.size()) - 1));
-            if (q.stages.empty()) continue;
-            const size_t startStage = activeObj != nullptr
-                                          ? static_cast<size_t>(curStage)
-                                          : 0;
-            auto addAcceptIfNeeded = [&](HorizonTrip& trip, bool tentative) {
-                if (activeObj != nullptr || q.giver.empty()) return;
-                const auto [gm, gz] = findZoneAny(q.giver, homeMap);
-                if (gz == nullptr) return;
-                HorizonTripStop acc;
-                acc.kind = RouteStopKind::Accept;
-                acc.mapId = gm;
-                acc.zoneId = q.giver;
-                acc.zoneName = ctx.strings.ZoneName(*gz);
-                acc.x = gz->x;
-                acc.z = gz->z;
-                acc.reason = "Accept " + qTitle;
-                HorizonTripItem accItem;
-                accItem.questId = q.id;
-                accItem.questTitle = qTitle;
-                accItem.note = "Accept task";
-                accItem.tracked = tracked;
-                acc.items.push_back(std::move(accItem));
-                appendStopWithGateways(trip, itineraryMap, std::move(acc), tentative);
-            };
-            for (size_t si = startStage; si < q.stages.size(); ++si) {
+            const size_t startStage = activeObj != nullptr ? static_cast<size_t>(curStage) : 0;
+            auto buildStageState = [&](size_t si, bool isActiveStage) {
+                MissionStageState state;
                 const QuestStage& st = q.stages[si];
-                HorizonTrip mt;
-                const bool tentative = !plan.trips.empty();
-                mt.tentative = tentative;
-                mt.pickupMapId = plan.currentMapId;
-                mt.pickupMapName = mapDisplay(plan.currentMapId);
-                mt.pickupX = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
-                mt.pickupZ = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
-                mt.capacitySlots = ctx.slotBudget;
-                mt.targetMapId = plan.currentMapId;
-                if (si == startStage) addAcceptIfNeeded(mt, tentative);
-
-                for (const StageDelivery& sd : st.deliveries) {
-                    if (sd.count <= 0 || sd.cargo.empty()) continue;
-                    const std::string deliveryMap = sd.map.empty() ? homeMap : sd.map;
-                    const LevelInfo* dlv = findLevel(deliveryMap);
-                    const Zone* deliveryZone = dlv ? dlv->FindZone(sd.zone) : nullptr;
-                    std::string deliveryZoneId = sd.zone;
-                    std::string deliveryZoneName;
-                    float dropX = 0.0f, dropZ = 0.0f;
-                    if (deliveryZone != nullptr) {
-                        deliveryZoneName = ctx.strings.ZoneName(*deliveryZone);
-                        dropX = deliveryZone->x;
-                        dropZ = deliveryZone->z;
-                    } else {
-                        const auto [dm, dzp] = findZoneAny(sd.zone, deliveryMap);
-                        if (dzp == nullptr) continue;
-                        deliveryZoneId = dzp->name;
-                        deliveryZoneName = ctx.strings.ZoneName(*dzp);
-                        dropX = dzp->x;
-                        dropZ = dzp->z;
+                const std::string fallbackMap =
+                    (activeObj != nullptr && !activeObj->map.empty()) ? activeObj->map : homeMap;
+                auto addNeed = [&](const std::string& cargoId, int remaining,
+                                   const std::string& mapId, const std::string& zoneId) {
+                    if (cargoId.empty() || remaining <= 0) return;
+                    std::string zm = mapId.empty() ? fallbackMap : mapId;
+                    std::string zone = zoneId;
+                    const LevelInfo* dlv = findLevel(zm);
+                    const Zone* dz = dlv ? dlv->FindZone(zone) : nullptr;
+                    if (dz == nullptr) {
+                        const auto [fm, fz] = findZoneAny(zone, zm);
+                        if (fz == nullptr) return;
+                        zm = fm;
+                        dz = fz;
+                        zone = fz->name;
                     }
-                    int wantCount = sd.count;
-                    if (activeObj != nullptr && si == static_cast<size_t>(curStage)) {
-                        for (const CargoNeed& cn : activeObj->cargos) {
-                            if (cn.cargo != sd.cargo) continue;
-                            if (!cn.zone.empty() && cn.zone != sd.zone) continue;
-                            if (!cn.map.empty() && cn.map != deliveryMap) continue;
-                            wantCount = std::max(0, cn.aim - cn.cur);
+                    MissionNeedState need;
+                    need.mapId = zm;
+                    need.zoneId = zone;
+                    need.zoneName = ctx.strings.ZoneName(*dz);
+                    need.cargoId = cargoId;
+                    need.remaining = remaining;
+                    const int slots = ctx.strings.CargoSlots(cargoId);
+                    need.isLog = slots < 0;
+                    need.slotsPerUnit = need.isLog ? 0 : std::max(1, slots);
+                    state.needs.push_back(std::move(need));
+                };
+                const bool hasActiveCargo =
+                    activeObj != nullptr && isActiveStage && !activeObj->cargos.empty();
+                if (hasActiveCargo) {
+                    for (const CargoNeed& cn : activeObj->cargos) {
+                        const int remaining = std::max(0, cn.aim - cn.cur);
+                        if (remaining <= 0 || cn.cargo.empty()) continue;
+                        std::string zone = cn.zone;
+                        if (zone.empty()) {
+                            for (const StageDelivery& sd : st.deliveries) {
+                                if (sd.cargo == cn.cargo) {
+                                    zone = sd.zone;
+                                    break;
+                                }
+                            }
+                        }
+                        const std::string mapId = resolveDeliveryMap(cn.map, fallbackMap);
+                        addNeed(cn.cargo, remaining, mapId, zone);
+                    }
+                } else {
+                    for (const StageDelivery& sd : st.deliveries) {
+                        if (sd.count <= 0 || sd.cargo.empty()) continue;
+                        const std::string mapId = resolveDeliveryMap(sd.map, fallbackMap);
+                        int remaining = sd.count;
+                        if (activeObj != nullptr && isActiveStage && !activeObj->cargos.empty()) {
+                            for (const CargoNeed& cn : activeObj->cargos) {
+                                if (cn.cargo != sd.cargo) continue;
+                                if (!cn.zone.empty() && cn.zone != sd.zone) continue;
+                                const std::string cnMap = resolveDeliveryMap(cn.map, fallbackMap);
+                                if (!cnMap.empty() && !mapId.empty() && cnMap != mapId) continue;
+                                remaining = std::max(0, cn.aim - cn.cur);
+                                break;
+                            }
+                        }
+                        addNeed(sd.cargo, remaining, mapId, sd.zone);
+                    }
+                }
+                auto addVisitRef = [&](const StageZoneRef& ref) {
+                    std::string vm = ref.map.empty() ? homeMap : ref.map;
+                    std::string zoneId = ref.zone;
+                    const LevelInfo* vlv = findLevel(vm);
+                    const Zone* vz = vlv ? vlv->FindZone(zoneId) : nullptr;
+                    if (vz == nullptr) {
+                        const auto [fm, fz] = findZoneAny(zoneId, vm);
+                        if (fz == nullptr) return;
+                        vm = fm;
+                        vz = fz;
+                        zoneId = fz->name;
+                    }
+                    bool done = false;
+                    if (activeObj != nullptr && isActiveStage) {
+                        for (const VisitNeed& vn : activeObj->visits) {
+                            if (vn.zone != zoneId) continue;
+                            if (!vn.map.empty()) {
+                                const std::string vnMap = resolveDeliveryMap(vn.map, fallbackMap);
+                                if (!vnMap.empty() && vnMap != vm) continue;
+                            }
+                            done = vn.visited;
                             break;
                         }
                     }
-                    if (wantCount <= 0) continue;
-                    const int picked = addPickupChain(mt, sd.cargo, wantCount, q,
-                                                      static_cast<int>(si), tentative, 0,
-                                                      deliveryMap, itineraryMap);
-                    if (picked <= 0) continue;
-                    HorizonTripItem item = makeMissionItem(sd.cargo, picked, q,
-                                                           static_cast<int>(si), deliveryMap,
-                                                           deliveryZoneId, deliveryZoneName,
-                                                           tracked);
-                    mt.load.push_back(item);
-                    mt.loadUnits += picked;
-                    mt.loadSlots += item.slots;
-                    HorizonTripStop drop;
-                    drop.kind = RouteStopKind::Dropoff;
-                    drop.mapId = deliveryMap;
-                    drop.zoneId = deliveryZoneId;
-                    drop.zoneName = deliveryZoneName;
-                    drop.x = dropX;
-                    drop.z = dropZ;
-                    drop.reason = "Deliver " + item.cargoName + " @ " + deliveryZoneName;
-                    drop.items.push_back(item);
-                    appendStopWithGateways(mt, itineraryMap, std::move(drop), tentative);
-                }
-                auto appendVisit = [&](const std::string& mapId, const std::string& zoneId,
-                                       bool tentative) {
-                    const LevelInfo* vmap = findLevel(mapId);
-                    const Zone* vz = vmap ? vmap->FindZone(zoneId) : nullptr;
-                    std::string zm = mapId;
-                    if (vz == nullptr) {
-                        const auto [fm, fz] = findZoneAny(zoneId, mapId);
-                        if (fz == nullptr) return;
-                        zm = fm;
-                        vz = fz;
-                    }
-                    HorizonTripStop vs;
-                    vs.kind = RouteStopKind::Visit;
-                    vs.mapId = zm;
-                    vs.zoneId = vz->name;
-                    vs.zoneName = ctx.strings.ZoneName(*vz);
-                    vs.x = vz->x;
-                    vs.z = vz->z;
-                    vs.reason = "Visit " + vs.zoneName;
-                    appendStopWithGateways(mt, itineraryMap, std::move(vs), tentative);
+                    MissionVisitState visit;
+                    visit.mapId = vm;
+                    visit.zoneId = zoneId;
+                    visit.done = done;
+                    state.visits.push_back(std::move(visit));
                 };
-                for (const StageZoneRef& vr : st.visits) {
-                    appendVisit(vr.map.empty() ? homeMap : vr.map, vr.zone, tentative);
-                }
-                for (const StageZoneRef& ar : st.actions) {
-                    appendVisit(ar.map.empty() ? homeMap : ar.map, ar.zone, tentative);
-                }
+                for (const StageZoneRef& vr : st.visits) addVisitRef(vr);
+                for (const StageZoneRef& ar : st.actions) addVisitRef(ar);
                 if (st.deliveries.empty() && st.visits.empty() && st.actions.empty()) {
                     for (const std::string& zid : st.zones) {
-                        appendVisit(homeMap, zid, tentative);
+                        StageZoneRef ref;
+                        ref.map = homeMap;
+                        ref.zone = zid;
+                        addVisitRef(ref);
                     }
                 }
-                if (mt.stops.empty()) continue;
-                mt.targetMapId = mt.stops.back().mapId;
-                mt.summary = "Mission: " + qTitle + " - Stage " + std::to_string(si + 1);
-                {
+                return state;
+            };
+
+            bool questAccepted = activeObj != nullptr;
+            bool questComplete = true;
+            const size_t tripsBeforeQuest = plan.trips.size();
+            for (size_t si = startStage; si < q.stages.size(); ++si) {
+                MissionStageState stageState = buildStageState(si, activeObj != nullptr &&
+                                                                       si == startStage);
+                if (missionStageComplete(stageState)) continue;
+                bool stageDone = false;
+                int stageTrips = 0;
+                while (!stageDone) {
+                    if (plan.truncated || plan.trips.size() >= kMaxMissionTrips ||
+                        stageTrips >= 512) {
+                        plan.truncated = true;
+                        break;
+                    }
+                    const bool tentative = !plan.trips.empty();
+                    HorizonTrip mt;
+                    mt.tentative = tentative;
+                    mt.pickupMapId = plan.currentMapId;
+                    mt.pickupMapName = mapDisplay(plan.currentMapId);
+                    mt.pickupX = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
+                    mt.pickupZ = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
+                    mt.capacitySlots = ctx.slotBudget;
+                    mt.targetMapId = plan.currentMapId;
+                    if (!questAccepted && q.giver.empty()) questAccepted = true;
+                    if (!questAccepted) {
+                        const auto [gm, gz] = findZoneAny(q.giver, homeMap);
+                        if (gz != nullptr) {
+                            HorizonTripStop acc;
+                            acc.kind = RouteStopKind::Accept;
+                            acc.mapId = gm;
+                            acc.zoneId = q.giver;
+                            acc.zoneName = ctx.strings.ZoneName(*gz);
+                            acc.x = gz->x;
+                            acc.z = gz->z;
+                            acc.reason = "Accept " + qTitle;
+                            HorizonTripItem accItem;
+                            accItem.questId = q.id;
+                            accItem.questTitle = qTitle;
+                            accItem.note = "Accept task";
+                            accItem.tracked = tracked;
+                            acc.items.push_back(std::move(accItem));
+                            appendStopWithGateways(mt, itineraryMap, std::move(acc), tentative);
+                        }
+                    }
+                    struct MissionDropGroup {
+                        std::string mapId;
+                        std::string zoneId;
+                        std::string zoneName;
+                        float x = 0.0f;
+                        float z = 0.0f;
+                        std::vector<HorizonTripItem> items;
+                    };
+                    std::vector<MissionDropGroup> dropGroups;
+                    auto addDropItem = [&](const MissionNeedState& need,
+                                           HorizonTripItem item) {
+                        MissionDropGroup* grp = nullptr;
+                        for (MissionDropGroup& g : dropGroups) {
+                            if (g.mapId == need.mapId && g.zoneId == need.zoneId) {
+                                grp = &g;
+                                break;
+                            }
+                        }
+                        if (grp == nullptr) {
+                            MissionDropGroup g;
+                            g.mapId = need.mapId;
+                            g.zoneId = need.zoneId;
+                            g.zoneName = need.zoneName;
+                            zoneCoords(need.mapId, need.zoneId, g.x, g.z, &g.zoneName);
+                            dropGroups.push_back(std::move(g));
+                            grp = &dropGroups.back();
+                        }
+                        grp->items.push_back(std::move(item));
+                    };
+                    auto carriedBefore = missionCarriedLeft;
+                    const int onboardBefore = onboardSlots;
+                    const std::string mapBefore = itineraryMap;
+                    for (MissionNeedState& need : stageState.needs) {
+                        if (need.remaining <= 0) continue;
+                        int carriedTake = 0;
+                        auto cit = missionCarriedLeft.find(need.cargoId);
+                        if (cit != missionCarriedLeft.end() && cit->second > 0) {
+                            carriedTake = std::min(need.remaining, cit->second);
+                        }
+                        const int remainingAfterCarried = need.remaining - carriedTake;
+                        const int slotsPer = need.isLog ? 0 : std::max(1, need.slotsPerUnit);
+                        const int capSlots = capacitySlots - onboardSlots;
+                        const int capUnits =
+                            slotsPer > 0 ? std::max(0, capSlots / slotsPer)
+                                         : remainingAfterCarried;
+                        const int wantedPickup = std::min(remainingAfterCarried, capUnits);
+                        int picked = 0;
+                        if (wantedPickup > 0) {
+                            picked = addPickupChain(mt, need.cargoId, wantedPickup, q,
+                                                    static_cast<int>(si), tentative, 0,
+                                                    need.mapId, itineraryMap);
+                        }
+                        if (carriedTake <= 0 && picked <= 0) continue;
+                        if (carriedTake > 0) cit->second -= carriedTake;
+                        if (picked > 0) onboardSlots += picked * slotsPer;
+                        const int totalDeliver = carriedTake + picked;
+                        HorizonTripItem item = makeMissionItem(
+                            need.cargoId, totalDeliver, q, static_cast<int>(si), need.mapId,
+                            need.zoneId, need.zoneName, tracked);
+                        mt.load.push_back(item);
+                        mt.loadUnits += totalDeliver;
+                        mt.loadSlots += item.slots;
+                        addDropItem(need, std::move(item));
+                    }
+                    for (MissionDropGroup& dg : dropGroups) {
+                        HorizonTripStop drop;
+                        drop.kind = RouteStopKind::Dropoff;
+                        drop.mapId = dg.mapId;
+                        drop.zoneId = dg.zoneId;
+                        drop.zoneName = dg.zoneName;
+                        drop.x = dg.x;
+                        drop.z = dg.z;
+                        if (!dg.items.empty()) {
+                            drop.reason = "Deliver " + dg.items.front().cargoName + " @ " +
+                                          dg.zoneName;
+                            for (const HorizonTripItem& it : dg.items) {
+                                const int slots = it.isLog ? 0 : std::max(0, it.slots);
+                                onboardSlots = std::max(0, onboardSlots - slots);
+                            }
+                        }
+                        drop.items = std::move(dg.items);
+                        appendStopWithGateways(mt, itineraryMap, std::move(drop), tentative);
+                    }
+                    for (const MissionVisitState& vs : stageState.visits) {
+                        if (vs.done) continue;
+                        const LevelInfo* vmap = findLevel(vs.mapId);
+                        const Zone* vz = vmap ? vmap->FindZone(vs.zoneId) : nullptr;
+                        std::string zm = vs.mapId;
+                        if (vz == nullptr) {
+                            const auto [fm, fz] = findZoneAny(vs.zoneId, vs.mapId);
+                            if (fz == nullptr) continue;
+                            zm = fm;
+                            vz = fz;
+                        }
+                        HorizonTripStop vstop;
+                        vstop.kind = RouteStopKind::Visit;
+                        vstop.mapId = zm;
+                        vstop.zoneId = vz->name;
+                        vstop.zoneName = ctx.strings.ZoneName(*vz);
+                        vstop.x = vz->x;
+                        vstop.z = vz->z;
+                        vstop.reason = "Visit " + vstop.zoneName;
+                        appendStopWithGateways(mt, itineraryMap, std::move(vstop), tentative);
+                    }
+                    const int progressed =
+                        applyMissionTripToStage(stageState, mt, static_cast<int>(si), q);
+                    if (progressed <= 0) {
+                        missionCarriedLeft = std::move(carriedBefore);
+                        onboardSlots = onboardBefore;
+                        itineraryMap = mapBefore;
+                        break;
+                    }
+                    questAccepted = true;
+                    mt.targetMapId = mt.stops.back().mapId;
+                    mt.summary = "Mission: " + qTitle + " - Stage " +
+                                 std::to_string(si + 1);
                     float total = 0.0f;
                     bool havePrev = ctx.gs.valid;
                     std::string prevMap = plan.currentMapId;
@@ -2765,12 +3053,79 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     }
                     mt.estimatedMeters = total;
                     mt.estimatedMetersIsEstimate = true;
+                    mt.index = static_cast<int>(plan.trips.size()) + 1;
+                    plan.trips.push_back(std::move(mt));
+                    ++stageTrips;
+                    if (missionStageComplete(stageState)) stageDone = true;
                 }
-                mt.index = static_cast<int>(plan.trips.size()) + 1;
-                plan.trips.push_back(std::move(mt));
+                if (!stageDone) {
+                    questComplete = false;
+                    for (const MissionNeedState& need : stageState.needs) {
+                        if (need.remaining <= 0) continue;
+                        recordMissionShortfall(
+                            q.id, need, need.remaining,
+                            plan.truncated ? "Mission search budget exhausted"
+                                           : "Missing stock, source or capacity for stage");
+                    }
+                    if (stageState.needs.empty()) {
+                        CampaignShortfall sf;
+                        sf.questId = q.id;
+                        sf.reason = "Stage visit/action requirements unsatisfied";
+                        plan.shortfalls.push_back(std::move(sf));
+                    }
+                    break;
+                }
             }
-            simulatedFinished.insert(q.id);
+            // Global ordered replay validator: simulate the emitted trips through the same
+            // delivery/visit/stage transition and reject any plan that advanced a stage
+            // before every requirement was satisfied or mixed a later stage early.
+            if (plan.trips.size() > tripsBeforeQuest) {
+                size_t verifyStage = startStage;
+                MissionStageState verifyState =
+                    buildStageState(verifyStage, activeObj != nullptr &&
+                                                    verifyStage == startStage);
+                bool verified = true;
+                for (size_t ti = tripsBeforeQuest; ti < plan.trips.size() && verified; ++ti) {
+                    const HorizonTrip& trip = plan.trips[ti];
+                    for (const HorizonTripStop& s : trip.stops) {
+                        if (s.kind != RouteStopKind::Dropoff) continue;
+                        for (const HorizonTripItem& it : s.items) {
+                            if (it.questId != q.id) continue;
+                            if (verifyStage >= q.stages.size() ||
+                                it.stageIndex != static_cast<int>(verifyStage)) {
+                                verified = false;
+                            }
+                        }
+                    }
+                    if (!verified) break;
+                    applyMissionTripToStage(verifyState, trip,
+                                            static_cast<int>(verifyStage), q);
+                    if (missionStageComplete(verifyState)) {
+                        if (verifyStage + 1 < q.stages.size()) {
+                            ++verifyStage;
+                            verifyState = buildStageState(verifyStage, false);
+                        } else {
+                            verifyStage = q.stages.size();
+                        }
+                    }
+                }
+                if (questComplete && verifyStage < q.stages.size()) verified = false;
+                if (!verified) {
+                    plan.coverageComplete = false;
+                    CampaignShortfall sf;
+                    sf.questId = q.id;
+                    sf.reason = "Mission trip sequence failed transition validation";
+                    plan.shortfalls.push_back(std::move(sf));
+                }
+            }
+            if (questComplete) simulatedFinished.insert(q.id);
         }
+        int missingTotal = 0;
+        for (const CampaignShortfall& sf : plan.shortfalls) {
+            missingTotal += std::max(0, sf.missingUnits);
+        }
+        plan.unservedCargoUnits = std::max(plan.unservedCargoUnits, missingTotal);
+        if (!plan.shortfalls.empty() || plan.truncated) plan.coverageComplete = false;
     }
 
     // ---- Trailer advice ----

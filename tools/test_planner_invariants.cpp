@@ -202,7 +202,12 @@ struct M3Fixture {
         QuestStage t0;
         t0.zones = {"S3_DROP"};
         t0.deliveries = {{sibling.id, "S3_DROP", "CargoBricks", 1}};
-        target.stages = {t0};
+        QuestStage t1;
+        t1.zones = {"M3_DROP"};
+        t1.deliveries = {{level.id, "M3_DROP", "CargoMetalPlanks", 1}};
+        t1.visits = {StageZoneRef{level.id, "M3_VISIT"}};
+        t1.actions = {StageZoneRef{level.id, "M3_ACTION"}};
+        target.stages = {t0, t1};
 
         level.quests = {unlock, target};
         level.questIndex[unlock.id] = 0;
@@ -451,6 +456,416 @@ void TestMissionProjection(StringTable& st) {
     }
 }
 
+int PickupCountFor(const MapLogistics& o, const std::string& zoneId,
+                   const std::string& cargoId) {
+    int total = 0;
+    for (const HorizonTrip& t : o.campaign.trips) {
+        for (const HorizonTripStop& st : t.stops) {
+            if (st.kind != RouteStopKind::Pickup || st.zoneId != zoneId) continue;
+            for (const HorizonTripItem& it : st.items) {
+                if (it.cargoId == cargoId) total += it.count;
+            }
+        }
+    }
+    return total;
+}
+
+int DropCountFor(const MapLogistics& o, const std::string& zoneId,
+                 const std::string& cargoId) {
+    int total = 0;
+    for (const HorizonTrip& t : o.campaign.trips) {
+        for (const HorizonTripStop& st : t.stops) {
+            if (st.kind != RouteStopKind::Dropoff || st.zoneId != zoneId) continue;
+            for (const HorizonTripItem& it : st.items) {
+                if (it.cargoId == cargoId) total += it.count;
+            }
+        }
+    }
+    return total;
+}
+
+bool HasStopZone(const MapLogistics& o, const std::string& zoneId) {
+    for (const HorizonTrip& t : o.campaign.trips) {
+        for (const HorizonTripStop& st : t.stops) {
+            if (st.zoneId == zoneId) return true;
+        }
+    }
+    return false;
+}
+
+bool HasShortfall(const MapLogistics& o, const std::string& questId,
+                  const std::string& cargoId, int missing) {
+    for (const CampaignShortfall& sf : o.campaign.shortfalls) {
+        if ((!questId.empty() && sf.questId != questId) ||
+            (!cargoId.empty() && sf.cargoId != cargoId)) {
+            continue;
+        }
+        if (sf.missingUnits == missing && !sf.reason.empty()) return true;
+    }
+    return false;
+}
+
+bool HasStopKindZone(const MapLogistics& o, RouteStopKind kind,
+                     const std::string& zoneId) {
+    for (const HorizonTrip& t : o.campaign.trips) {
+        for (const HorizonTripStop& st : t.stops) {
+            if (st.kind == kind && st.zoneId == zoneId) return true;
+        }
+    }
+    return false;
+}
+
+void TestMissionStateMachine(StringTable& st) {
+    // No concrete source: no progress trip for the unlock, no fake unlock downstream.
+    {
+        const std::string name = "mission.missing_supply_blocks_dependents";
+        M3Fixture fx(st);
+        for (Zone& z : fx.level.zones) {
+            if (z.name == "M3_SOURCE") z.loads.clear();
+        }
+        const MapLogistics o = fx.Build();
+        Check(!HasStopZone(o, "M3_UNLOCK_SOURCE"), name, "downstream picked without unlock");
+        Check(!HasStopZone(o, "S3_DROP"), name, "downstream delivered without unlock");
+        Check(!HasStopZone(o, "M3_FACTORY"), name, "downstream crafted without unlock");
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 0, name,
+              "pickup without source stock");
+        Check(!o.campaign.coverageComplete, name, "coverageComplete should be false");
+        Check(HasShortfall(o, "M3_Q_UNLOCK", "CargoConcreteBlocks", 1), name,
+              "missing concrete shortfall not recorded");
+    }
+
+    // Requirement 3, warehouse stock 1: partial delivery must not unlock the target.
+    {
+        const std::string name = "mission.partial_supply_does_not_unlock";
+        M3Fixture fx(st);
+        fx.level.quests[0].stages[0].deliveries[0].count = 3;
+        for (Zone& z : fx.level.zones) {
+            if (z.name == "M3_SOURCE") z.loads = {{"CargoConcreteBlocks", 1}};
+        }
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 1, name,
+              "should deliver only available 1 concrete");
+        Check(DropCountFor(o, "M3_DROP", "CargoConcreteBlocks") == 1, name,
+              "should drop only available 1 concrete");
+        Check(!HasStopZone(o, "M3_UNLOCK_SOURCE"), name, "target picked after partial unlock");
+        Check(!HasStopZone(o, "S3_DROP"), name, "target delivered after partial unlock");
+        Check(!HasStopZone(o, "M3_FACTORY"), name, "craft after partial unlock");
+        Check(!o.campaign.coverageComplete, name, "coverageComplete should be false");
+        Check(HasShortfall(o, "M3_Q_UNLOCK", "CargoConcreteBlocks", 2), name,
+              "partial concrete shortfall should report 2 missing");
+    }
+
+    // Demand 7 with capacity 4: split across trips, each within capacity, then unlock.
+    {
+        const std::string name = "mission.capacity_splits_stage_delivery";
+        M3Fixture fx(st);
+        fx.level.quests[0].stages[0].deliveries[0].count = 7;
+        const MapLogistics o = fx.Build();
+        for (const HorizonTrip& t : o.campaign.trips) {
+            Check(t.loadSlots <= 4, name,
+                  "trip loadSlots=" + std::to_string(t.loadSlots));
+        }
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 7, name,
+              "delivered concrete count");
+        Check(DropCountFor(o, "M3_DROP", "CargoConcreteBlocks") == 7, name,
+              "dropped concrete count");
+        int unlockTrips = 0;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            for (const HorizonTripStop& s : t.stops) {
+                for (const HorizonTripItem& it : s.items) {
+                    if (it.questId == "M3_Q_UNLOCK") ++unlockTrips;
+                }
+            }
+        }
+        Check(unlockTrips >= 4, name, "expected accept + two concrete legs");
+        Check(HasStopZone(o, "M3_UNLOCK_SOURCE"), name, "target not planned after exact 7/7");
+        Check(o.campaign.coverageComplete, name, "exact demand should cover completely");
+        Check(!o.campaign.truncated, name, "unexpected truncation");
+    }
+
+    // Completed visit on the active objective must be omitted; outstanding action stays.
+    {
+        const std::string name = "mission.completed_visit_not_replanned";
+        M3Fixture fx(st);
+        fx.save.finished.insert("M3_Q_UNLOCK");
+        ObjectiveState obj;
+        obj.id = "M3_Q_TARGET";
+        obj.map = fx.level.id;
+        obj.stageIndex = 1;
+        obj.zones = {"M3_DROP"};
+        obj.cargos.push_back(CargoNeed{fx.level.id, "M3_DROP", "CargoMetalPlanks", 0, 1, 0});
+        obj.visits.push_back(VisitNeed{fx.level.id, "M3_VISIT", true});
+        fx.save.active = {obj};
+        const MapLogistics o = fx.Build();
+        Check(!HasStopKindZone(o, RouteStopKind::Visit, "M3_VISIT"), name,
+              "visited zone replanned");
+        Check(HasStopKindZone(o, RouteStopKind::Visit, "M3_ACTION"), name,
+              "unvisited action missing");
+    }
+
+    // Carried concrete satisfies the unlock: no duplicate pickup, still delivers it.
+    {
+        const std::string name = "mission.carried_cargo_consumed_once";
+        M3Fixture fx(st);
+        fx.save.carriedCargos["CargoConcreteBlocks"] =
+            CarriedCargo{"CargoConcreteBlocks", 1, 0, 0.0f};
+        fx.save.totalCarriedUnits = 1;
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 0, name,
+              "carried concrete still picked up");
+        Check(DropCountFor(o, "M3_DROP", "CargoConcreteBlocks") == 1, name,
+              "carried concrete not delivered");
+        Check(HasStopZone(o, "M3_UNLOCK_SOURCE"), name,
+              "unlock did not complete from carried concrete");
+    }
+
+    // Requirement 3 with 1 carried: pickup reduces 3 -> 2, delivery stays 3.
+    {
+        const std::string name = "mission.carried_reduces_pickup";
+        M3Fixture fx(st);
+        fx.level.quests[0].stages[0].deliveries[0].count = 3;
+        fx.save.carriedCargos["CargoConcreteBlocks"] =
+            CarriedCargo{"CargoConcreteBlocks", 1, 0, 0.0f};
+        fx.save.totalCarriedUnits = 1;
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 2, name,
+              "expected pickup 2");
+        Check(DropCountFor(o, "M3_DROP", "CargoConcreteBlocks") == 3, name,
+              "expected delivered 3");
+        for (const HorizonTrip& t : o.campaign.trips) {
+            Check(t.loadSlots <= 4, name,
+                  "trip loadSlots=" + std::to_string(t.loadSlots));
+        }
+    }
+
+    // Multi-delivery stage with one missing type: deliver what exists, stop, no unlock.
+    {
+        const std::string name = "mission.multi_delivery_partial_missing_type";
+        M3Fixture fx(st);
+        fx.level.quests[0].stages[0].deliveries = {
+            {fx.level.id, "M3_DROP", "CargoConcreteBlocks", 1},
+            {fx.level.id, "M3_DROP", "CargoBricks", 1},
+        };
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "M3_SOURCE", "CargoConcreteBlocks") == 1, name,
+              "available cargo should still be planned");
+        Check(!HasStopZone(o, "M3_UNLOCK_SOURCE"), name,
+              "missing cargo still unlocked target");
+        Check(!HasStopZone(o, "S3_DROP"), name,
+              "downstream target planned despite missing stage cargo");
+        Check(!o.campaign.coverageComplete, name, "coverageComplete should be false");
+        Check(HasShortfall(o, "M3_Q_UNLOCK", "CargoBricks", 1), name,
+              "missing Bricks shortfall not recorded");
+    }
+
+    // Crafted stage with missing raw input: never plan the craft without its inputs.
+    {
+        const std::string name = "mission.craft_without_inputs_not_planned";
+        M3Fixture fx(st);
+        for (Zone& z : fx.level.zones) {
+            if (z.name == "M3_RAW") z.loads.clear();
+        }
+        const MapLogistics o = fx.Build();
+        Check(!HasStopZone(o, "M3_FACTORY"), name, "craft planned without raw inputs");
+        Check(DropCountFor(o, "M3_DROP", "CargoMetalPlanks") == 0, name,
+              "crafted planks delivered without inputs");
+        Check(!o.campaign.coverageComplete, name, "coverageComplete should be false");
+        Check(HasShortfall(o, "M3_Q_TARGET", "CargoMetalPlanks", 1), name,
+              "missing crafted cargo shortfall not recorded");
+    }
+    {
+        const std::string name = "mission.partial_craft_inputs_not_left_on_route";
+        M3Fixture fx(st);
+        for (Zone& z : fx.level.zones) {
+            if (z.name == "M3_RAW") z.loads = {{"CargoWoodenPlanks", 1}};
+        }
+        const MapLogistics o = fx.Build();
+        Check(!HasStopZone(o, "M3_RAW"), name,
+              "partial craft inputs left on route without crafting");
+        Check(!HasStopZone(o, "M3_FACTORY"), name,
+              "craft planned with only 1 of 2 raw inputs");
+        Check(DropCountFor(o, "M3_DROP", "CargoMetalPlanks") == 0, name,
+              "crafted planks delivered without full inputs");
+    }
+
+    // Partial visits: the visited one is skipped, the outstanding action is planned.
+    {
+        const std::string name = "mission.partial_visits_only_unvisited";
+        M3Fixture fx(st);
+        fx.level.quests[0].stages[0].visits.push_back(
+            StageZoneRef{fx.level.id, "M3_VISIT"});
+        fx.level.quests[0].stages[0].actions.push_back(
+            StageZoneRef{fx.level.id, "M3_ACTION"});
+        ObjectiveState obj;
+        obj.id = "M3_Q_UNLOCK";
+        obj.map = fx.level.id;
+        obj.stageIndex = 0;
+        obj.zones = {"M3_DROP"};
+        obj.cargos.push_back(CargoNeed{fx.level.id, "M3_DROP", "CargoConcreteBlocks", 0, 1, 0});
+        obj.visits.push_back(VisitNeed{fx.level.id, "M3_VISIT", true});
+        fx.save.active = {obj};
+        const MapLogistics o = fx.Build();
+        bool unlockSawVisit = false, unlockSawAction = false;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            if (t.summary.find("Unlock Bricks") == std::string::npos) continue;
+            for (const HorizonTripStop& s : t.stops) {
+                if (s.kind != RouteStopKind::Visit) continue;
+                if (s.zoneId == "M3_VISIT") unlockSawVisit = true;
+                if (s.zoneId == "M3_ACTION") unlockSawAction = true;
+            }
+        }
+        Check(!unlockSawVisit, name, "completed visit still planned");
+        Check(unlockSawAction, name, "unvisited action planned");
+    }
+
+    // Exact completion unlocks dependents, and a replan from the real post-unlock state
+    // starts at the target without replaying the finished unlock quest.
+    {
+        const std::string name = "mission.exact_completion_unlocks_and_replans";
+        M3Fixture fx(st);
+        const MapLogistics o = fx.Build();
+        Check(HasStopZone(o, "M3_UNLOCK_SOURCE"), name, "target not unlocked on exact 1/1");
+        Check(DropCountFor(o, "S3_DROP", "CargoBricks") == 1, name,
+              "target bricks not planned");
+        Check(DropCountFor(o, "M3_DROP", "CargoMetalPlanks") == 1, name,
+              "target crafted stage not planned");
+
+        M3Fixture after(st);
+        after.save.finished.insert("M3_Q_UNLOCK");
+        ObjectiveState obj;
+        obj.id = "M3_Q_TARGET";
+        obj.map = after.level.id;
+        obj.stageIndex = 0;
+        obj.zones = {"S3_DROP"};
+        obj.cargos.push_back(CargoNeed{after.sibling.id, "S3_DROP", "CargoBricks", 0, 1, 0});
+        after.save.active = {obj};
+        const MapLogistics replan = after.Build();
+        Check(!HasStopZone(replan, "M3_SOURCE"), name,
+              "finished unlock concrete replanned after completion");
+        Check(PickupCountFor(replan, "M3_UNLOCK_SOURCE", "CargoBricks") == 1, name,
+              "target bricks not picked from unlocked source");
+        Check(DropCountFor(replan, "S3_DROP", "CargoBricks") == 1, name,
+              "target bricks not dropped");
+    }
+
+    // Carried bricks for the active target: use onboarding instead of picking more.
+    {
+        const std::string name = "mission.active_target_carried_bricks";
+        M3Fixture fx(st);
+        fx.save.finished.insert("M3_Q_UNLOCK");
+        ObjectiveState obj;
+        obj.id = "M3_Q_TARGET";
+        obj.map = fx.level.id;
+        obj.stageIndex = 0;
+        obj.zones = {"S3_DROP"};
+        obj.cargos.push_back(CargoNeed{fx.sibling.id, "S3_DROP", "CargoBricks", 0, 1, 0});
+        fx.save.active = {obj};
+        fx.save.carriedCargos["CargoBricks"] = CarriedCargo{"CargoBricks", 1, 0, 0.0f};
+        fx.save.totalCarriedUnits = 1;
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "M3_UNLOCK_SOURCE", "CargoBricks") == 0, name,
+              "carried bricks still had a pickup");
+        Check(DropCountFor(o, "S3_DROP", "CargoBricks") == 1, name,
+              "carried bricks not delivered");
+    }
+
+    // Step order and locked gating: prerequisites precede target, target never starts early.
+    {
+        const std::string name = "mission.step_order_and_locked_gating";
+        M3Fixture fx(st);
+        const MapLogistics o = fx.Build();
+        int firstUnlockStop = -1, firstTargetStop = -1, stopSeq = 0;
+        bool targetBeforeUnlockComplete = false;
+        bool unlockDone = false;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            for (const HorizonTripStop& s : t.stops) {
+                for (const HorizonTripItem& it : s.items) {
+                    if (it.questId == "M3_Q_UNLOCK" && firstUnlockStop < 0) {
+                        firstUnlockStop = stopSeq;
+                    }
+                    if (it.questId == "M3_Q_TARGET") {
+                        if (firstTargetStop < 0) firstTargetStop = stopSeq;
+                        if (!unlockDone) targetBeforeUnlockComplete = true;
+                    }
+                }
+                ++stopSeq;
+            }
+            for (const HorizonTripStop& s : t.stops) {
+                if (s.kind == RouteStopKind::Dropoff && s.zoneId == "M3_DROP") {
+                    unlockDone = true;
+                }
+            }
+        }
+        Check(firstUnlockStop >= 0, name, "unlock work missing");
+        Check(firstTargetStop > firstUnlockStop, name, "target planned before unlock");
+        Check(!targetBeforeUnlockComplete, name, "target started before unlock completed");
+    }
+}
+
+void TestHaulCoverage(StringTable& st) {
+    // Tracked quest whose cargo is already onboard must not duplicate the forecast need.
+    {
+        const std::string name = "haul.carried_onboard_does_not_duplicate_plan";
+        H3Fixture fx(st, 6, 2, 2, false, true);
+        fx.save.tracked = "H3_Q_PLANKS";
+        fx.save.trackedMap = fx.level.id;
+        fx.save.carriedCargos["CargoWoodenPlanks"] =
+            CarriedCargo{"CargoWoodenPlanks", 2, 0, 0.0f};
+        fx.save.totalCarriedUnits = 2;
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "H3_NORTH", "CargoWoodenPlanks") == 0, name,
+              "carried tracked planks planned a duplicate pickup");
+        int plankNeeds = 0;
+        for (const HorizonQuestForecast& q : o.campaign.quests) {
+            for (const HorizonCargoNeed& n : q.cargoNeeds) {
+                if (n.cargoId == "CargoWoodenPlanks") ++plankNeeds;
+            }
+        }
+        Check(plankNeeds == 1, name,
+              "planks needs=" + std::to_string(plankNeeds) + " expected 1");
+    }
+
+    // More than 96 runs must not be silently truncated.
+    {
+        const std::string name = "haul.coverage_over_96_runs";
+        const int demand = 200;
+        H3Fixture fx(st, 2, demand, 0, false, true);
+        const MapLogistics o = fx.Build();
+        Check(o.campaign.trips.size() >= 100, name,
+              "trips=" + std::to_string(o.campaign.trips.size()));
+        int planned = 0;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            Check(t.loadSlots <= 2, name, "trip loadSlots=" + std::to_string(t.loadSlots));
+            for (const HorizonTripItem& it : t.load) {
+                if (it.cargoId == "CargoWoodenPlanks") planned += it.count;
+            }
+        }
+        Check(planned == demand, name,
+              "planned=" + std::to_string(planned) + " demand=" + std::to_string(demand));
+        Check(o.campaign.coverageComplete, name, "coverageComplete should be true");
+        Check(!o.campaign.truncated, name, "should not be truncated");
+        Check(o.campaign.unservedCargoUnits == 0, name,
+              "unserved=" + std::to_string(o.campaign.unservedCargoUnits));
+    }
+
+    // Missing stock in Haul records unserved cargo instead of presenting a complete plan.
+    {
+        const std::string name = "haul.missing_stock_reports_unserved";
+        H3Fixture fx(st, 2, 4, 0, false, true);
+        for (Zone& z : fx.level.zones) {
+            if (z.name == "H3_NORTH") z.loads = {{"CargoWoodenPlanks", 2}};
+        }
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "H3_NORTH", "CargoWoodenPlanks") == 2, name,
+              "should only pick available stock");
+        Check(!o.campaign.coverageComplete, name, "coverageComplete should be false");
+        Check(o.campaign.unservedCargoUnits == 2, name,
+              "unserved=" + std::to_string(o.campaign.unservedCargoUnits));
+        Check(HasShortfall(o, "H3_Q_PLANKS", "CargoWoodenPlanks", 2), name,
+              "unserved planks shortfall not recorded");
+    }
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -526,6 +941,8 @@ int main() {
     }
     TestRouteProjection(strings);
     TestMissionProjection(strings);
+    TestMissionStateMachine(strings);
+    TestHaulCoverage(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "

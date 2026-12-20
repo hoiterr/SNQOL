@@ -731,6 +731,15 @@ struct HorizonUnlockStep {
     bool openNow = false;
 };
 
+struct CampaignShortfall {
+    std::string questId;
+    std::string cargoId;
+    std::string mapId;
+    std::string zoneId;
+    int missingUnits = 0;
+    std::string reason;
+};
+
 struct CampaignHorizonPlan {
     bool valid = false;
     RouteMode mode = RouteMode::Mission;
@@ -752,6 +761,12 @@ struct CampaignHorizonPlan {
     int totalFutureUnits = 0;
     int totalLockedUnits = 0;
     bool needsTrailer = false;
+    // True when every in-scope demand was planned. False when a quest/stage cannot be
+    // completed or haul demand has unserved cargo; see shortfalls/unservedCargoUnits.
+    bool coverageComplete = true;
+    bool truncated = false;
+    int unservedCargoUnits = 0;
+    std::vector<CampaignShortfall> shortfalls;
     std::string trailerReason;
     std::string trailerMapId;
     std::string trailerZoneId;
