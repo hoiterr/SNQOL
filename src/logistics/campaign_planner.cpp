@@ -1140,19 +1140,20 @@ struct HubInfo {
     float x = 0.0f;
     float z = 0.0f;
     int mapHops = 0;
-    std::unordered_map<std::string, int> stock;           // -1 = unlimited
-    std::unordered_map<std::string, int> remainingStock;  // -1 = unlimited
+    std::unordered_map<std::string, int> stock;  // -1 = unlimited
 };
 
 struct TripUsage {
     int groupIndex = -1;
     int take = 0;
+    int hubIndex = -1;
 };
 
 struct CandTrip {
     HorizonTrip trip;
     std::vector<TripUsage> usage;
     int hubIndex = -1;
+    int secondHubIndex = -1;
     double score = 0.0;
     int lookaheadTrips = 0;
     float simulatedMeters = 0.0f;
@@ -1292,7 +1293,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         if (a.mapId != b.mapId) return a.mapId < b.mapId;
         return a.zoneId < b.zoneId;
     });
-    for (HubInfo& h : hubs) h.remainingStock = h.stock;
+    std::vector<std::unordered_map<std::string, int>> remainingStocks(hubs.size());
+    for (size_t i = 0; i < hubs.size(); ++i) remainingStocks[i] = hubs[i].stock;
 
     // ---- Flatten forecast needs into planning groups ----
     std::vector<PlanGroup> groups;
@@ -1527,9 +1529,11 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         };
         auto collectEligible = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
                                    const std::vector<int>& remaining,
-                                   const std::unordered_map<std::string, int>& stock) {
+                                   const std::vector<std::unordered_map<std::string, int>>& stocks) {
             std::vector<int> eligible;
+            if (hubIdx < 0 || static_cast<size_t>(hubIdx) >= hubs.size()) return eligible;
             const HubInfo& hub = hubs[static_cast<size_t>(hubIdx)];
+            const auto& stock = stocks[static_cast<size_t>(hubIdx)];
             const bool sameMap = (hub.mapId == targetMapId);
             const bool crossFromCurrent =
                 (!sameMap && hub.mapId == plan.currentMapId && mapReachable(targetMapId));
@@ -1629,10 +1633,12 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         auto buildCand = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
                              const std::vector<int>& order,
                              const std::vector<int>& remaining,
-                             const std::unordered_map<std::string, int>& stock,
+                             const std::vector<std::unordered_map<std::string, int>>& stocks,
                              const TravelPos& startPos, CandTrip& out) -> bool {
             if (order.empty()) return false;
+            if (hubIdx < 0 || static_cast<size_t>(hubIdx) >= hubs.size()) return false;
             const HubInfo& hub = hubs[static_cast<size_t>(hubIdx)];
+            const auto& stock = stocks[static_cast<size_t>(hubIdx)];
             const bool sameMap = (hub.mapId == targetMapId);
             const bool crossFromCurrent =
                 (!sameMap && hub.mapId == plan.currentMapId && mapReachable(targetMapId));
@@ -1663,6 +1669,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             int capRemaining = logsMode ? logCapUnits : baseCap;
             bool oversizedTrailer = false;
             std::vector<TripUsage> usage;
+            std::vector<HorizonTripItem> primaryStopItems;
 
             for (int gi : order) {
                 if (capRemaining <= 0) break;
@@ -1721,6 +1728,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 item.stageIndex = g.need.stageIndex;
                 if (g.isCraftInput) item.note = "Craft input for " + g.need.cargoName;
                 addOrMergeItem(trip.load, item);
+                addOrMergeItem(primaryStopItems, item);
 
                 capRemaining -= take * unitSlots;
                 trip.loadUnits += take;
@@ -1730,9 +1738,165 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (sit->second > 0) {
                     sit->second = std::max(0, sit->second - take);
                 }
-                usage.push_back(TripUsage{gi, take});
+                usage.push_back(TripUsage{gi, take, hubIdx});
             }
             if (trip.load.empty()) return false;
+
+            // Optional en-route second pickup: keep the one-hub trip above as the default,
+            // and only add a second same-map hub when it fills otherwise-wasted capacity
+            // with compatible cargo (same log/non-log mode, available stock, per-leg cap).
+            std::vector<HorizonTripItem> secondaryStopItems;
+            int secondHubIdx = -1;
+            const bool primaryHasTracked = std::any_of(
+                primaryStopItems.begin(), primaryStopItems.end(),
+                [](const HorizonTripItem& it) { return it.tracked; });
+            if (capRemaining > 0 && !oversizedTrailer && !overrideExists &&
+                !primaryHasTracked) {
+                std::vector<int> remainingAfterPrimary = remaining;
+                for (const TripUsage& u : usage) {
+                    if (u.groupIndex < 0 ||
+                        static_cast<size_t>(u.groupIndex) >= remainingAfterPrimary.size()) {
+                        continue;
+                    }
+                    remainingAfterPrimary[static_cast<size_t>(u.groupIndex)] =
+                        std::max(0, remainingAfterPrimary[static_cast<size_t>(u.groupIndex)] -
+                                        u.take);
+                }
+                struct SecondOption {
+                    int hubIdx = -1;
+                    std::vector<HorizonTripItem> items;
+                    std::vector<TripUsage> usage;
+                    int addedCap = 0;
+                    int addedUnits = 0;
+                    int addedSlots = 0;
+                    float legDistance = 0.0f;
+                };
+                SecondOption bestSecond;
+                int hubsTried = 0;
+                for (size_t hj = 0; hj < hubs.size() && hubsTried < 4; ++hj) {
+                    if (static_cast<int>(hj) == hubIdx) continue;
+                    const HubInfo& sh = hubs[hj];
+                    if (sh.mapId != hub.mapId || sh.zoneId == hub.zoneId) continue;
+                    std::vector<int> elig2 = collectEligible(
+                        static_cast<int>(hj), targetMapId, logsMode, remainingAfterPrimary, stocks);
+                    if (elig2.empty()) continue;
+                    ++hubsTried;
+                    const std::vector<int> base2 = makeBaseOrder(targetMapId, std::move(elig2));
+                    const std::vector<std::vector<int>> orders2 = generateOrders(base2);
+                    for (const std::vector<int>& order2 : orders2) {
+                        std::vector<int> rem2 = remainingAfterPrimary;
+                        std::unordered_map<std::string, int> candStock2 = stocks[hj];
+                        int capLeft2 = capRemaining;
+                        std::vector<HorizonTripItem> items2;
+                        std::vector<TripUsage> usage2;
+                        int addedCap2 = 0, addedUnits2 = 0, addedSlots2 = 0;
+                        for (int gi2 : order2) {
+                            if (capLeft2 <= 0) break;
+                            if (gi2 < 0 || static_cast<size_t>(gi2) >= groups.size()) continue;
+                            if (static_cast<size_t>(gi2) >= rem2.size() ||
+                                rem2[static_cast<size_t>(gi2)] <= 0) {
+                                continue;
+                            }
+                            const PlanGroup& g2 = groups[static_cast<size_t>(gi2)];
+                            if (!scopeAllowsPhase(g2.need.phase)) continue;
+                            if (g2.need.tracked) continue;  // keep tracked off-hub work separate
+                            const int unitSlots2 = logsMode ? 1 : std::max(1, g2.need.slotsPerUnit);
+                            if (!logsMode && !unlimitedCap && unitSlots2 > baseCap) continue;
+                            int fit2 = capLeft2 / std::max(1, unitSlots2);
+                            if (fit2 <= 0) continue;
+                            const auto sit2 = candStock2.find(g2.need.cargoId);
+                            if (sit2 == candStock2.end() || sit2->second == 0) continue;
+                            const int stockAvail2 =
+                                (sit2->second < 0) ? std::numeric_limits<int>::max()
+                                                   : sit2->second;
+                            int take2 = std::min(rem2[static_cast<size_t>(gi2)],
+                                                 std::min(stockAvail2, fit2));
+                            if (take2 <= 0) continue;
+                            HorizonTripItem item2;
+                            item2.cargoId = g2.need.cargoId;
+                            item2.cargoName = g2.need.cargoName;
+                            item2.count = take2;
+                            item2.slotsPerUnit = g2.need.slotsPerUnit;
+                            item2.slots = logsMode ? 0 : (take2 * std::max(1, g2.need.slotsPerUnit));
+                            item2.isLog = logsMode;
+                            item2.phase = g2.need.phase;
+                            item2.preStage = (g2.need.phase == HorizonNeedPhase::NextStage ||
+                                              g2.need.phase == HorizonNeedPhase::FutureStage);
+                            item2.locked = (g2.need.phase == HorizonNeedPhase::Locked);
+                            item2.tracked = g2.need.tracked;
+                            item2.needsAccept = g2.need.needsAccept;
+                            item2.needsGiver = g2.need.needsGiver;
+                            item2.isCraftInput = g2.isCraftInput;
+                            item2.craftTargetZoneId = g2.craftTargetZoneId;
+                            item2.questId = g2.need.questId;
+                            item2.questTitle = g2.need.questTitle;
+                            item2.dropoffMapId = g2.dropoffMapId;
+                            item2.dropoffZoneId = g2.dropoffZoneId;
+                            item2.dropoffZoneName = g2.dropoffZoneName;
+                            item2.stageIndex = g2.need.stageIndex;
+                            if (g2.isCraftInput) item2.note = "Craft input for " + g2.need.cargoName;
+                            addOrMergeItem(items2, item2);
+                            const int capUsed2 = logsMode ? take2 : item2.slots;
+                            capLeft2 -= capUsed2;
+                            addedCap2 += capUsed2;
+                            addedUnits2 += take2;
+                            addedSlots2 += item2.slots;
+                            if (sit2->second > 0) {
+                                sit2->second = std::max(0, sit2->second - take2);
+                            }
+                            rem2[static_cast<size_t>(gi2)] =
+                                std::max(0, rem2[static_cast<size_t>(gi2)] - take2);
+                            usage2.push_back(TripUsage{gi2, take2, static_cast<int>(hj)});
+                        }
+                        if (items2.empty()) continue;
+                        const float legDist = Dist2D(sh.x - hub.x, sh.z - hub.z);
+                        bool better2 = bestSecond.hubIdx < 0;
+                        if (!better2) {
+                            if (addedCap2 != bestSecond.addedCap) {
+                                better2 = addedCap2 > bestSecond.addedCap;
+                            } else if (std::fabs(legDist - bestSecond.legDistance) > 1.0f) {
+                                better2 = legDist < bestSecond.legDistance;
+                            } else if (addedUnits2 != bestSecond.addedUnits) {
+                                better2 = addedUnits2 > bestSecond.addedUnits;
+                            }
+                        }
+                        if (better2) {
+                            bestSecond.hubIdx = static_cast<int>(hj);
+                            bestSecond.items = std::move(items2);
+                            bestSecond.usage = std::move(usage2);
+                            bestSecond.addedCap = addedCap2;
+                            bestSecond.addedUnits = addedUnits2;
+                            bestSecond.addedSlots = addedSlots2;
+                            bestSecond.legDistance = legDist;
+                        }
+                    }
+                }
+                if (bestSecond.hubIdx >= 0 && bestSecond.addedCap > 0) {
+                    secondHubIdx = bestSecond.hubIdx;
+                    for (const HorizonTripItem& it : bestSecond.items) {
+                        addOrMergeItem(trip.load, it);
+                        addOrMergeItem(secondaryStopItems, it);
+                        if (it.preStage) trip.preStageUnits += it.count;
+                        if (it.locked) trip.lockedUnits += it.count;
+                    }
+                    trip.loadUnits += bestSecond.addedUnits;
+                    trip.loadSlots += bestSecond.addedSlots;
+                    capRemaining -= bestSecond.addedCap;
+                    for (const TripUsage& u : bestSecond.usage) usage.push_back(u);
+                    const HubInfo& sh = hubs[static_cast<size_t>(secondHubIdx)];
+                    trip.hasSecondPickup = true;
+                    trip.secondHubZoneId = sh.zoneId;
+                    trip.secondHubZoneName = sh.zoneName;
+                    trip.secondPickupX = sh.x;
+                    trip.secondPickupZ = sh.z;
+                }
+            }
+            // Validate capacity after every pickup leg; never overpack by combining hubs.
+            if (logsMode) {
+                if (!unlimitedCap && trip.loadUnits > logCapUnits) return false;
+            } else if (!oversizedTrailer && !unlimitedCap && trip.loadSlots > baseCap) {
+                return false;
+            }
 
             // ---- Stops: accept -> pickup -> gateway(s) -> dropoffs ----
             std::vector<HorizonTripStop> prePickupStops;
@@ -1770,8 +1934,20 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             pickup.zoneName = hub.zoneName;
             pickup.x = hub.x;
             pickup.z = hub.z;
-            pickup.items = trip.load;
+            pickup.items = primaryStopItems;
             pickup.reason = "Load at " + hub.zoneName;
+            HorizonTripStop secondPickup;
+            if (secondHubIdx >= 0 && !secondaryStopItems.empty()) {
+                const HubInfo& sh = hubs[static_cast<size_t>(secondHubIdx)];
+                secondPickup.kind = RouteStopKind::Pickup;
+                secondPickup.mapId = sh.mapId;
+                secondPickup.zoneId = sh.zoneId;
+                secondPickup.zoneName = sh.zoneName;
+                secondPickup.x = sh.x;
+                secondPickup.z = sh.z;
+                secondPickup.items = secondaryStopItems;
+                secondPickup.reason = "Load en route at " + sh.zoneName;
+            }
 
             std::vector<HorizonTripStop> gatewayStops;
             if (!sameMap && targetFc != nullptr) {
@@ -1826,8 +2002,10 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             }
             std::vector<bool> used(dropStops.size(), false);
             std::vector<HorizonTripStop> orderedDrops;
-            float curX = hub.x, curZ = hub.z;
-            bool curPosValid = sameMap;
+            const HubInfo& lastPickupHub =
+                secondHubIdx >= 0 ? hubs[static_cast<size_t>(secondHubIdx)] : hub;
+            float curX = lastPickupHub.x, curZ = lastPickupHub.z;
+            bool curPosValid = (lastPickupHub.mapId == targetMapId);
             auto stopMinPhase = [](const HorizonTripStop& st) {
                 int best = 99;
                 for (const HorizonTripItem& it : st.items) {
@@ -1885,6 +2063,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
 
             for (HorizonTripStop& s : prePickupStops) trip.stops.push_back(std::move(s));
             if (!pickup.items.empty()) trip.stops.push_back(std::move(pickup));
+            if (!secondPickup.items.empty()) trip.stops.push_back(std::move(secondPickup));
             for (HorizonTripStop& s : gatewayStops) trip.stops.push_back(std::move(s));
             for (HorizonTripStop& s : postGatewayStops) trip.stops.push_back(std::move(s));
             for (HorizonTripStop& s : orderedDrops) trip.stops.push_back(std::move(s));
@@ -1943,6 +2122,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 sum += std::to_string(trip.load[i].count) + "x " + trip.load[i].cargoName;
             }
             sum += " @ " + hub.zoneName;
+            if (secondHubIdx >= 0) {
+                sum += " + " + hubs[static_cast<size_t>(secondHubIdx)].zoneName;
+            }
             sum += " -> ";
             bool firstStop = true;
             for (const HorizonTripStop& st : trip.stops) {
@@ -1956,6 +2138,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             out.trip = std::move(trip);
             out.usage = std::move(usage);
             out.hubIndex = hubIdx;
+            out.secondHubIndex = secondHubIdx;
             out.score = score;
             return true;
         };
@@ -1974,18 +2157,22 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             return TravelPos{};
         };
         auto applyUsage = [&](const CandTrip& cand, std::vector<int>& remaining,
-                              std::unordered_map<std::string, int>& stock) {
+                              std::vector<std::unordered_map<std::string, int>>& stocks) {
             for (const TripUsage& u : cand.usage) {
                 if (u.groupIndex < 0 || static_cast<size_t>(u.groupIndex) >= remaining.size()) {
                     continue;
                 }
-                int& rem = remaining[static_cast<size_t>(u.groupIndex)];
+                const size_t gi = static_cast<size_t>(u.groupIndex);
+                int& rem = remaining[gi];
                 rem = std::max(0, rem - u.take);
-            }
-            for (const HorizonTripItem& it : cand.trip.load) {
-                auto sit = stock.find(it.cargoId);
-                if (sit != stock.end() && sit->second > 0) {
-                    sit->second = std::max(0, sit->second - it.count);
+                if (u.hubIndex >= 0 && static_cast<size_t>(u.hubIndex) < stocks.size() &&
+                    gi < groups.size()) {
+                    auto& stock = stocks[static_cast<size_t>(u.hubIndex)];
+                    const std::string& cid = groups[gi].need.cargoId;
+                    auto sit = stock.find(cid);
+                    if (sit != stock.end() && sit->second > 0) {
+                        sit->second = std::max(0, sit->second - u.take);
+                    }
                 }
             }
         };
@@ -1996,32 +2183,33 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             extraTripsOut = 0;
             extraMetersOut = 0.0f;
             std::vector<int> simRemaining = remainingByGroup;
-            std::unordered_map<std::string, int> simStock =
-                hubs[static_cast<size_t>(hubIdx)].remainingStock;
-            applyUsage(current, simRemaining, simStock);
+            std::vector<std::unordered_map<std::string, int>> simStocks = remainingStocks;
+            applyUsage(current, simRemaining, simStocks);
             TravelPos pos = tripEndPosition(current.trip, startPos);
             // Bound lookahead to the next two runs; state is debited once per simulated run.
             for (int run = 0; run < 2; ++run) {
                 std::vector<int> eligible = collectEligible(
-                    hubIdx, targetMapId, logsMode, simRemaining, simStock);
+                    hubIdx, targetMapId, logsMode, simRemaining, simStocks);
                 if (eligible.empty()) break;
                 const std::vector<int> order =
                     makeBaseOrder(targetMapId, std::move(eligible));
                 CandTrip sim;
-                if (!buildCand(hubIdx, targetMapId, logsMode, order, simRemaining, simStock, pos,
+                if (!buildCand(hubIdx, targetMapId, logsMode, order, simRemaining, simStocks, pos,
                                sim)) {
                     break;
                 }
                 ++extraTripsOut;
                 extraMetersOut += sim.trip.estimatedMeters;
-                applyUsage(sim, simRemaining, simStock);
+                applyUsage(sim, simRemaining, simStocks);
                 pos = tripEndPosition(sim.trip, pos);
             }
         };
         auto usageKey = [](const CandTrip& cand) {
-            std::vector<std::pair<int, int>> key;
+            std::vector<std::tuple<int, int, int>> key;
             key.reserve(cand.usage.size());
-            for (const TripUsage& u : cand.usage) key.emplace_back(u.groupIndex, u.take);
+            for (const TripUsage& u : cand.usage) {
+                key.emplace_back(u.groupIndex, u.take, u.hubIndex);
+            }
             std::sort(key.begin(), key.end());
             return key;
         };
@@ -2041,7 +2229,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     continue;
                 }
                 bool anyStock = false;
-                for (const auto& [cid, st] : hub.remainingStock) {
+                for (const auto& [cid, st] : remainingStocks[hi]) {
                     (void)cid;
                     if (st != 0) {
                         anyStock = true;
@@ -2058,18 +2246,18 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         const bool logsMode = (modeIdx == 1);
                         std::vector<int> eligible = collectEligible(
                             static_cast<int>(hi), mf.mapId, logsMode, remainingByGroup,
-                            hub.remainingStock);
+                            remainingStocks);
                         if (eligible.empty()) continue;
                         const std::vector<int> baseOrder =
                             makeBaseOrder(mf.mapId, std::move(eligible));
                         const std::vector<std::vector<int>> orders = generateOrders(baseOrder);
 
                         std::vector<CandTrip> combos;
-                        std::set<std::vector<std::pair<int, int>>> seenUsage;
+                        std::set<std::vector<std::tuple<int, int, int>>> seenUsage;
                         for (const std::vector<int>& order : orders) {
                             CandTrip cand;
                             if (!buildCand(static_cast<int>(hi), mf.mapId, logsMode, order,
-                                           remainingByGroup, hub.remainingStock, startPos,
+                                           remainingByGroup, remainingStocks, startPos,
                                            cand)) {
                                 continue;
                             }
@@ -2144,10 +2332,444 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             }
             if (!haveBest) break;
             if (best.hubIndex < 0 || static_cast<size_t>(best.hubIndex) >= hubs.size()) break;
-            applyUsage(best, remainingByGroup,
-                       hubs[static_cast<size_t>(best.hubIndex)].remainingStock);
+            applyUsage(best, remainingByGroup, remainingStocks);
+            best.trip.tentative = !plan.trips.empty();
+            if (best.trip.tentative) {
+                for (HorizonTripStop& st : best.trip.stops) st.tentative = true;
+            }
             best.trip.index = static_cast<int>(plan.trips.size()) + 1;
             plan.trips.push_back(std::move(best.trip));
+        }
+    }
+
+    // ---- Mission itinerary: simulate prerequisite/stage completion and newly unlocked
+    // sources, including acceptance, visits/actions, crafting and gateways. Later stops are
+    // marked tentative so a changed cargo/stage/map state replans the tail. ----
+    if (plan.mode == RouteMode::Mission) {
+        std::unordered_map<std::string, std::pair<const Quest*, std::string>> questData;
+        for (const LevelInfo* lv : regionLevels) {
+            for (const Quest& q : lv->quests) {
+                if (!q.id.empty() && questData.find(q.id) == questData.end()) {
+                    questData.emplace(q.id, std::make_pair(&q, lv->id));
+                }
+            }
+        }
+        struct MissionSource {
+            bool found = false;
+            bool isCraft = false;
+            std::string mapId;
+            std::string zoneId;
+            std::string zoneName;
+            const Zone* zone = nullptr;
+            int stock = -1;
+            std::vector<ZoneCargo> craftInputs;
+            int craftOutCount = 1;
+        };
+        std::set<std::string> simulatedFinished;
+        std::unordered_map<std::string, int> missionStockLeft;
+        auto missionStockKey = [](const std::string& mapId, const std::string& zoneId,
+                                  const std::string& cargoId) {
+            return mapId + "|" + zoneId + "|" + cargoId;
+        };
+        auto missionSourceFor = [&](const std::string& preferMap,
+                                    const std::string& cargoId) -> MissionSource {
+            MissionSource best;
+            std::set<std::string> seenMaps;
+            auto considerMap = [&](const std::string& mapId) {
+                if (mapId.empty() || !seenMaps.insert(mapId).second) return;
+                const EffectiveLevelSources* els = sourcesForMap(mapId);
+                if (els == nullptr) return;
+                const auto ait = els->all.find(cargoId);
+                if (ait == els->all.end()) return;
+                for (const LocalSource& src : ait->second) {
+                    if (!src.zone || src.stock == 0 || src.isStaged) continue;
+                    if (!best.found || (best.isCraft && !src.isCraft)) {
+                        best.found = true;
+                        best.isCraft = src.isCraft;
+                        best.mapId = mapId;
+                        best.zoneId = src.zone->name;
+                        best.zoneName = src.zoneDisplayName.empty()
+                                            ? ctx.strings.ZoneName(*src.zone)
+                                            : src.zoneDisplayName;
+                        best.zone = src.zone;
+                        best.stock = src.stock;
+                        best.craftInputs = src.craftInputs;
+                        best.craftOutCount = std::max(1, src.craftOutCount);
+                    }
+                    if (!src.isCraft) return;
+                }
+            };
+            considerMap(preferMap);
+            considerMap(plan.currentMapId);
+            for (const LevelInfo* lv : regionLevels) considerMap(lv->id);
+            // Newly accessible sources unlocked by prerequisite quests already simulated.
+            for (const std::string& fid : simulatedFinished) {
+                const auto qit = questData.find(fid);
+                if (qit == questData.end()) continue;
+                const Quest& fq = *qit->second.first;
+                const std::string home = qit->second.second;
+                for (const QuestUnlock& u : fq.unlocks) {
+                    const std::string umap = u.map.empty() ? home : u.map;
+                    const std::string zid = u.zone;
+                    if (zid.empty()) continue;
+                    const LevelInfo* ulv = findLevel(umap);
+                    const Zone* uz = ulv ? ulv->FindZone(zid) : nullptr;
+                    for (const ZoneCargo& ld : u.loads) {
+                        if (ld.cargo != cargoId || ld.count == 0) continue;
+                        if (!best.found || best.isCraft) {
+                            best.found = true;
+                            best.isCraft = false;
+                            best.mapId = umap;
+                            best.zoneId = zid;
+                            best.zoneName = ZoneDisplayNameFor(ctx, ulv, zid);
+                            best.zone = uz;
+                            best.stock = ld.count;
+                            best.craftInputs.clear();
+                            best.craftOutCount = 1;
+                        }
+                    }
+                    for (const CraftRecipe& cr : u.crafts) {
+                        if (cr.output != cargoId || best.found) continue;
+                        best.found = true;
+                        best.isCraft = true;
+                        best.mapId = umap;
+                        best.zoneId = zid;
+                        best.zoneName = ZoneDisplayNameFor(ctx, ulv, zid);
+                        best.zone = uz;
+                        best.stock = -1;
+                        best.craftInputs = cr.inputs;
+                        best.craftOutCount = std::max(1, cr.outCount);
+                    }
+                }
+            }
+            return best;
+        };
+        auto missionAvailable = [&](const MissionSource& src, const std::string& cargoId,
+                                    int wanted) -> int {
+            if (wanted <= 0) return 0;
+            if (src.stock < 0) return wanted;
+            const std::string key = missionStockKey(src.mapId, src.zoneId, cargoId);
+            auto it = missionStockLeft.find(key);
+            const int left = (it == missionStockLeft.end()) ? src.stock : it->second;
+            return std::min(wanted, std::max(0, left));
+        };
+        auto missionDebit = [&](const MissionSource& src, const std::string& cargoId, int used) {
+            if (used <= 0 || src.stock < 0) return;
+            const std::string key = missionStockKey(src.mapId, src.zoneId, cargoId);
+            auto it = missionStockLeft.find(key);
+            if (it == missionStockLeft.end()) {
+                missionStockLeft.emplace(key, std::max(0, src.stock - used));
+            } else {
+                it->second = std::max(0, it->second - used);
+            }
+        };
+        auto appendStopWithGateways = [&](HorizonTrip& trip, std::string& curMap,
+                                          HorizonTripStop st, bool tentative) {
+            if (!curMap.empty() && st.mapId != curMap) {
+                const auto fit = mapFcById.find(st.mapId);
+                if (fit != mapFcById.end() && fit->second != nullptr) {
+                    const HorizonMapForecast& fc = *fit->second;
+                    const size_t hops =
+                        std::min(fc.gatewayZonePath.size(), fc.gatewayMapPath.size());
+                    for (size_t hi = 0; hi < hops; ++hi) {
+                        const std::string fromMap =
+                            (hi == 0) ? curMap : fc.gatewayMapPath[hi - 1];
+                        HorizonTripStop gw;
+                        gw.kind = RouteStopKind::Visit;
+                        gw.isGateway = true;
+                        gw.mapId = fromMap;
+                        gw.zoneId = fc.gatewayZonePath[hi];
+                        gw.zoneName = ZoneDisplayNameFor(ctx, findLevel(fromMap),
+                                                         fc.gatewayZonePath[hi]);
+                        zoneCoords(fromMap, fc.gatewayZonePath[hi], gw.x, gw.z);
+                        gw.reason = "Gateway -> " +
+                                    MapDisplayName(ctx, fc.gatewayMapPath[hi]);
+                        gw.tentative = tentative;
+                        trip.gatewayPath.push_back(fc.gatewayZonePath[hi]);
+                        trip.stops.push_back(std::move(gw));
+                        curMap = fc.gatewayMapPath[hi];
+                    }
+                }
+                curMap = st.mapId;
+            }
+            st.tentative = st.tentative || tentative;
+            trip.stops.push_back(std::move(st));
+        };
+        auto makeMissionItem = [&](const std::string& cargoId, int count, const Quest& q,
+                                   int stageIndex, const std::string& dropMap,
+                                   const std::string& dropZone,
+                                   const std::string& dropZoneName, bool tracked) {
+            HorizonTripItem it;
+            it.cargoId = cargoId;
+            it.cargoName = ctx.strings.CargoName(cargoId);
+            it.count = count;
+            const int slots = ctx.strings.CargoSlots(cargoId);
+            it.slotsPerUnit = slots;
+            it.isLog = (slots < 0);
+            it.slots = it.isLog ? 0 : count * std::max(1, slots);
+            it.phase = HorizonNeedPhase::Now;
+            it.preStage = false;
+            it.locked = false;
+            it.tracked = tracked;
+            it.questId = q.id;
+            it.questTitle = ctx.strings.QuestName(q.id, q.name);
+            it.dropoffMapId = dropMap;
+            it.dropoffZoneId = dropZone;
+            it.dropoffZoneName = dropZoneName;
+            it.stageIndex = stageIndex;
+            return it;
+        };
+        std::function<int(HorizonTrip&, const std::string&, int, const Quest&, int, bool, int,
+                          const std::string&, std::string&)>
+            addPickupChain;
+        addPickupChain = [&](HorizonTrip& trip, const std::string& cargoId, int count,
+                             const Quest& q, int stageIndex, bool tentative, int depth,
+                             const std::string& preferMap, std::string& curMap) -> int {
+            if (count <= 0 || depth > 2) return 0;
+            MissionSource src = missionSourceFor(preferMap, cargoId);
+            if (!src.found || src.zone == nullptr) return 0;
+            const std::string cargoName = ctx.strings.CargoName(cargoId);
+            if (src.isCraft) {
+                const int outCnt = std::max(1, src.craftOutCount);
+                const int batches = std::max(1, (count + outCnt - 1) / outCnt);
+                for (const ZoneCargo& inp : src.craftInputs) {
+                    if (inp.cargo.empty()) continue;
+                    const int needIn = std::max(1, inp.count) * batches;
+                    addPickupChain(trip, inp.cargo, needIn, q, stageIndex, tentative, depth + 1,
+                                   src.mapId, curMap);
+                }
+                const int made = missionAvailable(src, cargoId, count);
+                if (made <= 0) return 0;
+                missionDebit(src, cargoId, made);
+                HorizonTripStop craft;
+                craft.kind = RouteStopKind::Pickup;
+                craft.mapId = src.mapId;
+                craft.zoneId = src.zoneId;
+                craft.zoneName = src.zoneName;
+                craft.x = src.zone->x;
+                craft.z = src.zone->z;
+                craft.isCraft = true;
+                craft.reason = "Craft " + cargoName + " @ " + src.zoneName;
+                craft.items.push_back(
+                    makeMissionItem(cargoId, made, q, stageIndex, src.mapId, src.zoneId,
+                                    src.zoneName, false));
+                craft.items.back().note = "Craft output";
+                appendStopWithGateways(trip, curMap, std::move(craft), tentative);
+                return made;
+            }
+            const int take = missionAvailable(src, cargoId, count);
+            if (take <= 0) return 0;
+            missionDebit(src, cargoId, take);
+            HorizonTripStop pk;
+            pk.kind = RouteStopKind::Pickup;
+            pk.mapId = src.mapId;
+            pk.zoneId = src.zoneId;
+            pk.zoneName = src.zoneName;
+            pk.x = src.zone->x;
+            pk.z = src.zone->z;
+            pk.reason = "Pick up " + cargoName + " @ " + src.zoneName;
+            pk.items.push_back(makeMissionItem(cargoId, take, q, stageIndex, src.mapId,
+                                               src.zoneId, src.zoneName, false));
+            appendStopWithGateways(trip, curMap, std::move(pk), tentative);
+            return take;
+        };
+
+        std::vector<std::string> itineraryQuests;
+        std::set<std::string> queuedQuests;
+        auto queueQuest = [&](const std::string& qid) {
+            if (qid.empty() || ctx.save.HasFinishedQuest(qid)) return;
+            if (questData.find(qid) == questData.end()) return;
+            if (queuedQuests.insert(qid).second) itineraryQuests.push_back(qid);
+        };
+        for (const HorizonUnlockStep& step : plan.unlockSteps) queueQuest(step.questId);
+        std::string targetQuestId = ctx.save.tracked;
+        if (targetQuestId.empty() || questData.find(targetQuestId) == questData.end()) {
+            for (const HorizonQuestForecast& qf : plan.quests) {
+                if (qf.locked || ctx.save.HasFinishedQuest(qf.questId)) continue;
+                if (qf.cargoNeeds.empty() && qf.remainingStages <= 0) continue;
+                targetQuestId = qf.questId;
+                break;
+            }
+        }
+        queueQuest(targetQuestId);
+
+        std::string itineraryMap = plan.currentMapId;
+        for (const std::string& qid : itineraryQuests) {
+            const auto qitData = questData.find(qid);
+            if (qitData == questData.end()) continue;
+            const Quest& q = *qitData->second.first;
+            const std::string homeMap = qitData->second.second;
+            const ObjectiveState* activeObj = nullptr;
+            for (const ObjectiveState& o : ctx.save.active) {
+                if (!o.finished && (o.id == q.id ||
+                                    SaveState::EqualsIgnoreCaseAscii(o.id, q.id))) {
+                    activeObj = &o;
+                    break;
+                }
+            }
+            const bool tracked = ctx.save.IsTrackedQuest(q.id);
+            const std::string qTitle = ctx.strings.QuestName(q.id, q.name);
+            int curStage = 0;
+            if (activeObj != nullptr) {
+                const int matched = MatchStage(q, activeObj->zones, activeObj);
+                curStage = matched >= 0 ? matched : 0;
+                if (activeObj->stageIndex >= 0) curStage = activeObj->stageIndex;
+            } else if (tracked) {
+                const int matched = MatchStage(q, ctx.save.trackedZones, nullptr);
+                if (matched >= 0) curStage = matched;
+            }
+            curStage = std::clamp(curStage, 0, std::max(0, static_cast<int>(q.stages.size()) - 1));
+            if (q.stages.empty()) continue;
+            const size_t startStage = activeObj != nullptr
+                                          ? static_cast<size_t>(curStage)
+                                          : 0;
+            auto addAcceptIfNeeded = [&](HorizonTrip& trip, bool tentative) {
+                if (activeObj != nullptr || q.giver.empty()) return;
+                const auto [gm, gz] = findZoneAny(q.giver, homeMap);
+                if (gz == nullptr) return;
+                HorizonTripStop acc;
+                acc.kind = RouteStopKind::Accept;
+                acc.mapId = gm;
+                acc.zoneId = q.giver;
+                acc.zoneName = ctx.strings.ZoneName(*gz);
+                acc.x = gz->x;
+                acc.z = gz->z;
+                acc.reason = "Accept " + qTitle;
+                HorizonTripItem accItem;
+                accItem.questId = q.id;
+                accItem.questTitle = qTitle;
+                accItem.note = "Accept task";
+                accItem.tracked = tracked;
+                acc.items.push_back(std::move(accItem));
+                appendStopWithGateways(trip, itineraryMap, std::move(acc), tentative);
+            };
+            for (size_t si = startStage; si < q.stages.size(); ++si) {
+                const QuestStage& st = q.stages[si];
+                HorizonTrip mt;
+                const bool tentative = !plan.trips.empty();
+                mt.tentative = tentative;
+                mt.pickupMapId = plan.currentMapId;
+                mt.pickupMapName = mapDisplay(plan.currentMapId);
+                mt.pickupX = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
+                mt.pickupZ = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
+                mt.capacitySlots = ctx.slotBudget;
+                mt.targetMapId = plan.currentMapId;
+                if (si == startStage) addAcceptIfNeeded(mt, tentative);
+
+                for (const StageDelivery& sd : st.deliveries) {
+                    if (sd.count <= 0 || sd.cargo.empty()) continue;
+                    const std::string deliveryMap = sd.map.empty() ? homeMap : sd.map;
+                    const LevelInfo* dlv = findLevel(deliveryMap);
+                    const Zone* deliveryZone = dlv ? dlv->FindZone(sd.zone) : nullptr;
+                    std::string deliveryZoneId = sd.zone;
+                    std::string deliveryZoneName;
+                    float dropX = 0.0f, dropZ = 0.0f;
+                    if (deliveryZone != nullptr) {
+                        deliveryZoneName = ctx.strings.ZoneName(*deliveryZone);
+                        dropX = deliveryZone->x;
+                        dropZ = deliveryZone->z;
+                    } else {
+                        const auto [dm, dzp] = findZoneAny(sd.zone, deliveryMap);
+                        if (dzp == nullptr) continue;
+                        deliveryZoneId = dzp->name;
+                        deliveryZoneName = ctx.strings.ZoneName(*dzp);
+                        dropX = dzp->x;
+                        dropZ = dzp->z;
+                    }
+                    int wantCount = sd.count;
+                    if (activeObj != nullptr && si == static_cast<size_t>(curStage)) {
+                        for (const CargoNeed& cn : activeObj->cargos) {
+                            if (cn.cargo != sd.cargo) continue;
+                            if (!cn.zone.empty() && cn.zone != sd.zone) continue;
+                            if (!cn.map.empty() && cn.map != deliveryMap) continue;
+                            wantCount = std::max(0, cn.aim - cn.cur);
+                            break;
+                        }
+                    }
+                    if (wantCount <= 0) continue;
+                    const int picked = addPickupChain(mt, sd.cargo, wantCount, q,
+                                                      static_cast<int>(si), tentative, 0,
+                                                      deliveryMap, itineraryMap);
+                    if (picked <= 0) continue;
+                    HorizonTripItem item = makeMissionItem(sd.cargo, picked, q,
+                                                           static_cast<int>(si), deliveryMap,
+                                                           deliveryZoneId, deliveryZoneName,
+                                                           tracked);
+                    mt.load.push_back(item);
+                    mt.loadUnits += picked;
+                    mt.loadSlots += item.slots;
+                    HorizonTripStop drop;
+                    drop.kind = RouteStopKind::Dropoff;
+                    drop.mapId = deliveryMap;
+                    drop.zoneId = deliveryZoneId;
+                    drop.zoneName = deliveryZoneName;
+                    drop.x = dropX;
+                    drop.z = dropZ;
+                    drop.reason = "Deliver " + item.cargoName + " @ " + deliveryZoneName;
+                    drop.items.push_back(item);
+                    appendStopWithGateways(mt, itineraryMap, std::move(drop), tentative);
+                }
+                auto appendVisit = [&](const std::string& mapId, const std::string& zoneId,
+                                       bool tentative) {
+                    const LevelInfo* vmap = findLevel(mapId);
+                    const Zone* vz = vmap ? vmap->FindZone(zoneId) : nullptr;
+                    std::string zm = mapId;
+                    if (vz == nullptr) {
+                        const auto [fm, fz] = findZoneAny(zoneId, mapId);
+                        if (fz == nullptr) return;
+                        zm = fm;
+                        vz = fz;
+                    }
+                    HorizonTripStop vs;
+                    vs.kind = RouteStopKind::Visit;
+                    vs.mapId = zm;
+                    vs.zoneId = vz->name;
+                    vs.zoneName = ctx.strings.ZoneName(*vz);
+                    vs.x = vz->x;
+                    vs.z = vz->z;
+                    vs.reason = "Visit " + vs.zoneName;
+                    appendStopWithGateways(mt, itineraryMap, std::move(vs), tentative);
+                };
+                for (const StageZoneRef& vr : st.visits) {
+                    appendVisit(vr.map.empty() ? homeMap : vr.map, vr.zone, tentative);
+                }
+                for (const StageZoneRef& ar : st.actions) {
+                    appendVisit(ar.map.empty() ? homeMap : ar.map, ar.zone, tentative);
+                }
+                if (st.deliveries.empty() && st.visits.empty() && st.actions.empty()) {
+                    for (const std::string& zid : st.zones) {
+                        appendVisit(homeMap, zid, tentative);
+                    }
+                }
+                if (mt.stops.empty()) continue;
+                mt.targetMapId = mt.stops.back().mapId;
+                mt.summary = "Mission: " + qTitle + " - Stage " + std::to_string(si + 1);
+                {
+                    float total = 0.0f;
+                    bool havePrev = ctx.gs.valid;
+                    std::string prevMap = plan.currentMapId;
+                    float px = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
+                    float pz = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
+                    for (const HorizonTripStop& stop : mt.stops) {
+                        if (havePrev) {
+                            if (stop.mapId == prevMap) {
+                                total += Dist2D(stop.x - px, stop.z - pz);
+                            } else {
+                                total += 350.0f;
+                            }
+                        }
+                        prevMap = stop.mapId;
+                        px = stop.x;
+                        pz = stop.z;
+                        havePrev = true;
+                    }
+                    mt.estimatedMeters = total;
+                    mt.estimatedMetersIsEstimate = true;
+                }
+                mt.index = static_cast<int>(plan.trips.size()) + 1;
+                plan.trips.push_back(std::move(mt));
+            }
+            simulatedFinished.insert(q.id);
         }
     }
 
@@ -2525,6 +3147,7 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
 }
 
 void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
+    if (ctx.routeMode != RouteMode::Hauling) return;
     // When cargo is already on the bed, ApplySmartOnboardMode owns the route;
     // do not add bulk-hub pickups behind it.
     if (ctx.out.onboardHold) return;
@@ -2609,7 +3232,7 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
     auto appendStop = [&](RouteStopKind kind, const std::string& zoneId, const std::string& zoneName,
                           float x, float z, const std::vector<RouteStopItem>& items,
                           int deltaSlots, bool isCraft, bool isGateway,
-                          const std::string& reason) {
+                          const std::string& reason, bool tentative = false) {
         if (hasStop(kind, zoneId)) return;
         RouteStop rs;
         rs.stepNumber = static_cast<int>(stops.size()) + 1;
@@ -2628,6 +3251,7 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         rs.isCraft = isCraft;
         rs.isGateway = isGateway;
         rs.isWorldCargo = false;
+        rs.tentative = tentative;
         rs.deltaSlots = deltaSlots;
         rs.items = items;
         rs.reason = reason;
@@ -2675,7 +3299,7 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
     if (!trip->hubZoneId.empty() && !tripCarriesHubStop) {
         appendStop(RouteStopKind::Pickup, trip->hubZoneId, trip->hubZoneName,
                    trip->pickupX, trip->pickupZ, toStopItems(trip->load),
-                   trip->loadSlots, false, false, "Load bulk haul");
+                   trip->loadSlots, false, false, "Load bulk haul", trip->tentative);
     }
     auto slotsOf = [](const std::vector<RouteStopItem>& items) {
         int total = 0;
@@ -2686,7 +3310,7 @@ void ApplyCampaignRouteToOutput(LogisticsBuildContext& ctx) {
         const std::vector<RouteStopItem> items = toStopItems(hs.items);
         const int stopSlots = hs.kind == RouteStopKind::Pickup ? slotsOf(items) : -slotsOf(items);
         appendStop(hs.kind, hs.zoneId, hs.zoneName, hs.x, hs.z, items, stopSlots, hs.isCraft,
-                   hs.isGateway, hs.reason);
+                   hs.isGateway, hs.reason, hs.tentative);
     }
     float px = ctx.gs.valid ? ctx.gs.position.x : trip->pickupX;
     float pz = ctx.gs.valid ? ctx.gs.position.z : trip->pickupZ;

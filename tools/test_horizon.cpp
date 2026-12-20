@@ -7948,6 +7948,471 @@ int main(int argc, char** argv) {
                      "missing cargo, mixed stops)\n";
     }
 
+    // --- 42. Extended itinerary: en-route second pickup (6 slots / one run / ~420m) with
+    //         per-leg capacity/stock validation, tentative replanning, and Mission chains
+    //         from campaign.unlockSteps with acceptance, visits, crafting and gateways. ----
+    {
+        auto mkZ = [](const std::string& id, const std::string& lbl, float x, float z,
+                      std::vector<std::string> types,
+                      std::vector<ZoneCargo> loads = {},
+                      const std::string& gwTo = {}, const std::string& gwZone = {}) {
+            Zone zn;
+            zn.name = id;
+            zn.label = lbl;
+            zn.x = x;
+            zn.z = z;
+            zn.types = std::move(types);
+            zn.typeMask = ComputeZoneTypeMask(zn.types);
+            zn.loads = std::move(loads);
+            zn.gatewayToMap = gwTo;
+            zn.gatewayToZone = gwZone;
+            return zn;
+        };
+
+        // 42a. North planks -> South beams -> Bridge -> Mill, 6 slots, one run.
+        LevelInfo h3Lvl;
+        h3Lvl.id = "level_suite42_haul_second";
+        h3Lvl.loaded = true;
+        h3Lvl.zones = {
+            mkZ("H3_NORTH", "North Lumber", 0.0f, 0.0f, {"pickup"},
+                {{"CargoWoodenPlanks", 2}}),
+            mkZ("H3_SOUTH", "South Yard", 150.0f, 0.0f, {"pickup"},
+                {{"CargoMetalPlanks", 2}}),
+            mkZ("H3_BRIDGE", "River Bridge", 150.0f, 150.0f, {"dropoff"}),
+            mkZ("H3_MILL", "Old Sawmill", 270.0f, 150.0f, {"dropoff"}),
+        };
+        for (size_t i = 0; i < h3Lvl.zones.size(); ++i) {
+            h3Lvl.zoneIndex[h3Lvl.zones[i].name] = i;
+        }
+        Quest h3Planks;
+        h3Planks.id = "H3_Q_PLANKS";
+        h3Planks.name = "Bridge Planks";
+        h3Planks.kind = "task";
+        QuestStage h3P0;
+        h3P0.deliveries = {{h3Lvl.id, "H3_BRIDGE", "CargoWoodenPlanks", 2}};
+        h3Planks.stages = {h3P0};
+        Quest h3Beams;
+        h3Beams.id = "H3_Q_BEAMS";
+        h3Beams.name = "Mill Beams";
+        h3Beams.kind = "task";
+        QuestStage h3B0;
+        h3B0.deliveries = {{h3Lvl.id, "H3_MILL", "CargoMetalPlanks", 2}};
+        h3Beams.stages = {h3B0};
+        h3Lvl.quests = {h3Planks, h3Beams};
+        h3Lvl.questIndex[h3Planks.id] = 0;
+        h3Lvl.questIndex[h3Beams.id] = 1;
+
+        GameState h3Gs;
+        h3Gs.valid = true;
+        h3Gs.levelId = h3Lvl.id;
+        h3Gs.position = {0.0f, 0.0f, 0.0f};
+        h3Gs.forward = {1.0f, 0.0f, 0.0f};
+
+        SaveState h3Save;
+        h3Save.valid = true;
+        h3Save.revision = 5100;
+        h3Save.lastLevel = h3Lvl.id;
+        h3Save.cargoTelemetryValid = true;
+        h3Save.cargoCapacityValid = true;
+        h3Save.truckCargoCapacity = 6;
+        h3Save.trailerCargoCapacity = 0;
+        h3Save.trailerAttached = false;
+
+        Config h3Cfg;
+        h3Cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        h3Cfg.haulScope = 1;
+        h3Cfg.routeSlotBudget = 6;
+        RoutePlannerState h3Plan;
+        h3Plan.levelId = h3Lvl.id;
+        h3Plan.routeMode = RouteMode::Hauling;
+        h3Plan.haulScope = 1;
+        h3Plan.slotBudget = 6;
+
+        const MapLogistics h3Logi =
+            BuildMapLogistics(h3Lvl, h3Gs, h3Save, h3Cfg, strings, {}, &h3Plan);
+        assert(h3Logi.campaign.valid);
+        assert(h3Logi.campaign.trips.size() == 1);
+        const HorizonTrip& h3Trip = h3Logi.campaign.trips.front();
+        assert(h3Trip.hasSecondPickup);
+        assert(h3Trip.hubZoneId == "H3_NORTH");
+        assert(h3Trip.secondHubZoneId == "H3_SOUTH");
+        assert(h3Trip.loadSlots == 6);
+        assert(h3Trip.loadUnits == 4);
+        int h3PlanksUnits = 0, h3BeamsUnits = 0;
+        for (const HorizonTripItem& it : h3Trip.load) {
+            if (it.cargoId == "CargoWoodenPlanks") h3PlanksUnits += it.count;
+            if (it.cargoId == "CargoMetalPlanks") h3BeamsUnits += it.count;
+        }
+        assert(h3PlanksUnits == 2 && h3BeamsUnits == 2);  // finite stock not over-claimed
+        // Capacity and rig/log compatibility at every leg, with no overpacking.
+        int carriedSlots = 0;
+        int pickupCount = 0;
+        int dropCount = 0;
+        std::vector<std::string> stopZones;
+        for (const HorizonTripStop& st : h3Trip.stops) {
+            stopZones.push_back(st.zoneId);
+            if (st.kind == RouteStopKind::Pickup) {
+                ++pickupCount;
+                for (const HorizonTripItem& it : st.items) {
+                    assert(!it.isLog);
+                    assert(it.slotsPerUnit == strings.CargoSlots(it.cargoId));
+                    carriedSlots += it.slots;
+                    if (st.zoneId == "H3_NORTH") assert(it.cargoId == "CargoWoodenPlanks");
+                    if (st.zoneId == "H3_SOUTH") assert(it.cargoId == "CargoMetalPlanks");
+                }
+            } else if (st.kind == RouteStopKind::Dropoff) {
+                ++dropCount;
+                int dropSlots = 0;
+                for (const HorizonTripItem& it : st.items) dropSlots += it.slots;
+                carriedSlots -= dropSlots;
+            }
+            assert(carriedSlots >= 0 && carriedSlots <= 6);
+        }
+        assert(pickupCount == 2 && dropCount == 2);
+        assert(stopZones.size() == 4);
+        assert(stopZones[0] == "H3_NORTH");
+        assert(stopZones[1] == "H3_SOUTH");
+        assert(stopZones[2] == "H3_BRIDGE");
+        assert(stopZones[3] == "H3_MILL");
+        assert(carriedSlots == 0);
+
+        // Connected straight-line replay of the proposed stop order (~420 m).
+        float h3Replay = 0.0f;
+        float px = h3Gs.position.x, pz = h3Gs.position.z;
+        for (const HorizonTripStop& st : h3Trip.stops) {
+            h3Replay += std::hypot(st.x - px, st.z - pz);
+            px = st.x;
+            pz = st.z;
+        }
+        assert(std::fabs(h3Trip.estimatedMeters - h3Replay) < 1.0f);
+        assert(h3Replay > 400.0f && h3Replay < 440.0f);
+        const RouteStop* h3PickupNorth = nullptr;
+        const RouteStop* h3PickupSouth = nullptr;
+        for (const RouteStop& st : h3Logi.route.stops) {
+            if (st.kind == RouteStopKind::Pickup && st.zoneId == "H3_NORTH") {
+                h3PickupNorth = &st;
+            }
+            if (st.kind == RouteStopKind::Pickup && st.zoneId == "H3_SOUTH") {
+                h3PickupSouth = &st;
+            }
+        }
+        assert(h3PickupNorth != nullptr && h3PickupSouth != nullptr);
+        assert(h3Logi.route.peakSlots == 6);
+        assert(h3Logi.loadPlan.valid && h3Logi.loadPlan.units == 4);
+
+        // One-hub default: when a single hub can cover all demand, no second pickup is added.
+        {
+            LevelInfo oneLvl = h3Lvl;
+            for (Zone& z : oneLvl.zones) {
+                if (z.name == "H3_NORTH") z.loads.push_back({"CargoMetalPlanks", 2});
+            }
+            const MapLogistics oneLogi =
+                BuildMapLogistics(oneLvl, h3Gs, h3Save, h3Cfg, strings, {}, &h3Plan);
+            assert(oneLogi.campaign.trips.size() == 1);
+            assert(!oneLogi.campaign.trips.front().hasSecondPickup);
+            int picks = 0;
+            for (const HorizonTripStop& st : oneLogi.campaign.trips.front().stops) {
+                if (st.kind == RouteStopKind::Pickup) ++picks;
+            }
+            assert(picks == 1);
+        }
+
+        // Tight capacity (5 slots): every leg stays within budget, and the later trip is
+        // tentative; changing actual job state replans the itinerary.
+        {
+            SaveState capSave = h3Save;
+            capSave.truckCargoCapacity = 5;
+            Config capCfg = h3Cfg;
+            capCfg.routeSlotBudget = 5;
+            RoutePlannerState capPlan = h3Plan;
+            capPlan.slotBudget = 5;
+            const MapLogistics capLogi =
+                BuildMapLogistics(h3Lvl, h3Gs, capSave, capCfg, strings, {}, &capPlan);
+            assert(capLogi.campaign.trips.size() == 2);
+            assert(!capLogi.campaign.trips[0].tentative);
+            assert(capLogi.campaign.trips[1].tentative);
+            for (const HorizonTrip& trip : capLogi.campaign.trips) {
+                int used = 0;
+                for (const HorizonTripStop& st : trip.stops) {
+                    if (st.kind == RouteStopKind::Pickup) {
+                        for (const HorizonTripItem& it : st.items) used += it.slots;
+                    } else if (st.kind == RouteStopKind::Dropoff) {
+                        for (const HorizonTripItem& it : st.items) used -= it.slots;
+                    }
+                    assert(used >= 0 && used <= 5);
+                }
+            }
+
+            SaveState replanSave = h3Save;
+            replanSave.finished.insert(h3Planks.id);  // planks already done -> replan tail
+            const MapLogistics replanLogi =
+                BuildMapLogistics(h3Lvl, h3Gs, replanSave, h3Cfg, strings, {}, &h3Plan);
+            assert(!replanLogi.campaign.trips.empty());
+            for (const HorizonTrip& trip : replanLogi.campaign.trips) {
+                for (const HorizonTripStop& st : trip.stops) {
+                    for (const HorizonTripItem& it : st.items) {
+                        assert(it.cargoId != "CargoWoodenPlanks");
+                    }
+                }
+            }
+        }
+
+        // Benchmark: repeat the two-pickup fixture build and print the average plan time.
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int kRuns = 20;
+            for (int i = 0; i < kRuns; ++i) {
+                const MapLogistics bench =
+                    BuildMapLogistics(h3Lvl, h3Gs, h3Save, h3Cfg, strings, {}, &h3Plan);
+                assert(bench.campaign.trips.size() == 1);
+                assert(bench.campaign.trips.front().hasSecondPickup);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double avgMs =
+                std::chrono::duration<double, std::milli>(t1 - t0).count() / kRuns;
+            std::cout << "[BENCH] Suite 42 second-pickup build avg=" << avgMs << " ms\n";
+            assert(avgMs < 250.0);
+        }
+
+        // 42b. Mission itinerary: tracked target is blocked behind an unlock quest that
+        //      unlocks a gateway and a new source. Simulate completion in unlockSteps order;
+        //      include acceptance, visits/actions, crafting, gateways, and tentative tail.
+        LevelInfo m3Lvl;
+        m3Lvl.id = "level_suite42_mission";
+        m3Lvl.loaded = true;
+        m3Lvl.mapX = 2000.0f;
+        m3Lvl.mapZ = 2000.0f;
+        Zone m3Factory;
+        m3Factory = mkZ("M3_FACTORY", "M3 Factory", 80.0f, 0.0f, {"pickup"});
+        CraftRecipe craftBeams;
+        craftBeams.output = "CargoMetalPlanks";
+        craftBeams.outCount = 1;
+        craftBeams.inputs = {{"CargoWoodenPlanks", 2}};
+        m3Factory.crafts.push_back(craftBeams);
+        m3Lvl.zones = {
+            mkZ("M3_GIVER", "M3 Giver", 0.0f, 0.0f, {"objective"}),
+            mkZ("M3_SOURCE", "M3 Concrete Yard", 20.0f, 0.0f, {"pickup"},
+                {{"CargoConcreteBlocks", -1}}),
+            mkZ("M3_RAW", "M3 Raw Wood", 30.0f, 0.0f, {"pickup"},
+                {{"CargoWoodenPlanks", -1}}),
+            m3Factory,
+            mkZ("M3_UNLOCK_SOURCE", "M3 Bricks Yard", 60.0f, 0.0f, {"pickup"}),
+            mkZ("M3_DROP", "M3 Build Site", 200.0f, 0.0f, {"dropoff"}),
+            mkZ("M3_VISIT", "M3 Lookout", 150.0f, 60.0f, {"visit"}),
+            mkZ("M3_ACTION", "M3 Survey Point", 170.0f, -60.0f, {"visit"}),
+            mkZ("M3_GW", "M3 Gateway", 250.0f, 0.0f, {"gateway"}, {},
+                "level_suite42_mission_sib", "S3_GW"),
+        };
+        for (size_t i = 0; i < m3Lvl.zones.size(); ++i) {
+            m3Lvl.zoneIndex[m3Lvl.zones[i].name] = i;
+        }
+
+        LevelInfo m3Sib;
+        m3Sib.id = "level_suite42_mission_sib";
+        m3Sib.loaded = true;
+        m3Sib.mapX = 2000.0f;
+        m3Sib.mapZ = 2000.0f;
+        m3Sib.zones = {
+            mkZ("S3_GW", "S3 Gateway", 0.0f, 0.0f, {"gateway"}, {},
+                m3Lvl.id, "M3_GW"),
+            mkZ("S3_DROP", "S3 Remote Drop", 200.0f, 0.0f, {"dropoff"}),
+        };
+        for (size_t i = 0; i < m3Sib.zones.size(); ++i) {
+            m3Sib.zoneIndex[m3Sib.zones[i].name] = i;
+        }
+
+        Quest m3Unlock;
+        m3Unlock.id = "M3_Q_UNLOCK";
+        m3Unlock.name = "Unlock Bricks & Gateway";
+        m3Unlock.kind = "task";
+        m3Unlock.giver = "M3_GIVER";
+        QuestStage m3U0;
+        m3U0.zones = {"M3_DROP"};
+        m3U0.deliveries = {
+            {m3Lvl.id, "M3_DROP", "CargoConcreteBlocks", 1}};
+        m3Unlock.stages = {m3U0};
+        QuestUnlock m3UGw;
+        m3UGw.map = m3Lvl.id;
+        m3UGw.zone = "M3_GW";
+        m3UGw.kind = "gateway";
+        m3Unlock.unlocks.push_back(m3UGw);
+        QuestUnlock m3USupply;
+        m3USupply.map = m3Lvl.id;
+        m3USupply.zone = "M3_UNLOCK_SOURCE";
+        m3USupply.kind = "supply";
+        m3USupply.loads = {{"CargoBricks", -1}};
+        m3Unlock.unlocks.push_back(m3USupply);
+
+        Quest m3Target;
+        m3Target.id = "M3_Q_TARGET";
+        m3Target.name = "M3 Main Build";
+        m3Target.kind = "task";
+        m3Target.giver = "M3_GIVER";
+        m3Target.blockers = {"M3_Q_UNLOCK"};
+        QuestStage m3T0;
+        m3T0.zones = {"S3_DROP"};
+        m3T0.deliveries = {
+            {m3Sib.id, "S3_DROP", "CargoBricks", 1}};
+        QuestStage m3T1;
+        m3T1.zones = {"M3_DROP"};
+        m3T1.deliveries = {
+            {m3Lvl.id, "M3_DROP", "CargoMetalPlanks", 1}};
+        m3T1.visits = {StageZoneRef{m3Lvl.id, "M3_VISIT"}};
+        m3T1.actions = {StageZoneRef{m3Lvl.id, "M3_ACTION"}};
+        m3Target.stages = {m3T0, m3T1};
+
+        m3Lvl.quests = {m3Unlock, m3Target};
+        m3Lvl.questIndex[m3Unlock.id] = 0;
+        m3Lvl.questIndex[m3Target.id] = 1;
+        std::vector<LevelInfo> m3Sibs{m3Sib};
+
+        GameState m3Gs;
+        m3Gs.valid = true;
+        m3Gs.levelId = m3Lvl.id;
+        m3Gs.position = {0.0f, 0.0f, 0.0f};
+        m3Gs.forward = {1.0f, 0.0f, 0.0f};
+
+        SaveState m3Save;
+        m3Save.valid = true;
+        m3Save.revision = 5200;
+        m3Save.lastLevel = m3Lvl.id;
+        m3Save.cargoTelemetryValid = true;
+        m3Save.cargoCapacityValid = true;
+        m3Save.truckCargoCapacity = 4;
+        m3Save.tracked = m3Target.id;
+        m3Save.trackedMap = m3Lvl.id;
+        m3Save.trackedMaps.insert(m3Lvl.id);
+
+        Config m3Cfg;
+        m3Cfg.routeMode = static_cast<int>(RouteMode::Mission);
+        m3Cfg.haulScope = 1;
+        RoutePlannerState m3Plan;
+        m3Plan.levelId = m3Lvl.id;
+        m3Plan.routeMode = RouteMode::Mission;
+        m3Plan.slotBudget = 4;
+
+        const MapLogistics m3Logi =
+            BuildMapLogistics(m3Lvl, m3Gs, m3Save, m3Cfg, strings, m3Sibs, &m3Plan);
+        assert(m3Logi.campaign.valid);
+        const HorizonUnlockStep* unlockStep = nullptr;
+        for (const HorizonUnlockStep& step : m3Logi.campaign.unlockSteps) {
+            if (step.questId == m3Unlock.id) unlockStep = &step;
+        }
+        assert(unlockStep != nullptr);
+        assert(m3Logi.campaign.trips.size() >= 3);
+        assert(!m3Logi.campaign.trips.front().tentative);
+        for (size_t ti = 1; ti < m3Logi.campaign.trips.size(); ++ti) {
+            assert(m3Logi.campaign.trips[ti].tentative);
+            for (const HorizonTripStop& st : m3Logi.campaign.trips[ti].stops) {
+                assert(st.tentative);
+            }
+        }
+
+        auto tripHasStop = [](const HorizonTrip& trip, RouteStopKind kind,
+                              const std::string& zoneId, const std::string& cargoId = {},
+                              bool* isCraftOut = nullptr) {
+            for (const HorizonTripStop& st : trip.stops) {
+                if (st.kind != kind || st.zoneId != zoneId) continue;
+                if (!cargoId.empty()) {
+                    bool cargoMatch = false;
+                    for (const HorizonTripItem& it : st.items) {
+                        if (it.cargoId == cargoId) cargoMatch = true;
+                    }
+                    if (!cargoMatch) continue;
+                }
+                if (isCraftOut != nullptr) *isCraftOut = st.isCraft;
+                return true;
+            }
+            return false;
+        };
+        auto findTripWithStop = [&](RouteStopKind kind, const std::string& zoneId,
+                                    const std::string& cargoId = {}) -> int {
+            for (size_t ti = 0; ti < m3Logi.campaign.trips.size(); ++ti) {
+                if (tripHasStop(m3Logi.campaign.trips[ti], kind, zoneId, cargoId)) {
+                    return static_cast<int>(ti);
+                }
+            }
+            return -1;
+        };
+        const int unlockTripIdx = findTripWithStop(RouteStopKind::Accept, "M3_GIVER");
+        const int remoteBrickPickupIdx =
+            findTripWithStop(RouteStopKind::Pickup, "M3_UNLOCK_SOURCE", "CargoBricks");
+        const int remoteBrickDropIdx =
+            findTripWithStop(RouteStopKind::Dropoff, "S3_DROP", "CargoBricks");
+        const int rawPickupIdx =
+            findTripWithStop(RouteStopKind::Pickup, "M3_RAW", "CargoWoodenPlanks");
+        const int craftIdx =
+            findTripWithStop(RouteStopKind::Pickup, "M3_FACTORY", "CargoMetalPlanks");
+        const int planksDropIdx =
+            findTripWithStop(RouteStopKind::Dropoff, "M3_DROP", "CargoMetalPlanks");
+        const int visitIdx = findTripWithStop(RouteStopKind::Visit, "M3_VISIT");
+        const int actionIdx = findTripWithStop(RouteStopKind::Visit, "M3_ACTION");
+        assert(unlockTripIdx >= 0);
+        assert(remoteBrickPickupIdx >= 0);
+        assert(remoteBrickDropIdx >= 0 && remoteBrickDropIdx >= remoteBrickPickupIdx);
+        assert(rawPickupIdx >= 0);
+        assert(craftIdx >= 0);
+        assert(planksDropIdx >= 0 && planksDropIdx >= craftIdx);
+        assert(visitIdx >= 0);
+        assert(actionIdx >= 0);
+        bool craftFlag = false;
+        assert(tripHasStop(m3Logi.campaign.trips[static_cast<size_t>(craftIdx)],
+                           RouteStopKind::Pickup, "M3_FACTORY", "CargoMetalPlanks",
+                           &craftFlag));
+        assert(craftFlag);
+        // Prerequisite unlock trip precedes the target work; target remote leg has a gateway.
+        assert(unlockTripIdx < remoteBrickPickupIdx || unlockTripIdx < remoteBrickDropIdx);
+        bool sawGateway = false;
+        for (const HorizonTripStop& st : m3Logi.campaign.trips[static_cast<size_t>(remoteBrickDropIdx)].stops) {
+            if (st.isGateway) sawGateway = true;
+        }
+        assert(sawGateway);
+        // Raw wood pickup count matches craft recipe input (2 Wooden Planks for 1 Beams).
+        bool sawRawTwo = false;
+        for (const HorizonTripStop& st :
+             m3Logi.campaign.trips[static_cast<size_t>(rawPickupIdx)].stops) {
+            if (st.kind == RouteStopKind::Pickup && st.zoneId == "M3_RAW") {
+                for (const HorizonTripItem& it : st.items) {
+                    if (it.cargoId == "CargoWoodenPlanks" && it.count == 2) sawRawTwo = true;
+                }
+            }
+        }
+        assert(sawRawTwo);
+
+        // Replan on actual stage completion: finishing the unlock quest removes its trips,
+        // keeps the tracked target active from stage 0, and replans the tentative tail.
+        SaveState m3After = m3Save;
+        m3After.revision = 5201;
+        m3After.finished.insert(m3Unlock.id);
+        ObjectiveState m3Obj;
+        m3Obj.id = m3Target.id;
+        m3Obj.map = m3Lvl.id;
+        m3Obj.stageIndex = 0;
+        m3Obj.zones = {"S3_DROP"};
+        m3Obj.cargos.push_back(
+            CargoNeed{m3Sib.id, "S3_DROP", "CargoBricks", 0, 1, 0});
+        m3After.active.push_back(m3Obj);
+        const MapLogistics m3Replan =
+            BuildMapLogistics(m3Lvl, m3Gs, m3After, m3Cfg, strings, m3Sibs, &m3Plan);
+        bool sawUnlockTripAfter = false;
+        for (const HorizonTrip& trip : m3Replan.campaign.trips) {
+            for (const HorizonTripStop& st : trip.stops) {
+                for (const HorizonTripItem& it : st.items) {
+                    if (it.questId == m3Unlock.id) sawUnlockTripAfter = true;
+                }
+            }
+        }
+        assert(!sawUnlockTripAfter);
+        assert(!m3Replan.campaign.trips.empty());
+        assert(!m3Replan.campaign.trips.front().tentative);
+
+        std::cout << "[PASS] Suite 42: Extended itinerary verified (6 slots North->South->"
+                     "Bridge->Mill 1 run, replay="
+                  << static_cast<int>(h3Replay) << "m; per-leg capacity/stock; 2-trip tight "
+                     "capacity tentative replan; Mission unlock chain -> acceptance/visit/"
+                     "action/craft/gateway/new source simulation)\n";
+    }
+
     ImGui::DestroyContext();
     return 0;
 }

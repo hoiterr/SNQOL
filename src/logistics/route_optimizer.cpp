@@ -2596,6 +2596,30 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
 
     if (!bulkStops.empty()) {
         RoutePlan& plan = ctx.out.route;
+        // Drop auto-suggested legacy cargo stops whose (cargo, quest) work is owned by the
+        // chosen campaign trip, so its pickup/dropoff order (including an en-route second
+        // pickup) and per-leg capacity are preserved. Tracked/off-hub work is never removed.
+        std::set<std::pair<std::string, std::string>> bulkKeys;
+        for (const RouteStop& bs : bulkStops) {
+            if (bs.kind != RouteStopKind::Pickup && bs.kind != RouteStopKind::Dropoff) {
+                continue;
+            }
+            for (const RouteStopItem& bi : bs.items) {
+                bulkKeys.emplace(bi.cargoId, bi.questId);
+            }
+        }
+        std::erase_if(plan.stops, [&](const RouteStop& rs) {
+            if (rs.completed) return false;
+            if (rs.kind != RouteStopKind::Pickup && rs.kind != RouteStopKind::Dropoff) {
+                return false;
+            }
+            if (rs.items.empty()) return false;
+            for (const RouteStopItem& ri : rs.items) {
+                if (ri.isTracked) return false;
+                if (bulkKeys.count(std::make_pair(ri.cargoId, ri.questId)) != 0) return true;
+            }
+            return false;
+        });
         // The legacy optimizer may have produced a route with every stop already completed,
         // giving activeStopIndex == -1. Appended bulk stops are pending, so recompute the
         // active stop from completion state after the merge.
@@ -2666,6 +2690,7 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                         rs.deltaSlots =
                             (rs.kind == RouteStopKind::Pickup) ? slotsSum : -slotsSum;
                         rs.detail = std::move(detail);
+                        rs.tentative = bs.tentative;
                         return true;
                     }
                 }

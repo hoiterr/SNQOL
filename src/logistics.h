@@ -460,6 +460,7 @@ struct RouteStop {
     bool isGateway = false;
     bool isWorldCargo = false;
     bool isPreloadedTrailer = false;
+    bool tentative = false;  // later itinerary stop, replan if earlier state changes
     std::string craftRecipeHint;
     std::vector<Vec2> legPoints;  // road-following world polyline from prev stop/player -> this stop
     std::vector<RouteStopItem> items;
@@ -677,6 +678,7 @@ struct HorizonTripStop {
     bool isGateway = false;
     bool isCraft = false;
     bool needsTrailer = false;
+    bool tentative = false;  // later stage/quest stop; replan if earlier state changes
     std::vector<HorizonTripItem> items;
     std::string reason;
 };
@@ -697,6 +699,12 @@ struct HorizonTrip {
     bool hasLogs = false;
     bool needsTrailer = false;
     bool overCapacity = false;
+    bool tentative = false;
+    bool hasSecondPickup = false;
+    std::string secondHubZoneId;
+    std::string secondHubZoneName;
+    float secondPickupX = 0.0f;
+    float secondPickupZ = 0.0f;
     std::string trailerName;
     bool hasTrailerPos = false;
     float trailerX = 0.0f;
