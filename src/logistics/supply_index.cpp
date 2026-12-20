@@ -654,7 +654,9 @@ static void AddStagedCargoSources(LogisticsBuildContext& ctx) {
         bool dup = false;
         for (LocalSource& ex : vec) {
             if (ex.isStaged && ex.zone == z) {
-                ex.stock = std::max(ex.stock, src.stock);
+                // Multiple confirmed lots at one spot share the same retrieval source.
+                ex.stock += src.stock;
+                src.stock = ex.stock;
                 dup = true;
                 break;
             }
@@ -664,6 +666,8 @@ static void AddStagedCargoSources(LogisticsBuildContext& ctx) {
         if (bit == ctx.sources.best.end() ||
             (!bit->second.isCraft && src.dist < bit->second.dist)) {
             ctx.sources.best[rec.cargoId] = src;
+        } else if (bit->second.isStaged && bit->second.zone == z) {
+            bit->second.stock = src.stock;
         }
     }
 }
@@ -976,11 +980,9 @@ RemoteCandidate FindRemoteSource(const LogisticsBuildContext& ctx, const std::st
     return best;
 }
 
-bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
-                         const std::string& cargoId, int quantity) {
-    if (!src.isStaged || src.zone == nullptr || quantity <= 0) return false;
-    const std::string locationId =
-        src.stagedLocationId.empty() ? src.zone->name : src.stagedLocationId;
+static bool ReserveStagedAtLocation(LogisticsBuildContext& ctx, const std::string& locationId,
+                                    const std::string& cargoId, int quantity) {
+    if (quantity <= 0) return true;
     if (!ReserveStagedCargo(ctx.out.stagedCargo, ctx.level.id, locationId, cargoId, quantity)) {
         return false;
     }
@@ -988,23 +990,38 @@ bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
     for (const StagedCargoRecord& rec : ctx.out.stagedCargo) {
         if (rec.mapId == ctx.level.id && rec.locationId == locationId &&
             rec.cargoId == cargoId) {
-            avail = rec.Available();
-            break;
+            avail += rec.Available();
         }
     }
     if (auto it = ctx.sources.all.find(cargoId); it != ctx.sources.all.end()) {
         for (LocalSource& ls : it->second) {
-            if (ls.isStaged && ls.zone != nullptr && ls.zone->name == src.zone->name) {
+            if (ls.isStaged && ls.zone != nullptr && ls.zone->name == locationId) {
                 ls.stock = avail;
             }
         }
     }
     if (auto bit = ctx.sources.best.find(cargoId);
         bit != ctx.sources.best.end() && bit->second.isStaged && bit->second.zone != nullptr &&
-        bit->second.zone->name == src.zone->name) {
+        bit->second.zone->name == locationId) {
         bit->second.stock = avail;
     }
     return true;
+}
+
+bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
+                         const std::string& cargoId, int quantity) {
+    if (!src.isStaged || src.zone == nullptr || quantity <= 0) return false;
+    const std::string locationId =
+        src.stagedLocationId.empty() ? src.zone->name : src.stagedLocationId;
+    return ReserveStagedAtLocation(ctx, locationId, cargoId, quantity);
+}
+
+bool ReserveStagedTripPickup(LogisticsBuildContext& ctx, const std::string& mapId,
+                             const std::string& locationId, const std::string& cargoId,
+                             int quantity) {
+    if (quantity <= 0) return true;
+    if (mapId != ctx.level.id) return false;
+    return ReserveStagedAtLocation(ctx, locationId, cargoId, quantity);
 }
 
 const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std::string& cargoId,

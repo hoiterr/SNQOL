@@ -658,6 +658,7 @@ struct HorizonTripItem {
     bool needsAccept = false;
     bool needsGiver = false;
     bool isCraftInput = false;
+    bool isStagedSource = false;  // retrieved from confirmed staged cargo at this location
     std::string craftTargetZoneId;
     std::string questId;
     std::string questTitle;
@@ -797,6 +798,7 @@ struct LogisticsBuildTimings {
 struct StagedCargoRecord {
     std::string mapId;
     std::string locationId;
+    std::string lotId;
     std::string locationName;
     std::string cargoId;
     std::string cargoName;
@@ -824,11 +826,25 @@ struct StagedCargoRecord {
 std::vector<StagedCargoRecord> ReconcileStagedCargo(
     const SaveState& save, const LevelInfo& level, const StringTable& strings,
     const std::vector<LevelInfo>& siblings = {});
+// Pure evidence ingestion contract: normalizes a stable lot identity and marks an older
+// record for the same lot cleared when its map/location/cargo changed. This is the single
+// write path future UI/game producers should call before storing SaveState.stagedCargoEvidence.
+bool UpsertStagedCargoEvidence(std::vector<StagedCargoEvidence>& evidence,
+                               StagedCargoEvidence incoming);
+// Pure retrieval sync contract: debits/clears staged evidence and adds the retrieved units
+// to packed carried cargo so the ledger neither re-suggests the staged source nor credits
+// them as delivered.
+bool RecordStagedCargoRetrieval(std::vector<StagedCargoEvidence>& evidence,
+                                std::unordered_map<std::string, CarriedCargo>& carriedCargos,
+                                const std::string& mapId, const std::string& locationId,
+                                const std::string& cargoId, int quantity, uint64_t revision);
 bool ReserveStagedCargo(std::vector<StagedCargoRecord>& records, const std::string& mapId,
                         const std::string& locationId, const std::string& cargoId, int quantity);
 void ReleaseStagedReservations(std::vector<StagedCargoRecord>& records);
 bool StageTargetActiveAtArrival(const LevelInfo* level, const SaveState& save,
-                                const std::string& questId, int stageIndex);
+                                const std::string& questId, int stageIndex,
+                                const std::string& stopZoneId = {},
+                                const std::string& cargoId = {});
 void RecheckRouteStopArrivalFlags(RouteStop& stop, const LevelInfo* level, const SaveState& save);
 
 struct MapLogistics {

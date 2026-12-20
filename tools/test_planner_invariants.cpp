@@ -866,6 +866,562 @@ void TestHaulCoverage(StringTable& st) {
     }
 }
 
+StagedCargoEvidence ConfirmedEvidence(const std::string& mapId, const std::string& locationId,
+                                      const std::string& cargoId, int quantity,
+                                      uint64_t revision) {
+    StagedCargoEvidence ev;
+    ev.mapId = mapId;
+    ev.locationId = locationId;
+    ev.cargoId = cargoId;
+    ev.quantity = quantity;
+    ev.observed = true;
+    ev.userConfirmed = true;
+    ev.recoverable = true;
+    ev.reachable = true;
+    ev.unloadReloadFeasible = true;
+    ev.evidenceRevision = revision;
+    return ev;
+}
+
+LevelInfo StagingLevel() {
+    LevelInfo lvl;
+    lvl.id = "level_invariant_stage";
+    lvl.loaded = true;
+    lvl.zones = {
+        MkZone("ST_HUB", "Staging Warehouse", 0.0f, 0.0f, {"pickup"},
+               {{"CargoWoodenPlanks", -1}, {"CargoBricks", -1}}),
+        MkZone("ST_STAGE", "Staging Spot", 150.0f, 0.0f, {"dropoff"}),
+        MkZone("ST_DROP", "Build Site", 300.0f, 0.0f, {"dropoff"}),
+    };
+    for (size_t i = 0; i < lvl.zones.size(); ++i) {
+        lvl.zoneIndex[lvl.zones[i].name] = i;
+    }
+    Quest q;
+    q.id = "ST_Q_ACTIVE";
+    q.name = "Staged Delivery";
+    q.kind = "task";
+    QuestStage s0;
+    s0.deliveries = {{lvl.id, "ST_DROP", "CargoWoodenPlanks", 2}};
+    q.stages = {s0};
+    lvl.quests = {q};
+    lvl.questIndex[q.id] = 0;
+    return lvl;
+}
+
+void TestStagingEvidence(StringTable& st) {
+    const LevelInfo lvl = StagingLevel();
+
+    // Contradictory same-revision observations must never splice feasibility flags.
+    {
+        const std::string name = "staging.contradictory_evidence_is_unknown";
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7000;
+        sv.lastLevel = lvl.id;
+        StagedCargoEvidence a =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision);
+        StagedCargoEvidence b = a;
+        a.unloadReloadFeasible = false;
+        b.reachable = false;
+        b.unloadReloadFeasible = true;
+        sv.stagedCargoEvidence = {a, b};
+        std::vector<StagedCargoRecord> recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1, name, "expected one merged record");
+        if (!recs.empty()) {
+            Check(!recs[0].Usable(), name, "contradictory record became usable");
+            Check(recs[0].Available() == 0, name, "contradictory record offered stock");
+            Check(!ReserveStagedCargo(recs, lvl.id, "ST_STAGE", "CargoWoodenPlanks", 1),
+                  name, "contradictory record was reserved");
+        }
+    }
+
+    // Unrelated save revision changes must not stale user-confirmed evidence; cleared does.
+    {
+        const std::string name = "staging.confirmed_survives_unrelated_save_revision";
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7001;
+        sv.lastLevel = lvl.id;
+        sv.stagedCargoEvidence = {
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, 7000)};
+        std::vector<StagedCargoRecord> recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1, name, "expected one record");
+        if (!recs.empty()) {
+            Check(!recs[0].stale, name, "confirmed evidence staled on unrelated save");
+            Check(recs[0].Usable(), name, "confirmed evidence not usable after unrelated save");
+            Check(recs[0].Available() == 2, name, "confirmed stock unavailable");
+        }
+        sv.stagedCargoEvidence[0].cleared = true;
+        recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1 && recs[0].stale, name,
+              "cleared evidence did not stale");
+        Check(recs.empty() || recs[0].Available() == 0, name,
+              "cleared evidence still offered stock");
+
+        // Unconfirmed observed evidence still ages out with a new save revision.
+        StagedCargoEvidence obs =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, 7000);
+        obs.userConfirmed = false;
+        sv.stagedCargoEvidence = {obs};
+        recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1 && recs[0].stale, name,
+              "unconfirmed stale observation should age out");
+    }
+
+    // Confirmed evidence must still require every feasibility flag from one record.
+    {
+        const std::string name = "staging.unavailable_unrecoverable_never_used";
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7002;
+        sv.lastLevel = lvl.id;
+        StagedCargoEvidence ev =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision);
+        ev.reachable = false;
+        sv.stagedCargoEvidence = {ev};
+        auto recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1 && !recs[0].Usable(), name,
+              "unreachable staged stock usable");
+        ev = ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision);
+        ev.unloadReloadFeasible = false;
+        sv.stagedCargoEvidence = {ev};
+        recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 1 && !recs[0].Usable(), name,
+              "infeasible unload/reload staged stock usable");
+    }
+
+    // Distinct lots at the same place/cargo must not OR their flags or max quantities.
+    {
+        const std::string name = "staging.distinct_lots_never_spliced";
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7003;
+        sv.lastLevel = lvl.id;
+        StagedCargoEvidence good =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 1, sv.revision);
+        good.lotId = "LOT_GOOD";
+        StagedCargoEvidence bad = good;
+        bad.lotId = "LOT_BAD";
+        bad.quantity = 5;
+        bad.reachable = false;
+        sv.stagedCargoEvidence = {good, bad};
+        auto recs = ReconcileStagedCargo(sv, lvl, st);
+        Check(recs.size() == 2, name,
+              "distinct lots merged, records=" + std::to_string(recs.size()));
+        int usableUnits = 0;
+        for (const StagedCargoRecord& r : recs) usableUnits += r.Available();
+        Check(usableUnits == 1, name,
+              "distinct lots spliced/maxed, usable=" + std::to_string(usableUnits));
+        Check(!ReserveStagedCargo(recs, lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2), name,
+              "reserved across unusable lot");
+        Check(ReserveStagedCargo(recs, lvl.id, "ST_STAGE", "CargoWoodenPlanks", 1), name,
+              "usable lot could not be reserved");
+
+        StagedCargoEvidence good2 = good;
+        good2.lotId = "LOT_GOOD2";
+        bad.reachable = true;
+        bad.quantity = 1;
+        sv.stagedCargoEvidence = {good, good2};
+        recs = ReconcileStagedCargo(sv, lvl, st);
+        ReleaseStagedReservations(recs);
+        Check(ReserveStagedCargo(recs, lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2), name,
+              "reserve across two usable lots failed");
+        int reservedTotal = 0;
+        for (const StagedCargoRecord& r : recs) reservedTotal += r.reserved;
+        Check(reservedTotal == 2, name,
+              "reserved total=" + std::to_string(reservedTotal));
+    }
+
+    // Evidence ingestion/retrieval pure contracts: stable lot, explicit invalidation,
+    // packed cargo sync after retrieval.
+    {
+        const std::string name = "staging.evidence_ingestion_and_retrieval_sync";
+        std::vector<StagedCargoEvidence> evs;
+        StagedCargoEvidence incoming =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, 7010);
+        incoming.lotId = "LOT_A";
+        Check(UpsertStagedCargoEvidence(evs, incoming), name, "initial upsert failed");
+        Check(evs.size() == 1 && evs[0].lotId == "LOT_A", name,
+              "stable lot identity not stored");
+        StagedCargoEvidence confirmed = incoming;
+        confirmed.userConfirmed = true;
+        confirmed.evidenceRevision = 7011;
+        Check(UpsertStagedCargoEvidence(evs, confirmed), name, "confirmation upsert failed");
+        Check(evs.size() == 1, name, "same lot upsert duplicated record");
+        // Same lot moves to a different location/cargo: old record must be explicitly cleared.
+        StagedCargoEvidence moved = confirmed;
+        moved.locationId = "ST_DROP";
+        moved.cargoId = "CargoBricks";
+        moved.quantity = 1;
+        moved.evidenceRevision = 7012;
+        Check(UpsertStagedCargoEvidence(evs, moved), name, "move upsert failed");
+        Check(evs.size() == 2, name, "moved lot did not retain cleared old record");
+        bool oldCleared = false;
+        for (const StagedCargoEvidence& e : evs) {
+            if (e.locationId == "ST_STAGE" && e.cleared) oldCleared = true;
+        }
+        Check(oldCleared, name, "old lot location not explicitly invalidated");
+
+        std::unordered_map<std::string, CarriedCargo> carried;
+        Check(RecordStagedCargoRetrieval(evs, carried, lvl.id, "ST_DROP", "CargoBricks", 1,
+                                         7013),
+              name, "retrieval sync failed");
+        bool movedCleared = false;
+        for (const StagedCargoEvidence& e : evs) {
+            if (e.locationId == "ST_DROP" && e.cargoId == "CargoBricks") {
+                movedCleared = e.cleared && e.quantity == 0;
+            }
+        }
+        Check(movedCleared, name, "retrieved evidence not cleared");
+        Check(carried["CargoBricks"].packedCount == 1, name,
+              "retrieved cargo not synced into packed carried cargo");
+        Check(!RecordStagedCargoRetrieval(evs, carried, lvl.id, "ST_DROP", "CargoBricks", 1,
+                                          7014),
+              name, "second retrieval consumed cleared evidence");
+    }
+}
+
+void TestStagingArrival(StringTable& st) {
+    LevelInfo lvl;
+    lvl.id = "level_invariant_arrival";
+    lvl.loaded = true;
+    lvl.zones = {
+        MkZone("Z0", "Zone 0", 0.0f, 0.0f, {"dropoff"}),
+        MkZone("Z1", "Zone 1", 100.0f, 0.0f, {"dropoff"}),
+    };
+    lvl.zoneIndex["Z0"] = 0;
+    lvl.zoneIndex["Z1"] = 1;
+    Quest q;
+    q.id = "Q_ARRIVE";
+    q.kind = "task";
+    QuestStage s0;
+    s0.deliveries = {{lvl.id, "Z0", "CargoWoodenPlanks", 1}};
+    QuestStage s1;
+    s1.deliveries = {{lvl.id, "Z1", "CargoWoodenPlanks", 1}};
+    q.stages = {s0, s1};
+    lvl.quests = {q};
+    lvl.questIndex[q.id] = 0;
+
+    SaveState sv;
+    sv.valid = true;
+    sv.revision = 7100;
+    sv.lastLevel = lvl.id;
+    ObjectiveState obj;
+    obj.id = q.id;
+    obj.map = lvl.id;
+    obj.stageIndex = 1;
+    obj.zones = {"Z1"};
+    obj.cargos.push_back(
+        CargoNeed{lvl.id, "Z1", "CargoWoodenPlanks", 0, 1, 0});
+    sv.active = {obj};
+
+    {
+        const std::string name = "arrival.past_and_unknown_stage_never_deliver";
+        Check(!StageTargetActiveAtArrival(&lvl, sv, q.id, 0), name,
+              "past stage treated as active delivery");
+        Check(StageTargetActiveAtArrival(&lvl, sv, q.id, 1), name,
+              "active stage not recognized");
+        Check(!StageTargetActiveAtArrival(&lvl, sv, "NoSuchQuest", 0), name,
+              "unknown quest with level treated as active");
+        Check(!StageTargetActiveAtArrival(nullptr, sv, "NoSuchQuest", 0), name,
+              "unknown quest without level treated as active");
+        SaveState finished = sv;
+        finished.finished.insert(q.id);
+        Check(!StageTargetActiveAtArrival(&lvl, finished, q.id, 1), name,
+              "finished quest treated as active");
+        Check(StageTargetActiveAtArrival(&lvl, sv, q.id, 1, "Z1", "CargoWoodenPlanks"),
+              name, "matching outstanding need not recognized");
+        Check(!StageTargetActiveAtArrival(&lvl, sv, q.id, 1, "Z0", "CargoWoodenPlanks"),
+              name, "wrong stop location treated as outstanding need");
+        Check(!StageTargetActiveAtArrival(&lvl, sv, q.id, 1, "Z1", "CargoBricks"),
+              name, "wrong cargo type treated as outstanding need");
+        SaveState fulfilled = sv;
+        fulfilled.active[0].cargos[0].cur = 1;
+        Check(!StageTargetActiveAtArrival(&lvl, fulfilled, q.id, 1, "Z1",
+                                          "CargoWoodenPlanks"),
+              name, "fulfilled need still treated as active");
+    }
+
+    {
+        const std::string name = "arrival.recheck_keeps_past_stage_staging";
+        RouteStop stop;
+        stop.kind = RouteStopKind::Dropoff;
+        stop.zoneId = "Z1";
+        RouteStopItem past;
+        past.cargoId = "CargoWoodenPlanks";
+        past.count = 1;
+        past.slots = 1;
+        past.questId = q.id;
+        past.stageIndex = 0;
+        past.isPreStage = true;
+        past.action = RouteItemAction::StageNearby;
+        RouteStopItem current = past;
+        current.stageIndex = 1;
+        RouteStopItem unknown = past;
+        unknown.questId = "NoSuchQuest";
+        RouteStopItem retrieve = past;
+        retrieve.stageIndex = 0;
+        retrieve.action = RouteItemAction::RetrieveAndPack;
+        retrieve.isPreStage = false;
+        stop.items = {past, current, unknown, retrieve};
+        RecheckRouteStopArrivalFlags(stop, &lvl, sv);
+        Check(stop.items[0].action == RouteItemAction::StageNearby, name,
+              "past stage promoted to Deliver");
+        Check(stop.items[1].action == RouteItemAction::Deliver, name,
+              "current stage not promoted to Deliver");
+        Check(stop.items[2].action == RouteItemAction::StageNearby, name,
+              "unknown quest promoted to Deliver");
+        Check(stop.items[3].action == RouteItemAction::RetrieveAndPack, name,
+              "retrieve-and-pack action overwritten");
+    }
+
+    // Live stage advance: a staged item becomes Deliver only when its exact stage is current.
+    {
+        const std::string name = "arrival.stage_change_rechecks_without_credit";
+        SaveState early = sv;
+        early.active[0].stageIndex = 0;
+        early.active[0].zones = {"Z0"};
+        early.active[0].cargos = {{lvl.id, "Z0", "CargoWoodenPlanks", 0, 1, 0}};
+        RouteStop stop;
+        stop.kind = RouteStopKind::Dropoff;
+        stop.zoneId = "Z1";
+        RouteStopItem stage1;
+        stage1.cargoId = "CargoWoodenPlanks";
+        stage1.count = 1;
+        stage1.slots = 1;
+        stage1.questId = q.id;
+        stage1.stageIndex = 1;
+        stage1.isPreStage = true;
+        stage1.action = RouteItemAction::StageNearby;
+        stop.items = {stage1};
+        RecheckRouteStopArrivalFlags(stop, &lvl, early);
+        Check(stop.items[0].action == RouteItemAction::StageNearby, name,
+              "future stage promoted early");
+        Check(!stop.completed, name, "staging credited as completed delivery");
+        RecheckRouteStopArrivalFlags(stop, &lvl, sv);
+        Check(stop.items[0].action == RouteItemAction::Deliver, name,
+              "active stage not promoted on recheck");
+        Check(!stop.completed, name, "recheck credited delivery automatically");
+    }
+}
+
+MapLogistics BuildStagingCase(StringTable& st, RouteMode mode, bool hubHasStock,
+                              bool withStaged, MapLogistics* out = nullptr) {
+    LevelInfo lvl = StagingLevel();
+    for (Zone& z : lvl.zones) {
+        if (z.name == "ST_HUB" && !hubHasStock) z.loads.clear();
+    }
+    GameState gs;
+    gs.valid = true;
+    gs.levelId = lvl.id;
+    gs.position = {0.0f, 0.0f, 0.0f};
+    gs.forward = {1.0f, 0.0f, 0.0f};
+    SaveState sv;
+    sv.valid = true;
+    sv.revision = 7200;
+    sv.lastLevel = lvl.id;
+    sv.cargoTelemetryValid = true;
+    sv.cargoCapacityValid = true;
+    sv.truckCargoCapacity = 4;
+    ObjectiveState obj;
+    obj.id = "ST_Q_ACTIVE";
+    obj.map = lvl.id;
+    obj.stageIndex = 0;
+    obj.zones = {"ST_DROP"};
+    obj.cargos.push_back(CargoNeed{lvl.id, "ST_DROP", "CargoWoodenPlanks", 0, 2, 0});
+    sv.active = {obj};
+    if (withStaged) {
+        sv.stagedCargoEvidence = {
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision)};
+    }
+    Config cfg;
+    cfg.routeMode = static_cast<int>(mode);
+    cfg.haulScope = 1;
+    cfg.routeSlotBudget = 4;
+    RoutePlannerState plan;
+    plan.levelId = lvl.id;
+    plan.routeMode = mode;
+    plan.haulScope = 1;
+    plan.slotBudget = 4;
+    MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+    if (out) *out = o;
+    return o;
+}
+
+void TestStagingCampaign(StringTable& st) {
+    // Confirmed staged stock is retrieved by Haul campaign instead of fetching warehouse stock.
+    {
+        const std::string name = "staging.confirmed_retrieval_reduces_pickup_haul";
+        const MapLogistics o =
+            BuildStagingCase(st, RouteMode::Hauling, true, true);
+        Check(o.stagedCargo.size() == 1, name, "staged record missing");
+        if (!o.stagedCargo.empty()) {
+            Check(o.stagedCargo[0].reserved == 2, name,
+                  "staged qty not reserved once, reserved=" +
+                      std::to_string(o.stagedCargo[0].reserved));
+            Check(!o.stagedCargo[0].stale && !o.stagedCargo[0].uncertain, name,
+                  "confirmed staged record not usable");
+        }
+        Check(PickupCountFor(o, "ST_STAGE", "CargoWoodenPlanks") == 2, name,
+              "staged retrieval not planned in Haul campaign");
+        Check(PickupCountFor(o, "ST_HUB", "CargoWoodenPlanks") == 0, name,
+              "warehouse pickup not reduced by staged retrieval");
+        bool sawRetrieve = false;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            for (const HorizonTripStop& s : t.stops) {
+                if (s.kind == RouteStopKind::Pickup && s.zoneId == "ST_STAGE") {
+                    for (const HorizonTripItem& it : s.items) {
+                        if (it.cargoId == "CargoWoodenPlanks" && it.count == 2) {
+                            sawRetrieve = true;
+                        }
+                    }
+                }
+            }
+        }
+        Check(sawRetrieve, name, "campaign pickup not planned at staged location");
+
+        // Route projection surfaces the retrieval action and does not credit delivery.
+        const RouteStop* pick = nullptr;
+        const RouteStop* drop = nullptr;
+        for (const RouteStop& s : o.route.stops) {
+            if (s.kind == RouteStopKind::Pickup && s.zoneId == "ST_STAGE") pick = &s;
+            if (s.kind == RouteStopKind::Dropoff && s.zoneId == "ST_DROP") drop = &s;
+        }
+        Check(pick != nullptr, name, "route missing staged retrieval stop");
+        if (pick != nullptr) {
+            Check(pick->headline.find("RETRIEVE & PACK") != std::string::npos, name,
+                  "route pickup headline not Retrieve & Pack: " + pick->headline);
+            for (const RouteStopItem& it : pick->items) {
+                if (it.cargoId == "CargoWoodenPlanks") {
+                    Check(it.action == RouteItemAction::RetrieveAndPack, name,
+                          "route pickup item action not RetrieveAndPack");
+                }
+            }
+        }
+        Check(drop != nullptr && !drop->completed, name,
+              "staged retrieval credited as delivered");
+        const MapLogistics none =
+            BuildStagingCase(st, RouteMode::Hauling, true, false);
+        Check(PickupCountFor(none, "ST_HUB", "CargoWoodenPlanks") == 2, name,
+              "baseline without staged should pickup warehouse");
+    }
+
+    // Confirmed staged stock is also used by the Mission campaign source ledger.
+    {
+        const std::string name = "staging.confirmed_retrieval_reduces_pickup_mission";
+        const MapLogistics o =
+            BuildStagingCase(st, RouteMode::Mission, true, true);
+        Check(o.stagedCargo.size() == 1 && o.stagedCargo[0].reserved == 2, name,
+              "mission staged qty not reserved once");
+        Check(PickupCountFor(o, "ST_STAGE", "CargoWoodenPlanks") == 2, name,
+              "staged retrieval not planned in Mission campaign");
+        Check(PickupCountFor(o, "ST_HUB", "CargoWoodenPlanks") == 0, name,
+              "mission warehouse pickup not reduced by staged retrieval");
+        Check(DropCountFor(o, "ST_DROP", "CargoWoodenPlanks") == 2, name,
+              "mission staged retrieval not linked to delivery");
+    }
+
+    // Unusable/unconfirmed staged evidence is never planned.
+    {
+        const std::string name = "staging.unconfirmed_evidence_never_planned";
+        LevelInfo lvl = StagingLevel();
+        for (Zone& z : lvl.zones) {
+            if (z.name == "ST_HUB") z.loads.clear();
+        }
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7205;
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = 4;
+        ObjectiveState obj;
+        obj.id = "ST_Q_ACTIVE";
+        obj.map = lvl.id;
+        obj.stageIndex = 0;
+        obj.zones = {"ST_DROP"};
+        obj.cargos.push_back(CargoNeed{lvl.id, "ST_DROP", "CargoWoodenPlanks", 0, 2, 0});
+        sv.active = {obj};
+        StagedCargoEvidence obs =
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision);
+        obs.userConfirmed = false;
+        obs.recoverable = false;
+        obs.unloadReloadFeasible = false;
+        sv.stagedCargoEvidence = {obs};
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 4;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 4;
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        Check(PickupCountFor(o, "ST_STAGE", "CargoWoodenPlanks") == 0, name,
+              "unconfirmed staged cargo planned");
+        Check(!o.campaign.coverageComplete, name, "missing stock not reported");
+    }
+
+    // Two quests sharing one staged lot: stock is reserved once, not per group.
+    {
+        const std::string name = "staging.reserve_once_across_two_groups";
+        LevelInfo lvl = StagingLevel();
+        for (Zone& z : lvl.zones) {
+            if (z.name == "ST_HUB") z.loads.clear();
+        }
+        Quest q2;
+        q2.id = "ST_Q_SECOND";
+        q2.kind = "task";
+        QuestStage s2;
+        s2.deliveries = {{lvl.id, "ST_DROP", "CargoWoodenPlanks", 2}};
+        q2.stages = {s2};
+        lvl.quests.push_back(q2);
+        lvl.questIndex[q2.id] = 1;
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7210;
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = 4;
+        sv.stagedCargoEvidence = {
+            ConfirmedEvidence(lvl.id, "ST_STAGE", "CargoWoodenPlanks", 2, sv.revision)};
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 4;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 4;
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        Check(o.stagedCargo.size() == 1, name, "expected one staged lot");
+        if (!o.stagedCargo.empty()) {
+            Check(o.stagedCargo[0].reserved == 2, name,
+                  "staged stock reserved more than once, reserved=" +
+                      std::to_string(o.stagedCargo[0].reserved));
+        }
+        Check(PickupCountFor(o, "ST_STAGE", "CargoWoodenPlanks") == 2, name,
+              "two groups over-claimed staged stock");
+        Check(!o.campaign.coverageComplete, name,
+              "unserved second group not reported");
+        Check(HasShortfall(o, "ST_Q_SECOND", "CargoWoodenPlanks", 2), name,
+              "second group shortfall missing");
+    }
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -943,6 +1499,9 @@ int main() {
     TestMissionProjection(strings);
     TestMissionStateMachine(strings);
     TestHaulCoverage(strings);
+    TestStagingEvidence(strings);
+    TestStagingArrival(strings);
+    TestStagingCampaign(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "

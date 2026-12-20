@@ -712,6 +712,7 @@ struct StagedCargoEvidence {
     std::string mapId;
     std::string locationId;  // zone id (or synthetic spot id) where cargo was staged
     std::string cargoId;
+    std::string lotId;       // stable lot identity; empty derives map|location|cargo
     int quantity = 0;
     float x = 0.0f;
     float z = 0.0f;

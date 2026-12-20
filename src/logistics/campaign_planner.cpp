@@ -1139,6 +1139,9 @@ struct HubInfo {
     float z = 0.0f;
     int mapHops = 0;
     std::unordered_map<std::string, int> stock;  // -1 = unlimited
+    std::unordered_map<std::string, int> normalStock;
+    std::unordered_map<std::string, int> stagedStock;  // confirmed staged lots at this spot
+    std::unordered_set<std::string> stagedOnly;
 };
 
 struct TripUsage {
@@ -1254,9 +1257,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         if (els == nullptr) continue;
         for (const auto& [cid, vec] : els->all) {
             for (const LocalSource& src : vec) {
-                if (src.isCraft || src.isStaged || src.zone == nullptr || src.stock == 0) {
-                    continue;
-                }
+                if (src.isCraft || src.zone == nullptr || src.stock == 0) continue;
                 const std::string key = lv->id + "|" + src.zone->name;
                 auto it = hubIndexByMapZone.find(key);
                 size_t hi = 0;
@@ -1276,13 +1277,25 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     hi = it->second;
                 }
                 HubInfo& h = hubs[hi];
-                auto sit = h.stock.find(cid);
-                if (sit == h.stock.end()) {
-                    h.stock.emplace(cid, src.stock);
+                if (src.isStaged) {
+                    h.stagedStock[cid] += std::max(0, src.stock);
+                    continue;
+                }
+                auto sit = h.normalStock.find(cid);
+                if (sit == h.normalStock.end()) {
+                    h.normalStock.emplace(cid, src.stock);
                 } else if (sit->second >= 0 && (src.stock < 0 || src.stock > sit->second)) {
                     sit->second = src.stock;
                 }
             }
+        }
+    }
+    for (HubInfo& h : hubs) {
+        for (const auto& [cid, stock] : h.normalStock) h.stock[cid] = stock;
+        for (const auto& [cid, stock] : h.stagedStock) {
+            if (h.normalStock.count(cid) != 0) continue;
+            h.stock[cid] = stock;
+            h.stagedOnly.insert(cid);
         }
     }
     // Deterministic hub order: current map first, then hops, then zone id.
@@ -1438,6 +1451,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     cur.dropoffMapId == item.dropoffMapId &&
                     cur.dropoffZoneId == item.dropoffZoneId &&
                     cur.isCraftInput == item.isCraftInput &&
+                    cur.isStagedSource == item.isStagedSource &&
                     cur.craftTargetZoneId == item.craftTargetZoneId) {
                     cur.count += item.count;
                     cur.slots += item.slots;
@@ -1669,6 +1683,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             std::unordered_map<std::string, int> candStock = stock;
             int capRemaining = logsMode ? logCapUnits : baseCap;
             bool oversizedTrailer = false;
+            int stagedUnits = 0;
             std::vector<TripUsage> usage;
             std::vector<HorizonTripItem> primaryStopItems;
 
@@ -1720,6 +1735,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 item.needsAccept = g.need.needsAccept;
                 item.needsGiver = g.need.needsGiver;
                 item.isCraftInput = g.isCraftInput;
+                item.isStagedSource = hub.stagedOnly.count(g.need.cargoId) != 0;
+                if (item.isStagedSource) stagedUnits += take;
                 item.craftTargetZoneId = g.craftTargetZoneId;
                 item.questId = g.need.questId;
                 item.questTitle = g.need.questTitle;
@@ -1828,6 +1845,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                             item2.needsAccept = g2.need.needsAccept;
                             item2.needsGiver = g2.need.needsGiver;
                             item2.isCraftInput = g2.isCraftInput;
+                            item2.isStagedSource = sh.stagedOnly.count(g2.need.cargoId) != 0;
                             item2.craftTargetZoneId = g2.craftTargetZoneId;
                             item2.questId = g2.need.questId;
                             item2.questTitle = g2.need.questTitle;
@@ -2092,6 +2110,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             score += static_cast<double>(trackedUnits) * 300000.0;
             score += static_cast<double>(futureUnits) * 5000.0;
             score += static_cast<double>(lockedUnits) * 1000.0;
+            // Confirmed staged cargo should be retrieved instead of fetching a fresh warehouse load.
+            score += static_cast<double>(stagedUnits) * 700000.0;
             // Prefer packing coordinated drop-offs into a single trip: each extra dropoff stop
             // adds overhead (road time + unload), so reward a single destination over two.
             int dropoffStops = 0;
@@ -2363,6 +2383,28 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         }
         plan.unservedCargoUnits = unservedAfterHaul;
         if (unservedAfterHaul > 0 || plan.truncated) plan.coverageComplete = false;
+        // Reserve confirmed staged lots used by the selected Haul trips exactly once.
+        for (const HorizonTrip& t : plan.trips) {
+            for (const HorizonTripStop& stop : t.stops) {
+                if (stop.kind != RouteStopKind::Pickup) continue;
+                for (const HorizonTripItem& it : stop.items) {
+                    if (!it.isStagedSource) continue;
+                    const std::string mapId =
+                        stop.mapId.empty() ? plan.currentMapId : stop.mapId;
+                    if (!ReserveStagedTripPickup(ctx, mapId, stop.zoneId, it.cargoId, it.count)) {
+                        plan.coverageComplete = false;
+                        CampaignShortfall sf;
+                        sf.questId = it.questId;
+                        sf.cargoId = it.cargoId;
+                        sf.mapId = mapId;
+                        sf.zoneId = stop.zoneId;
+                        sf.missingUnits = it.count;
+                        sf.reason = "Failed to reserve confirmed staged cargo";
+                        plan.shortfalls.push_back(std::move(sf));
+                    }
+                }
+            }
+        }
     }
 
     // ---- Mission itinerary: exact stage state machine. A stage completes only when every
@@ -2380,6 +2422,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         struct MissionSource {
             bool found = false;
             bool isCraft = false;
+            bool isStaged = false;
+            std::string stagedLocationId;
             std::string mapId;
             std::string zoneId;
             std::string zoneName;
@@ -2433,11 +2477,33 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (els == nullptr) return;
                 const auto ait = els->all.find(cargoId);
                 if (ait == els->all.end()) return;
+                // Confirmed staged cargo at a real location is retrieved first; it reduces
+                // the fresh warehouse pickup instead of being ignored by the mission ledger.
+                for (const LocalSource& src : ait->second) {
+                    if (!src.isStaged || !src.zone || src.stock == 0) continue;
+                    best.found = true;
+                    best.isCraft = false;
+                    best.isStaged = true;
+                    best.stagedLocationId =
+                        src.stagedLocationId.empty() ? src.zone->name : src.stagedLocationId;
+                    best.mapId = mapId;
+                    best.zoneId = src.zone->name;
+                    best.zoneName = src.zoneDisplayName.empty()
+                                        ? ctx.strings.ZoneName(*src.zone)
+                                        : src.zoneDisplayName;
+                    best.zone = src.zone;
+                    best.stock = src.stock;
+                    best.craftInputs.clear();
+                    best.craftOutCount = 1;
+                    return;
+                }
                 for (const LocalSource& src : ait->second) {
                     if (!src.zone || src.stock == 0 || src.isStaged) continue;
                     if (!best.found || (best.isCraft && !src.isCraft)) {
                         best.found = true;
                         best.isCraft = src.isCraft;
+                        best.isStaged = false;
+                        best.stagedLocationId.clear();
                         best.mapId = mapId;
                         best.zoneId = src.zone->name;
                         best.zoneName = src.zoneDisplayName.empty()
@@ -2472,6 +2538,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         if (!best.found || best.isCraft) {
                             best.found = true;
                             best.isCraft = false;
+                            best.isStaged = false;
+                            best.stagedLocationId.clear();
                             best.mapId = umap;
                             best.zoneId = zid;
                             best.zoneName = ZoneDisplayNameFor(ctx, ulv, zid);
@@ -2485,6 +2553,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         if (cr.output != cargoId || best.found) continue;
                         best.found = true;
                         best.isCraft = true;
+                        best.isStaged = false;
+                        best.stagedLocationId.clear();
                         best.mapId = umap;
                         best.zoneId = zid;
                         best.zoneName = ZoneDisplayNameFor(ctx, ulv, zid);
@@ -2639,9 +2709,14 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             pk.zoneName = src.zoneName;
             pk.x = src.zone->x;
             pk.z = src.zone->z;
-            pk.reason = "Pick up " + cargoName + " @ " + src.zoneName;
+            pk.reason = src.isStaged ? ("Retrieve & pack " + cargoName + " @ " + src.zoneName)
+                                     : ("Pick up " + cargoName + " @ " + src.zoneName);
             pk.items.push_back(makeMissionItem(cargoId, take, q, stageIndex, src.mapId,
                                                src.zoneId, src.zoneName, false));
+            if (src.isStaged) {
+                pk.items.back().isStagedSource = true;
+                pk.items.back().note = "Retrieve & pack";
+            }
             appendStopWithGateways(trip, curMap, std::move(pk), tentative);
             return take;
         };
@@ -3120,6 +3195,29 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             }
             if (questComplete) simulatedFinished.insert(q.id);
         }
+        // Reserve confirmed staged pickups selected by the mission itinerary exactly once
+        // (the tracked solver may already have consumed part of the same lot).
+        for (const HorizonTrip& t : plan.trips) {
+            for (const HorizonTripStop& stop : t.stops) {
+                if (stop.kind != RouteStopKind::Pickup) continue;
+                for (const HorizonTripItem& it : stop.items) {
+                    if (!it.isStagedSource) continue;
+                    const std::string mapId =
+                        stop.mapId.empty() ? plan.currentMapId : stop.mapId;
+                    if (!ReserveStagedTripPickup(ctx, mapId, stop.zoneId, it.cargoId, it.count)) {
+                        plan.coverageComplete = false;
+                        CampaignShortfall sf;
+                        sf.questId = it.questId;
+                        sf.cargoId = it.cargoId;
+                        sf.mapId = mapId;
+                        sf.zoneId = stop.zoneId;
+                        sf.missingUnits = it.count;
+                        sf.reason = "Failed to reserve confirmed staged cargo";
+                        plan.shortfalls.push_back(std::move(sf));
+                    }
+                }
+            }
+        }
         int missingTotal = 0;
         for (const CampaignShortfall& sf : plan.shortfalls) {
             missingTotal += std::max(0, sf.missingUnits);
@@ -3360,6 +3458,34 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
             break;
         }
     }
+    if (trip != nullptr && ctx.bulkHubOverrideZoneId.empty()) {
+        bool selectedStaged = false;
+        for (const HorizonTripItem& it : trip->load) {
+            if (it.isStagedSource) {
+                selectedStaged = true;
+                break;
+            }
+        }
+        if (!selectedStaged) {
+            for (const HorizonTrip& t : camp.trips) {
+                if (t.pickupMapId != ctx.level.id || t.targetMapId != ctx.level.id ||
+                    t.load.empty()) {
+                    continue;
+                }
+                bool staged = false;
+                for (const HorizonTripItem& it : t.load) {
+                    if (it.isStagedSource) {
+                        staged = true;
+                        break;
+                    }
+                }
+                if (staged) {
+                    trip = &t;
+                    break;
+                }
+            }
+        }
+    }
     if (trip == nullptr) return false;
 
     LoadPlan lp;
@@ -3390,7 +3516,8 @@ bool ApplyCampaignHaulPlanToOutput(LogisticsBuildContext& ctx) {
     for (const HorizonTripItem& it : trip->load) {
         const bool unlockedAtArrival =
             (it.preStage || it.locked) &&
-            StageTargetActiveAtArrival(&ctx.level, ctx.save, it.questId, it.stageIndex);
+            StageTargetActiveAtArrival(&ctx.level, ctx.save, it.questId, it.stageIndex,
+                                       it.dropoffZoneId, it.cargoId);
         const bool effPreStage = it.preStage && !unlockedAtArrival;
         const bool effLocked = it.locked && !unlockedAtArrival;
         LoadPlanItem* item = nullptr;
@@ -3564,7 +3691,7 @@ void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip&
         }
         return false;
     };
-    auto toStopItems = [&](const std::vector<HorizonTripItem>& src) {
+    auto toStopItems = [&](const std::vector<HorizonTripItem>& src, bool pickupStop) {
         std::vector<RouteStopItem> out;
         out.reserve(src.size());
         for (const HorizonTripItem& hi : src) {
@@ -3578,15 +3705,20 @@ void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip&
             it.questTitle = hi.questTitle;
             it.isTracked = hi.tracked;
             it.stageIndex = hi.stageIndex;
+            const bool retrieve = pickupStop && hi.isStagedSource;
             const bool unlockedAtArrival =
-                (hi.preStage || hi.locked) &&
-                StageTargetActiveAtArrival(&ctx.level, ctx.save, hi.questId, hi.stageIndex);
-            it.isPreStage = hi.preStage && !unlockedAtArrival;
-            it.isLocked = hi.locked && !unlockedAtArrival;
-            it.action = (it.isPreStage || it.isLocked) ? RouteItemAction::StageNearby
-                                                       : RouteItemAction::Deliver;
-            it.note = (hi.isCraftInput && !hi.note.empty()) ? hi.note
-                                                            : RouteItemActionLabel(it.action);
+                !retrieve && (hi.preStage || hi.locked) &&
+                StageTargetActiveAtArrival(&ctx.level, ctx.save, hi.questId, hi.stageIndex,
+                                           hi.dropoffZoneId, hi.cargoId);
+            it.isPreStage = !retrieve && hi.preStage && !unlockedAtArrival;
+            it.isLocked = !retrieve && hi.locked && !unlockedAtArrival;
+            it.action = retrieve ? RouteItemAction::RetrieveAndPack
+                                 : ((it.isPreStage || it.isLocked) ? RouteItemAction::StageNearby
+                                                                   : RouteItemAction::Deliver);
+            it.note = retrieve ? "Retrieve & pack"
+                               : ((hi.isCraftInput && !hi.note.empty())
+                                      ? hi.note
+                                      : RouteItemActionLabel(it.action));
             out.push_back(std::move(it));
         }
         return out;
@@ -3663,7 +3795,7 @@ void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip&
         });
     if (!trip.hubZoneId.empty() && !tripCarriesHubStop) {
         appendStop(RouteStopKind::Pickup, trip.hubZoneId, trip.hubZoneName,
-                   trip.pickupX, trip.pickupZ, toStopItems(trip.load),
+                   trip.pickupX, trip.pickupZ, toStopItems(trip.load, true),
                    trip.loadSlots, false, false, "Load bulk haul", trip.tentative);
     }
     auto slotsOf = [](const std::vector<RouteStopItem>& items) {
@@ -3673,7 +3805,8 @@ void MaterializeCampaignTripStops(LogisticsBuildContext& ctx, const HorizonTrip&
     };
     for (const HorizonTripStop& hs : trip.stops) {
         if (!hs.mapId.empty() && hs.mapId != ctx.level.id) continue;
-        const std::vector<RouteStopItem> items = toStopItems(hs.items);
+        const std::vector<RouteStopItem> items =
+            toStopItems(hs.items, hs.kind == RouteStopKind::Pickup);
         const int stopSlots = hs.kind == RouteStopKind::Pickup ? slotsOf(items) : -slotsOf(items);
         appendStop(hs.kind, hs.zoneId, hs.zoneName, hs.x, hs.z, items, stopSlots, hs.isCraft,
                    hs.isGateway, hs.reason, hs.tentative);

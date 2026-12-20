@@ -113,12 +113,19 @@ std::vector<StagedCargoRecord> ReconcileStagedCargo(
         rec.recoverable = ev.recoverable;
         rec.userConfirmed = ev.userConfirmed;
         rec.uncertain = !ev.userConfirmed;
-        rec.stale = ev.cleared ||
-                    (ev.evidenceRevision != 0 && save.revision != 0 &&
-                     ev.evidenceRevision < save.revision) ||
-                    lv == nullptr || rec.locationId.empty();
+        // Confirmed evidence survives unrelated save revision changes; explicit clear, a
+        // vanished level/location, or a contradiction invalidates it. Unconfirmed world
+        // observations still age out with the save snapshot.
+        rec.stale = ev.cleared || lv == nullptr || rec.locationId.empty() ||
+                    (!locationResolved && ev.x == 0.0f && ev.z == 0.0f) ||
+                    (!ev.userConfirmed && ev.evidenceRevision != 0 && save.revision != 0 &&
+                     ev.evidenceRevision < save.revision);
         rec.evidenceRevision = ev.evidenceRevision;
-        const std::string key = mapId + "|" + rec.locationId + "|" + rec.cargoId;
+        rec.lotId = ev.lotId.empty()
+                        ? (mapId + "|" + rec.locationId + "|" + rec.cargoId)
+                        : ev.lotId;
+        const std::string key =
+            mapId + "|" + rec.locationId + "|" + rec.cargoId + "|" + rec.lotId;
         auto it = byKey.find(key);
         if (it == byKey.end()) {
             byKey.emplace(key, std::move(rec));
@@ -128,18 +135,39 @@ std::vector<StagedCargoRecord> ReconcileStagedCargo(
         if (rec.userConfirmed && !ex.userConfirmed) {
             ex = std::move(rec);
             ex.reserved = 0;
+        } else if (!rec.userConfirmed && ex.userConfirmed) {
+            if (rec.stale && rec.evidenceRevision >= ex.evidenceRevision) {
+                // Explicit cleared/re-observed disappearance invalidates the confirmation.
+                ex.stale = true;
+                ex.uncertain = true;
+                ex.quantity = 0;
+            } else if (rec.evidenceRevision > ex.evidenceRevision &&
+                       (rec.reachable != ex.reachable ||
+                        rec.unloadReloadFeasible != ex.unloadReloadFeasible ||
+                        rec.recoverable != ex.recoverable ||
+                        rec.quantity != ex.quantity)) {
+                ex.uncertain = true;
+            }
         } else if (rec.userConfirmed == ex.userConfirmed) {
             if (rec.evidenceRevision > ex.evidenceRevision) {
                 ex = std::move(rec);
                 ex.reserved = 0;
             } else if (rec.evidenceRevision == ex.evidenceRevision) {
-                ex.quantity = std::max(ex.quantity, rec.quantity);
-                ex.recoverable = ex.recoverable || rec.recoverable;
-                ex.reachable = ex.reachable || rec.reachable;
-                ex.unloadReloadFeasible =
-                    ex.unloadReloadFeasible || rec.unloadReloadFeasible;
-                ex.uncertain = ex.uncertain && rec.uncertain;
-                ex.stale = ex.stale || rec.stale;
+                const bool sameFacts = rec.quantity == ex.quantity &&
+                                       rec.reachable == ex.reachable &&
+                                       rec.unloadReloadFeasible == ex.unloadReloadFeasible &&
+                                       rec.recoverable == ex.recoverable &&
+                                       rec.stale == ex.stale;
+                if (!sameFacts) {
+                    // Never OR feasibility flags across conflicting same-revision records.
+                    ex.quantity = std::min(ex.quantity, rec.quantity);
+                    ex.reachable = ex.reachable && rec.reachable;
+                    ex.unloadReloadFeasible =
+                        ex.unloadReloadFeasible && rec.unloadReloadFeasible;
+                    ex.recoverable = ex.recoverable && rec.recoverable;
+                    ex.uncertain = true;
+                    ex.stale = ex.stale || rec.stale;
+                }
             }
         }
     }
@@ -195,18 +223,81 @@ std::vector<StagedCargoRecord> ReconcileStagedCargo(
     return out;
 }
 
+bool UpsertStagedCargoEvidence(std::vector<StagedCargoEvidence>& evidence,
+                               StagedCargoEvidence incoming) {
+    if (incoming.cargoId.empty()) return false;
+    incoming.quantity = std::max(0, incoming.quantity);
+    if (incoming.quantity <= 0) incoming.cleared = true;
+    if (incoming.lotId.empty()) {
+        incoming.lotId =
+            incoming.mapId + "|" + incoming.locationId + "|" + incoming.cargoId;
+    }
+    for (StagedCargoEvidence& ex : evidence) {
+        if (ex.lotId.empty()) {
+            ex.lotId = ex.mapId + "|" + ex.locationId + "|" + ex.cargoId;
+        }
+        if (ex.lotId != incoming.lotId) continue;
+        if (ex.mapId == incoming.mapId && ex.locationId == incoming.locationId &&
+            ex.cargoId == incoming.cargoId) {
+            ex = incoming;
+            return true;
+        }
+        if (!ex.cleared) {
+            ex.cleared = true;
+            ex.evidenceRevision =
+                std::max(ex.evidenceRevision, incoming.evidenceRevision);
+        }
+    }
+    evidence.push_back(std::move(incoming));
+    return true;
+}
+
+bool RecordStagedCargoRetrieval(std::vector<StagedCargoEvidence>& evidence,
+                                std::unordered_map<std::string, CarriedCargo>& carriedCargos,
+                                const std::string& mapId, const std::string& locationId,
+                                const std::string& cargoId, int quantity, uint64_t revision) {
+    if (quantity <= 0 || cargoId.empty()) return false;
+    int remaining = quantity;
+    for (StagedCargoEvidence& ev : evidence) {
+        if (remaining <= 0) break;
+        if (ev.mapId != mapId || ev.locationId != locationId || ev.cargoId != cargoId) continue;
+        if (ev.cleared || ev.quantity <= 0) continue;
+        const int take = std::min(ev.quantity, remaining);
+        ev.quantity -= take;
+        remaining -= take;
+        ev.evidenceRevision = revision;
+        if (ev.quantity <= 0) ev.cleared = true;
+    }
+    const int taken = quantity - remaining;
+    if (taken <= 0) return false;
+    CarriedCargo& cc = carriedCargos[cargoId];
+    if (cc.cargoId.empty()) cc.cargoId = cargoId;
+    cc.packedCount += taken;
+    return true;
+}
+
 bool ReserveStagedCargo(std::vector<StagedCargoRecord>& records, const std::string& mapId,
                         const std::string& locationId, const std::string& cargoId,
                         int quantity) {
     if (quantity <= 0) return false;
-    for (StagedCargoRecord& rec : records) {
+    int available = 0;
+    for (const StagedCargoRecord& rec : records) {
         if (rec.mapId != mapId || rec.locationId != locationId || rec.cargoId != cargoId) continue;
-        if (!rec.Usable()) return false;
-        if (rec.reserved + quantity > rec.quantity) return false;
-        rec.reserved += quantity;
-        return true;
+        if (!rec.Usable()) continue;
+        available += rec.Available();
     }
-    return false;
+    if (available < quantity) return false;
+    int remaining = quantity;
+    for (StagedCargoRecord& rec : records) {
+        if (remaining <= 0) break;
+        if (rec.mapId != mapId || rec.locationId != locationId || rec.cargoId != cargoId) continue;
+        if (!rec.Usable()) continue;
+        const int take = std::min(remaining, rec.Available());
+        if (take <= 0) continue;
+        rec.reserved += take;
+        remaining -= take;
+    }
+    return remaining <= 0;
 }
 
 void ReleaseStagedReservations(std::vector<StagedCargoRecord>& records) {
@@ -214,9 +305,21 @@ void ReleaseStagedReservations(std::vector<StagedCargoRecord>& records) {
 }
 
 bool StageTargetActiveAtArrival(const LevelInfo* level, const SaveState& save,
-                                const std::string& questId, int stageIndex) {
-    if (questId.empty()) return false;
+                                const std::string& questId, int stageIndex,
+                                const std::string& stopZoneId, const std::string& cargoId) {
+    if (questId.empty() || stageIndex < 0 || level == nullptr) return false;
     if (save.HasFinishedQuest(questId)) return false;
+    const Quest* q = level->FindQuest(questId);
+    if (q == nullptr || q->stages.empty() ||
+        static_cast<size_t>(stageIndex) >= q->stages.size()) {
+        return false;
+    }
+    auto cargoMatches = [&](const std::string& needCargo) {
+        return cargoId.empty() || needCargo.empty() || needCargo == cargoId;
+    };
+    auto zoneMatches = [&](const std::string& needZone) {
+        return stopZoneId.empty() || needZone.empty() || needZone == stopZoneId;
+    };
     const ObjectiveState* activeObj = nullptr;
     for (const ObjectiveState& obj : save.active) {
         if (obj.finished) continue;
@@ -226,33 +329,48 @@ bool StageTargetActiveAtArrival(const LevelInfo* level, const SaveState& save,
             break;
         }
     }
+    const QuestStage& stage = q->stages[static_cast<size_t>(stageIndex)];
     if (activeObj != nullptr) {
-        if (stageIndex < 0) return true;
-        if (activeObj->stageIndex >= 0) return stageIndex <= activeObj->stageIndex;
-        if (level != nullptr) {
-            if (const Quest* q = level->FindQuest(questId)) {
-                const int cur = MatchStage(*q, activeObj->zones, activeObj);
-                if (cur >= 0) return stageIndex <= cur;
-            }
+        int curStage = -1;
+        if (activeObj->stageIndex >= 0) {
+            curStage = activeObj->stageIndex;
+        } else {
+            curStage = MatchStage(*q, activeObj->zones, activeObj);
         }
-        return stageIndex == 0;
-    }
-    if (stageIndex <= 0) {
-        if (level != nullptr) {
-            if (const Quest* q = level->FindQuest(questId)) {
-                return !logistics_detail::QuestBlocked(*q, save);
+        if (curStage != stageIndex) return false;
+        if (!activeObj->cargos.empty()) {
+            for (const CargoNeed& cn : activeObj->cargos) {
+                if (cn.cargo.empty() || cn.cur >= cn.aim) continue;
+                if (!cargoMatches(cn.cargo)) continue;
+                if (!cn.zone.empty() && !stopZoneId.empty() && cn.zone != stopZoneId) continue;
+                return true;
             }
+            return false;
         }
-        return true;
+        for (const StageDelivery& sd : stage.deliveries) {
+            if (sd.count <= 0 || !cargoMatches(sd.cargo) || !zoneMatches(sd.zone)) continue;
+            return true;
+        }
+        return false;
     }
-    return false;
+    if (logistics_detail::QuestBlocked(*q, save)) return false;
+    if (stageIndex != 0) return false;
+    if (!cargoId.empty() || !stopZoneId.empty()) {
+        for (const StageDelivery& sd : stage.deliveries) {
+            if (sd.count <= 0 || !cargoMatches(sd.cargo) || !zoneMatches(sd.zone)) continue;
+            return true;
+        }
+        return false;
+    }
+    return true;
 }
 
 void RecheckRouteStopArrivalFlags(RouteStop& stop, const LevelInfo* level, const SaveState& save) {
     for (RouteStopItem& it : stop.items) {
         if (it.cargoId.empty()) continue;
         if (it.isPreStage || it.isLocked || it.action == RouteItemAction::StageNearby) {
-            if (StageTargetActiveAtArrival(level, save, it.questId, it.stageIndex)) {
+            if (StageTargetActiveAtArrival(level, save, it.questId, it.stageIndex, stop.zoneId,
+                                           it.cargoId)) {
                 it.isPreStage = false;
                 it.isLocked = false;
                 it.action = RouteItemAction::Deliver;

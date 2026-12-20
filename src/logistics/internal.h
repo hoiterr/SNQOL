@@ -412,6 +412,9 @@ const LocalSource* ChooseBestSource(const LogisticsBuildContext& ctx, const std:
 // later suggestions/rows in the same build cannot claim the same units again.
 bool ReserveStagedSource(LogisticsBuildContext& ctx, const LocalSource& src,
                          const std::string& cargoId, int quantity);
+bool ReserveStagedTripPickup(LogisticsBuildContext& ctx, const std::string& mapId,
+                             const std::string& locationId, const std::string& cargoId,
+                             int quantity);
 std::vector<SpawnSpotEntry> CollectUnpickedSpawnSpots(const LogisticsBuildContext& ctx,
                                                       const QuestStage& st,
                                                       const std::string& cargoId,

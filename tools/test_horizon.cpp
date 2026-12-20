@@ -7690,9 +7690,18 @@ int main(int argc, char** argv) {
             assert(recs[0].Available() == 1);
             assert(!ReserveStagedCargo(recs, stLvl.id, "S41_STAGE", "CargoWoodenPlanks", 2));
 
-            // Stale evidence is invalidated once the save revision advances.
+            // User-confirmed evidence survives unrelated save revisions; explicit clear
+            // invalidates it instead.
             evSave.stagedCargoEvidence = {confirmed};
             evSave.revision = 4301;
+            recs = ReconcileStagedCargo(evSave, stLvl, strings);
+            assert(!recs[0].stale);
+            assert(recs[0].Usable());
+            assert(recs[0].Available() == 2);
+            StagedCargoEvidence clearedConfirmed = confirmed;
+            clearedConfirmed.cleared = true;
+            clearedConfirmed.evidenceRevision = evSave.revision;
+            evSave.stagedCargoEvidence = {clearedConfirmed};
             recs = ReconcileStagedCargo(evSave, stLvl, strings);
             assert(recs[0].stale);
             assert(recs[0].Available() == 0);
@@ -7829,17 +7838,35 @@ int main(int argc, char** argv) {
             assert(!retrieveLogi.tracked.cargoRows.empty());
             assert(retrieveLogi.tracked.cargoRows.front().cur == 0);
 
-            // Missing staged cargo: confirmed 1 < needed 2 -> do not promise a 2-unit pickup.
+            // Missing staged cargo: confirmed 1 < needed 2 -> never promise a 2-unit pickup;
+            // the available 1 may be retrieved as an explicit partial with a shortfall.
             StagedCargoEvidence shortStaged = staged;
             shortStaged.quantity = 1;
             retSave.stagedCargoEvidence = {shortStaged};
             const MapLogistics missingLogi =
                 BuildMapLogistics(retLvl, stGs, retSave, retCfg, strings, {}, &retPlan);
             assert(missingLogi.stagedCargo.size() == 1);
-            assert(missingLogi.stagedCargo[0].Available() == 1);
+            assert(missingLogi.stagedCargo[0].reserved <= 1);
+            assert(missingLogi.stagedCargo[0].Available() ==
+                   1 - missingLogi.stagedCargo[0].reserved);
+            int promisedStagedPickup = 0;
             for (const RouteStop& st : missingLogi.route.stops) {
-                assert(!(st.kind == RouteStopKind::Pickup && st.zoneId == "S41_STAGE"));
+                if (st.kind == RouteStopKind::Pickup && st.zoneId == "S41_STAGE") {
+                    for (const RouteStopItem& it : st.items) {
+                        if (it.cargoId == "CargoWoodenPlanks") promisedStagedPickup += it.count;
+                    }
+                }
             }
+            assert(promisedStagedPickup <= 1);
+            assert(!missingLogi.campaign.coverageComplete);
+            bool sawMissingShortfall = false;
+            for (const CampaignShortfall& sf : missingLogi.campaign.shortfalls) {
+                if (sf.questId == qActive.id && sf.cargoId == "CargoWoodenPlanks" &&
+                    sf.missingUnits == 1) {
+                    sawMissingShortfall = true;
+                }
+            }
+            assert(sawMissingShortfall);
 
             // Delivered: objective fulfilled, evidence consumed/cleared -> no retrieval, no
             // staging credit; stale record stays unavailable.
