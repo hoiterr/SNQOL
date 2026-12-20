@@ -15,6 +15,10 @@
 #include <string_view>
 #include <vector>
 
+// Declared in ../copilot_advisors.h (global namespace). Forward-declared here so UI
+// translation units can reference hazard badges without pulling the advisor header.
+struct RouteHazardPoint;
+
 namespace ui_internal {
 
 struct UiThemeColors {
@@ -265,6 +269,12 @@ bool DrawClippedRoadPolyline(ImDrawList* dl, const std::vector<Vec2>& worldPts, 
                              const RoadNavGrid* roadGrid = nullptr,
                              uint64_t activeBlockerMask = 0ULL,
                              uint64_t builtBlockerMask = 0ULL, float revealFrac = 1.0f);
+
+// Semantic route-hazard badge (mud / water / snow / steep) drawn on the minimap and in the
+// F12 legend so the glyph vocabulary is self-documenting.
+void DrawMinimapHazardMarker(ImDrawList* dl, float uiScale, const ImVec2& p,
+                             const RouteHazardPoint& hp, const UiThemeColors& theme,
+                             float markerScale = 1.0f);
 
 // --- Cohesive HUD Panels ---
 MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save,

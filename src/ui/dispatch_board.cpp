@@ -2,6 +2,7 @@
 // Visual F12 Dispatch Board: Cargo Grid, Mission Progression, World Fleet, and Legend & Keys tabs.
 #include "internal.h"
 #include "../board_nav.h"
+#include "../copilot_advisors.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1121,6 +1122,41 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
             dl->AddText(bm.fSmall, swSubSz, ImVec2(tx0, sy0 + 16.0f * s), theme.textMuted,
                         FitText(bm.fSmall, swSubSz, kSwatches[si].sub, tw).c_str());
         }
+        ly = swMax.y + 8.0f * s;
+    }
+    if (ly + 76.0f * s <= bm.bodyMaxY) {
+        DrawHairline(dl, lx, lrx, ly - 2.0f * s, theme);
+        ly += 6.0f * s;
+        drawSectionHdr("REAL TERRAIN HAZARD MARKERS", theme.warn);
+        struct HazardLegendRow {
+            HazardKind kind;
+            const char* name;
+            const char* desc;
+        };
+        const HazardLegendRow kHazardRows[4] = {
+            {HazardKind::DeepMud, "Deep Mud", "MUD / WINCH"},
+            {HazardKind::DeepWater, "Deep Water", "WATER / SNORKEL"},
+            {HazardKind::HeavySnow, "Heavy Snow", "SNOW / CHAINS"},
+            {HazardKind::SteepSlope, "Steep Slope", "STEEP GRADE"},
+        };
+        for (int hi = 0; hi < 4; ++hi) {
+            const int hc = hi % 2;
+            const int hr = hi / 2;
+            const float cx0 = lx + static_cast<float>(hc) * (colHalfW + 10.0f * s);
+            const float ry0 = ly + static_cast<float>(hr) * 34.0f * s;
+            RouteHazardPoint hp;
+            hp.kind = kHazardRows[hi].kind;
+            hp.severity = 0.85f;
+            DrawMinimapHazardMarker(dl, s * 1.15f, ImVec2(cx0 + 13.0f * s, ry0 + 15.0f * s), hp,
+                                    theme, 1.0f);
+            const float textX = cx0 + 29.0f * s;
+            const float textW = colHalfW - 31.0f * s;
+            dl->AddText(bm.fBold, nameSz, ImVec2(textX, ry0 + 2.0f * s), theme.textPrimary,
+                        FitText(bm.fBold, nameSz, kHazardRows[hi].name, textW).c_str());
+            dl->AddText(bm.fSmall, descSz, ImVec2(textX, ry0 + 19.0f * s), theme.textMuted,
+                        FitText(bm.fSmall, descSz, kHazardRows[hi].desc, textW).c_str());
+        }
+        ly += 2.0f * 34.0f * s + 6.0f * s;
     }
 
     // Right Half: Live Bound Hotkeys + Active Config Status

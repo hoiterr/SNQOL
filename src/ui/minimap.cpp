@@ -360,7 +360,13 @@ void DrawMinimapRoutes(ImDrawList* dl, const MinimapView& v, const GameState& gs
                                         isLeg0 || v.isFullMap, state.scratch, theme, surfaceGrid,
                                         logi.activeBlockerMask, logi.builtBlockerMask,
                                         isLeg0 ? v.activeLegRevealFrac : 1.0f);
-                if (isLeg0 && activeSurfProf && activeSurfProf->hasNearestMud &&
+                // Estimated mud dot: legacy v1 grids only. On v2 grids the real terrain
+                // layers drive the precise hazard markers above, so the estimate would
+                // duplicate/contradict them.
+                const bool realTerrainLayers =
+                    isLeg0 && level.roadGrid && level.roadGrid->loaded() &&
+                    level.roadGrid->HasTerrainLayers();
+                if (isLeg0 && !realTerrainLayers && activeSurfProf && activeSurfProf->hasNearestMud &&
                     activeSurfProf->nearestMudAheadMeters > 16.0f &&
                     activeSurfProf->mudMeters >= 35.0f) {
                     const ImVec2 mp = WorldToMap(activeSurfProf->nearestMudX - v.camX,
@@ -1411,6 +1417,79 @@ void DrawMinimapBezelAndGauges(ImDrawList* dl, MinimapView& v, const GameState& 
 
 }  // namespace
 
+// Semantic minimap hazard pill: a compact rounded badge drawn on the route line, with a
+// hazard-specific icon (mud squiggle / water waves / snowflake / steep chevrons) instead of
+// a generic floating triangle. Size grows mildly with severity; color follows the same
+// hazard palette as the compass pill and the semantic glyph map.
+void DrawMinimapHazardMarker(ImDrawList* dl, float uiScale, const ImVec2& p,
+                             const RouteHazardPoint& hp, const UiThemeColors& theme,
+                             float markerScale) {
+    const HazardKind kind = hp.kind;
+    ImU32 col = theme.warn;
+    switch (kind) {
+        case HazardKind::DeepWater: col = theme.danger; break;
+        case HazardKind::SteepSlope: col = theme.amber; break;
+        case HazardKind::HeavySnow: col = theme.cyan; break;
+        case HazardKind::DeepMud: col = theme.warn; break;
+    }
+    const float sev = std::clamp(hp.severity, 0.0f, 1.0f);
+    const float baseR = 5.3f * uiScale * markerScale;
+    const float r = std::clamp(baseR * (0.88f + 0.32f * sev), 4.2f, 8.8f);
+
+    // Soft dark halo so the badge reads over bright snow and dark mud alike.
+    dl->AddCircleFilled(p, r + 2.2f, ScaleAlpha(theme.outlineDark, 0.82f), 18);
+    dl->AddCircle(p, r + 2.2f, ScaleAlpha(col, 0.62f), 18, 1.2f);
+    // Rounded square badge (consistent with the minimap's glyph language).
+    const ImVec2 bMin(p.x - r, p.y - r);
+    const ImVec2 bMax(p.x + r, p.y + r);
+    dl->AddRectFilled(bMin, bMax, theme.bgBadgeDark, r * 0.58f);
+    dl->AddRect(bMin, bMax, col, r * 0.58f, 0, 1.45f);
+
+    const float ir = r * 0.68f;  // icon half-extent
+    const float strokeW = std::max(1.7f, r * 0.30f);
+    if (kind == HazardKind::DeepMud) {
+        // Two fat stacked mud swells with a droplet below (reads as soft ground / bog,
+        // never a flat "menu" stack of lines).
+        const ImVec2 w0(p.x - ir, p.y - ir * 0.30f);
+        const ImVec2 w1(p.x - ir * 0.30f, p.y - ir * 1.05f);
+        const ImVec2 w2(p.x + ir * 0.30f, p.y + ir * 0.35f);
+        const ImVec2 w3(p.x + ir, p.y - ir * 0.30f);
+        dl->AddBezierCubic(w0, w1, w2, w3, col, strokeW, 0);
+        const ImVec2 drop(p.x, p.y + ir * 0.72f);
+        dl->AddCircleFilled(drop, ir * 0.24f, col, 8);
+    } else if (kind == HazardKind::DeepWater) {
+        // Two bold horizontal waves (classic water glyph).
+        for (int wi = 0; wi < 2; ++wi) {
+            const float wy = p.y - ir * 0.40f + static_cast<float>(wi) * ir * 0.80f;
+            const ImVec2 w0(p.x - ir, wy);
+            const ImVec2 w1(p.x - ir * 0.30f, wy - ir * 0.75f);
+            const ImVec2 w2(p.x + ir * 0.30f, wy + ir * 0.75f);
+            const ImVec2 w3(p.x + ir, wy);
+            dl->AddBezierCubic(w0, w1, w2, w3, col, strokeW, 0);
+        }
+    } else if (kind == HazardKind::HeavySnow) {
+        // Bold six-spoke snowflake with a solid core.
+        for (int si = 0; si < 3; ++si) {
+            const float ang = static_cast<float>(si) * kPi / 3.0f;
+            const float cx = std::cos(ang) * ir;
+            const float sy = std::sin(ang) * ir;
+            dl->AddLine(ImVec2(p.x - cx, p.y - sy), ImVec2(p.x + cx, p.y + sy), col,
+                        strokeW * 0.9f);
+        }
+        dl->AddCircleFilled(p, ir * 0.34f, col, 8);
+    } else {
+        // Steep slope: two bold upward chevrons.
+        for (int ci = 0; ci < 2; ++ci) {
+            const float off = (static_cast<float>(ci) - 0.5f) * ir * 0.62f;
+            const ImVec2 l(p.x - ir, p.y + off + ir * 0.42f);
+            const ImVec2 t(p.x, p.y + off - ir * 0.42f);
+            const ImVec2 r2(p.x + ir, p.y + off + ir * 0.42f);
+            dl->AddLine(l, t, col, strokeW);
+            dl->AddLine(t, r2, col, strokeW);
+        }
+    }
+}
+
 MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& save,
                         const Config& cfg, const LevelInfo& level, ImTextureID mapTex,
                         const StringTable& strings, const MapLogistics& logi, const UiFonts& fonts,
@@ -1434,17 +1513,11 @@ MinimapRect DrawMinimap(ImDrawList* dl, const GameState& gs, const SaveState& sa
 
     if (advisories && cfg.showRouteHazards && advisories->routeHazards.valid &&
         !advisories->routeHazards.hazards.empty()) {
-        const float hr = std::clamp(5.2f * v.uiScale * cfg.markerScale, 4.0f, 8.5f);
         for (const RouteHazardPoint& hp : advisories->routeHazards.hazards) {
             const ImVec2 p =
                 WorldToMap(hp.x - v.camX, hp.z - v.camZ, v.c, v.s, v.mpp, v.mirrorX, v.center);
             if (!VisibleInMap(p, v.center, v.half, v.useCircle, -5.0f)) continue;
-            const ImU32 hcol = (hp.kind == HazardKind::DeepWater)
-                                   ? ctx.theme.danger
-                                   : (hp.kind == HazardKind::SteepSlope
-                                          ? ctx.theme.amber
-                                          : ctx.theme.warn);
-            DrawShape(dl, p, hr, hcol, MarkerShape::TriangleUp, ctx.theme);
+            DrawMinimapHazardMarker(dl, v.uiScale, p, hp, ctx.theme, cfg.markerScale);
         }
     }
 

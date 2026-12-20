@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Native Linux headless ImGui software rasterizer + Passes 4-6 test harness.
+#include "copilot_advisors.h"
 #include "imgui.h"
 #include "level_loader.h"
 #include "logistics.h"
@@ -1898,10 +1899,27 @@ int main(int argc, char** argv) {
                            const std::vector<LevelInfo>& sibs, const ImageRGBA& bgImg,
                            const fs::path& outPng, bool saveCrops,
                            bool checkUvs = false,
-                           const std::vector<WorldVehicleEntry>* vehicles = nullptr) -> ImageRGBA {
+                           const std::vector<WorldVehicleEntry>* vehicles = nullptr,
+                           const CoPilotAdvisoryBundle* advisories = nullptr) -> ImageRGBA {
         ImGui::NewFrame();
-        DrawOverlay(sceneGs, sceneSave, sceneCfg, &lv, kMapTexId, strings, fonts, sibs, nullptr,
-                    nullptr, nullptr, vehicles, nullptr, 0, 0, kAtlasTexId);
+        if (advisories != nullptr) {
+            OverlayFrame frame;
+            frame.gs = &sceneGs;
+            frame.save = &sceneSave;
+            frame.cfg = &sceneCfg;
+            frame.level = &lv;
+            frame.mapTex = kMapTexId;
+            frame.strings = &strings;
+            frame.fonts = &fonts;
+            frame.siblings = &sibs;
+            frame.worldVehicles = vehicles;
+            frame.hudAtlasTex = kAtlasTexId;
+            frame.advisories = advisories;
+            DrawOverlay(frame);
+        } else {
+            DrawOverlay(sceneGs, sceneSave, sceneCfg, &lv, kMapTexId, strings, fonts, sibs, nullptr,
+                        nullptr, nullptr, vehicles, nullptr, 0, 0, kAtlasTexId);
+        }
         ImGui::Render();
         ImDrawData* dd = ImGui::GetDrawData();
         if (checkUvs) verifyMapUVs(dd, lv, sceneGs, sceneSave, sceneCfg);
@@ -1940,6 +1958,36 @@ int main(int argc, char** argv) {
     // 1. Pedro Bay driving with Instruments, Breadcrumbs, Slots, Unlock + Gateway sourcing
     renderScene(gs, pedroSave, cfg, pedro, pedroMap, alaskaSiblings, snowBg,
                 artDir / "pass456_pedro_bay.png", true, true);
+
+    // 1b. Route hazard glyphs: all four real-layer hazard kinds along the active route.
+    {
+        CoPilotAdvisoryBundle hz;
+        hz.routeHazards.valid = true;
+        hz.routeHazards.nearestHazardMeters = 42.0f;
+        hz.routeHazards.nearestKind = HazardKind::DeepWater;
+        hz.routeHazards.hasWater = true;
+        hz.routeHazards.hasMud = true;
+        hz.routeHazards.hasSnow = true;
+        hz.routeHazards.hasSlope = true;
+        hz.routeHazards.prepTag = "DEEP WATER 42m";
+        hz.routeHazards.adviceBadge = "WATER / SNORKEL";
+        auto mk = [&](HazardKind k, float dx, float dz, float sev, float span) {
+            RouteHazardPoint hp;
+            hp.kind = k;
+            hp.x = gs.position.x + dx;
+            hp.z = gs.position.z + dz;
+            hp.distAlongRouteMeters = std::hypot(dx, dz);
+            hp.severity = sev;
+            hp.spanMeters = span;
+            hz.routeHazards.hazards.push_back(hp);
+        };
+        mk(HazardKind::DeepMud, 22.0f, -38.0f, 0.85f, 52.0f);
+        mk(HazardKind::DeepWater, 6.0f, -78.0f, 1.0f, 26.0f);
+        mk(HazardKind::HeavySnow, -48.0f, -96.0f, 0.75f, 40.0f);
+        mk(HazardKind::SteepSlope, -96.0f, -30.0f, 0.65f, 30.0f);
+        renderScene(gs, pedroSave, cfg, pedro, pedroMap, alaskaSiblings, snowBg,
+                    artDir / "pass456_route_hazards.png", false, false, nullptr, &hz);
+    }
 
     // 2. Mountain River Gateway Alert ("Don't Go Empty-Handed")
     renderScene(gsGw, pedroSave, cfg, mountain, mountainMap, mountainSibs, nightBg,
@@ -1985,8 +2033,13 @@ int main(int argc, char** argv) {
     cfgVehicles.boardTab = 2;
     renderScene(gs, pedroSave, cfgVehicles, pedro, pedroMap, alaskaSiblings, snowBg,
                 artDir / "pass456_vehicles.png", false, false, &pedroVehicles);
+    Config cfgLegend = cfgBoard;
+    cfgLegend.boardTab = 3;
+    renderScene(gs, pedroSave, cfgLegend, pedro, pedroMap, alaskaSiblings, snowBg,
+                artDir / "pass456_legend.png", false);
     assert(fs::file_size(artDir / "pass456_missions.png") > 4096);
     assert(fs::file_size(artDir / "pass456_vehicles.png") > 4096);
+    assert(fs::file_size(artDir / "pass456_legend.png") > 4096);
     std::cout << "[PASS] Mission progression tab (Tracked/PickedUp="
               << prog.trackedOrPickedUpCount << ", Ready=" << prog.readyContractsCount
               << ", AtGiver=" << prog.availableTasksCount << ", Locked=" << prog.lockedCount

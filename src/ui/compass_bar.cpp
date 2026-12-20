@@ -746,7 +746,13 @@ float DrawCompassAlertStrips(ImDrawList* dl, float y, const GameState& gs, const
             if (!advisories->routeHazards.adviceBadge.empty()) {
                 hmsg += " · " + advisories->routeHazards.adviceBadge;
             }
-            const ImU32 hcol = advisories->routeHazards.hasWater ? theme.danger : theme.warn;
+            ImU32 hcol = theme.warn;
+            switch (advisories->routeHazards.nearestKind) {
+                case HazardKind::DeepWater: hcol = theme.danger; break;
+                case HazardKind::SteepSlope: hcol = theme.amber; break;
+                case HazardKind::HeavySnow: hcol = theme.cyan; break;
+                case HazardKind::DeepMud: hcol = theme.warn; break;
+            }
             drawAlertPill(hmsg, hcol, false, 0.0f);
         }
     }
