@@ -562,6 +562,10 @@ MapLogistics BuildMapLogistics(const LevelInfo& level, const GameState& gs, cons
     LogisticsBuildContext ctx(level, gs, save, cfg, strings, siblings, planner, worldVehicles,
                               regionVehicles, haveRoadGrid ? &s_routeCache : nullptr, haveRoadGrid,
                               extraClearedMask, levelClearedMask, out);
+    TravelCostService travelCost(haveRoadGrid ? level.roadGrid.get() : nullptr,
+                                 haveRoadGrid ? &s_routeCache : nullptr, levelClearedMask, gs,
+                                 level.id);
+    ctx.travelCost = &travelCost;
 
     // 5-stage logistics pipeline:
     //   1. Supply, dynamic unlocks, gateways, vehicles & memoized regional demand

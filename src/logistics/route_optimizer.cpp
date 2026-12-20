@@ -43,6 +43,62 @@ bool ClampDropoffToCarried(std::vector<RouteStopItem>& items,
 
 namespace logistics_detail {
 
+TravelCostService::TravelCostService(const RoadNavGrid* grid, RoadRouteCache* cache,
+                                     uint64_t clearedMask, const GameState& gs,
+                                     const std::string& levelId)
+    : grid_(grid),
+      cache_(cache),
+      clearedMask_(clearedMask),
+      playerX_(gs.position.x),
+      playerZ_(gs.position.z),
+      havePlayer_(gs.valid),
+      levelId_(levelId) {}
+
+TravelCost TravelCostService::Leg(const std::string& mapId, float x0, float z0, float x1,
+                                  float z1, bool respectRoadblocks, bool bypassBudget) const {
+    TravelCost out;
+    out.meters = Dist2D(x1 - x0, z1 - z0);
+    out.basis = RouteCostBasis::Estimate;
+    if (out.meters < 8.0f || mapId != levelId_ || grid_ == nullptr || !grid_->loaded() ||
+        cache_ == nullptr) {
+        return out;
+    }
+    const bool fromPlayer = havePlayer_ && std::fabs(x0 - playerX_) < 1e-3f &&
+                            std::fabs(z0 - playerZ_) < 1e-3f;
+    Key key;
+    key.mapId = mapId;
+    key.sx = static_cast<int>(std::lround(x0 * 4.0f));
+    key.sz = static_cast<int>(std::lround(z0 * 4.0f));
+    key.gx = static_cast<int>(std::lround(x1 * 4.0f));
+    key.gz = static_cast<int>(std::lround(z1 * 4.0f));
+    key.clearedMask = clearedMask_;
+    key.respectRoadblocks = respectRoadblocks;
+    key.staticEndpoints = !fromPlayer;
+    if (const auto cit = legCache_.find(key); cit != legCache_.end()) return cit->second;
+    if (!bypassBudget) {
+        if (roadQueries_ >= roadQueryBudget_) {
+            roadBudgetExhausted_ = true;
+            return out;
+        }
+        ++roadQueries_;
+    }
+
+    const RoadPathResult& rp = cache_->GetOrComputeWithClearedMask(
+        *grid_, x0, z0, x1, z1, clearedMask_, respectRoadblocks, !fromPlayer);
+    if (rp.valid && rp.roadMeters > 0.0f) {
+        out.meters = rp.roadMeters;
+        out.basis = RouteCostBasis::Road;
+        out.feasible = true;
+        out.roadRouted = rp.usedRoadNetwork;
+        out.detouredAroundBlocker = rp.detouredAroundBlocker;
+        out.avoidedBlockerQuestId = rp.avoidedBlockerQuestId;
+        out.crossedBuiltBlockerQuestIds = rp.crossedBuiltBlockerQuestIds;
+        out.points = rp.points;
+    }
+    legCache_.emplace(std::move(key), out);
+    return out;
+}
+
 namespace {
 
 struct LegSpec {
@@ -1791,6 +1847,60 @@ std::vector<int> SolvePrecedenceTspOrder(const LogisticsBuildContext& ctx,
     return bestOrder;
 }
 
+void ApplyTravelCostToStop(const LogisticsBuildContext& ctx, RouteStop& st,
+                           const TravelCost& tc, float prevX, float prevZ, bool hasPrev) {
+    st.hasLegStart = hasPrev;
+    st.legStartX = prevX;
+    st.legStartZ = prevZ;
+    st.distFromPrev = hasPrev ? tc.meters : 0.0f;
+    st.legBasis = tc.basis;
+    st.roadRouted = tc.basis == RouteCostBasis::Road && tc.roadRouted;
+    st.legPoints = tc.points;
+    st.detouredAroundBlocker = tc.detouredAroundBlocker;
+    if (tc.detouredAroundBlocker) {
+        st.avoidedBlockerTitle = BlockerTitleOf(ctx, tc.avoidedBlockerQuestId);
+    }
+    st.crossedBuiltBridge = !tc.crossedBuiltBlockerQuestIds.empty();
+    if (st.crossedBuiltBridge) {
+        st.crossedBuiltBridgeTitle =
+            BlockerTitleOf(ctx, tc.crossedBuiltBlockerQuestIds.front());
+    }
+}
+
+void RefreshRouteLegCosts(const LogisticsBuildContext& ctx, RoutePlan& plan) {
+    float prevX = ctx.gs.position.x;
+    float prevZ = ctx.gs.position.z;
+    plan.totalMeters = 0.0f;
+    bool anyRoad = false;
+    bool allRoad = true;
+    for (RouteStop& st : plan.stops) {
+        const bool samePrev = st.hasLegStart &&
+                              std::fabs(st.legStartX - prevX) < 1e-2f &&
+                              std::fabs(st.legStartZ - prevZ) < 1e-2f;
+        if (!samePrev) {
+            TravelCost tc;
+            if (ctx.travelCost != nullptr) {
+                tc = ctx.travelCost->Leg(ctx.level.id, prevX, prevZ, st.x, st.z, true, true);
+            } else {
+                tc.meters = Dist2D(st.x - prevX, st.z - prevZ);
+                tc.basis = RouteCostBasis::Estimate;
+            }
+            ApplyTravelCostToStop(ctx, st, tc, prevX, prevZ, true);
+        }
+        if (st.legBasis == RouteCostBasis::Road) {
+            anyRoad = true;
+        } else if (st.distFromPrev >= 8.0f) {
+            allRoad = false;
+        }
+        plan.totalMeters += st.distFromPrev;
+        prevX = st.x;
+        prevZ = st.z;
+    }
+    plan.costBasis =
+        (anyRoad && allRoad) ? RouteCostBasis::Road : RouteCostBasis::Estimate;
+    plan.roadBudgetExhausted = false;
+}
+
 RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, int stepNum,
                           float prevX, float prevZ) {
     RouteStop st;
@@ -1802,40 +1912,28 @@ RouteStop FormatRouteStop(const LogisticsBuildContext& ctx, const RawStop& rs, i
     st.zoneName = rs.zoneName;
     st.x = rs.x;
     st.z = rs.z;
-    st.distFromPrev = Dist2D(rs.x - prevX, rs.z - prevZ);
     st.distFromPlayer = Dist2D(rs.x - ctx.gs.position.x, rs.z - ctx.gs.position.z);
-    if (!rs.completed && ctx.haveRoadGrid && ctx.routeCache) {
+    {
+        TravelCost leg;
+        if (!rs.completed && ctx.haveRoadGrid && ctx.travelCost != nullptr) {
+            leg = ctx.travelCost->Leg(ctx.level.id, prevX, prevZ, rs.x, rs.z, true, true);
+        } else {
+            leg.meters = Dist2D(rs.x - prevX, rs.z - prevZ);
+            leg.basis = RouteCostBasis::Estimate;
+        }
+        ApplyTravelCostToStop(ctx, st, leg, prevX, prevZ, true);
+    }
+    if (!rs.completed && ctx.haveRoadGrid && ctx.travelCost != nullptr && ctx.gs.valid &&
+        st.distFromPlayer >= 8.0f) {
         const bool prevIsPlayer = std::fabs(prevX - ctx.gs.position.x) < 1e-3f &&
                                   std::fabs(prevZ - ctx.gs.position.z) < 1e-3f;
-        if (st.distFromPrev >= 8.0f) {
-            const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
-                *ctx.level.roadGrid, prevX, prevZ, rs.x, rs.z, ctx.levelClearedMask, true,
-                !prevIsPlayer);
-            if (rp.valid && rp.points.size() >= 2) {
-                st.distFromPrev = rp.roadMeters;
-                st.legPoints = rp.points;
-                st.roadRouted = rp.usedRoadNetwork;
-                st.detouredAroundBlocker = rp.detouredAroundBlocker;
-                if (rp.detouredAroundBlocker) {
-                    st.avoidedBlockerTitle = BlockerTitleOf(ctx, rp.avoidedBlockerQuestId);
-                }
-                if (!rp.crossedBuiltBlockerQuestIds.empty()) {
-                    st.crossedBuiltBridge = true;
-                    st.crossedBuiltBridgeTitle =
-                        BlockerTitleOf(ctx, rp.crossedBuiltBlockerQuestIds.front());
-                }
-            }
-        }
-        if (ctx.gs.valid && st.distFromPlayer >= 8.0f) {
-            if (prevIsPlayer) {
-                st.distFromPlayer = st.distFromPrev;
-            } else {
-                const RoadPathResult& pp = ctx.routeCache->GetOrComputeWithClearedMask(
-                    *ctx.level.roadGrid, ctx.gs.position.x, ctx.gs.position.z, rs.x, rs.z,
-                    ctx.levelClearedMask, true, false);
-                if (pp.valid && pp.roadMeters > 0.0f) {
-                    st.distFromPlayer = pp.roadMeters;
-                }
+        if (prevIsPlayer) {
+            st.distFromPlayer = st.distFromPrev;
+        } else {
+            const TravelCost pp = ctx.travelCost->Leg(
+                ctx.level.id, ctx.gs.position.x, ctx.gs.position.z, rs.x, rs.z, true, true);
+            if (pp.basis == RouteCostBasis::Road && pp.meters > 0.0f) {
+                st.distFromPlayer = pp.meters;
             }
         }
     }
@@ -2139,6 +2237,20 @@ RoutePlan AssembleFinalRoutePlan(const LogisticsBuildContext& ctx,
     }
 
     plan.peakSlots = peak;
+    plan.costBasis = RouteCostBasis::Estimate;
+    {
+        bool anyRoad = false;
+        bool allRoad = true;
+        for (const RouteStop& st : plan.stops) {
+            if (st.legBasis == RouteCostBasis::Road) {
+                anyRoad = true;
+            } else if (st.distFromPrev >= 8.0f) {
+                allRoad = false;
+            }
+        }
+        if (anyRoad && allRoad) plan.costBasis = RouteCostBasis::Road;
+    }
+    plan.roadBudgetExhausted = false;
     plan.overpackCandidates = ctx.overpackCandidates;
     plan.overpackTripMeters = ctx.overpackTripMeters;
     if (plan.hasBundled && separateTripsMeters > plan.totalMeters + 40.0f) {
@@ -2545,25 +2657,19 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                        plan.activeStopIndex >= static_cast<int>(plan.stops.size())) {
                 plan.activeStopIndex = 0;
             }
-            float prevX = ctx.gs.position.x;
-            float prevZ = ctx.gs.position.z;
             int carried = ctx.out.tracked.occupiedSlots;
             int peak = carried;
-            plan.totalMeters = 0.0f;
             for (size_t k = 0; k < plan.stops.size(); ++k) {
                 RouteStop& st = plan.stops[k];
                 st.stepNumber = static_cast<int>(k) + 1;
-                st.distFromPrev = Dist2D(st.x - prevX, st.z - prevZ);
-                plan.totalMeters += st.distFromPrev;
                 carried = std::max(0, carried + st.deltaSlots);
                 peak = std::max(peak, carried);
                 st.overpackSlots =
                     (ctx.slotBudget > 0 && carried > ctx.slotBudget)
                         ? (carried - ctx.slotBudget)
                         : 0;
-                prevX = st.x;
-                prevZ = st.z;
             }
+            RefreshRouteLegCosts(ctx, plan);
             plan.peakSlots = peak;
         }
         return;
@@ -2735,21 +2841,14 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                 plan.activeStopIndex = static_cast<int>(plan.stops.size());
             }
             bs.stepNumber = static_cast<int>(plan.stops.size()) + 1;
-            bs.distFromPrev = plan.stops.empty()
-                ? 0.0f
-                : Dist2D(bs.x - plan.stops.back().x, bs.z - plan.stops.back().z);
+            bs.hasLegStart = false;
             plan.stops.push_back(std::move(bs));
         }
-        float prevX = ctx.gs.position.x;
-        float prevZ = ctx.gs.position.z;
         int carried = initCarried;
         int peak = carried;
-        plan.totalMeters = 0.0f;
         for (size_t k = 0; k < plan.stops.size(); ++k) {
             RouteStop& st = plan.stops[k];
             st.stepNumber = static_cast<int>(k) + 1;
-            st.distFromPrev = Dist2D(st.x - prevX, st.z - prevZ);
-            plan.totalMeters += st.distFromPrev;
             carried = std::max(0, carried + st.deltaSlots);
             peak = std::max(peak, carried);
             if (ctx.slotBudget > 0 && carried > ctx.slotBudget) {
@@ -2757,9 +2856,8 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
             } else {
                 st.overpackSlots = 0;
             }
-            prevX = st.x;
-            prevZ = st.z;
         }
+        RefreshRouteLegCosts(ctx, plan);
         plan.peakSlots = peak;
         plan.hasBundled = true;
         plan.active = !plan.stops.empty();

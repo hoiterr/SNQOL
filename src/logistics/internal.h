@@ -254,6 +254,80 @@ struct DemandAccum {
     std::set<std::string> jobs;
 };
 
+struct TravelCost {
+    float meters = 0.0f;
+    RouteCostBasis basis = RouteCostBasis::Estimate;
+    bool feasible = false;
+    bool roadRouted = false;
+    bool detouredAroundBlocker = false;
+    std::string avoidedBlockerQuestId;
+    std::vector<std::string> crossedBuiltBlockerQuestIds;
+    std::vector<Vec2> points;
+};
+
+// Single travel-cost service for campaign estimates, route projection and route merging.
+// Cache key includes map, endpoint cells, cleared mask, roadblock flag and endpoint mode.
+class TravelCostService {
+public:
+    static constexpr float kCrossMapTransferMeters = 350.0f;
+    static constexpr int kDefaultRoadQueryBudget = 32;
+    TravelCostService() = default;
+    TravelCostService(const RoadNavGrid* grid, RoadRouteCache* cache, uint64_t clearedMask,
+                      const GameState& gs, const std::string& levelId);
+    TravelCost Leg(const std::string& mapId, float x0, float z0, float x1, float z1,
+                   bool respectRoadblocks = true, bool bypassBudget = false) const;
+    int RoadQueriesUsed() const { return roadQueries_; }
+    int RoadQueryBudget() const { return roadQueryBudget_; }
+    bool BudgetExhausted() const { return roadBudgetExhausted_; }
+
+private:
+    struct Key {
+        std::string mapId;
+        int sx = 0;
+        int sz = 0;
+        int gx = 0;
+        int gz = 0;
+        uint64_t clearedMask = 0;
+        bool respectRoadblocks = true;
+        bool staticEndpoints = true;
+        bool operator==(const Key& o) const {
+            return mapId == o.mapId && sx == o.sx && sz == o.sz && gx == o.gx &&
+                   gz == o.gz && clearedMask == o.clearedMask &&
+                   respectRoadblocks == o.respectRoadblocks &&
+                   staticEndpoints == o.staticEndpoints;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            uint64_t h = 1469598103934665603ULL;
+            auto mix = [&](uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            for (unsigned char c : k.mapId) mix(c);
+            mix(static_cast<uint32_t>(k.sx));
+            mix(static_cast<uint32_t>(k.sz));
+            mix(static_cast<uint32_t>(k.gx));
+            mix(static_cast<uint32_t>(k.gz));
+            mix(k.clearedMask);
+            mix(k.respectRoadblocks ? 1u : 0u);
+            mix(k.staticEndpoints ? 1u : 0u);
+            return static_cast<size_t>(h);
+        }
+    };
+    const RoadNavGrid* grid_ = nullptr;
+    RoadRouteCache* cache_ = nullptr;
+    uint64_t clearedMask_ = 0;
+    float playerX_ = 0.0f;
+    float playerZ_ = 0.0f;
+    bool havePlayer_ = false;
+    std::string levelId_;
+    mutable std::unordered_map<Key, TravelCost, KeyHash> legCache_;
+    mutable int roadQueries_ = 0;
+    mutable bool roadBudgetExhausted_ = false;
+    int roadQueryBudget_ = kDefaultRoadQueryBudget;
+};
+
 // Shared build pipeline context passed sequentially across the 5 logistics stages:
 //   1. supply_index.cpp   -> BuildSupplyAndRegionIndex
 //   2. onboard_ledger.cpp -> BuildOnboardLedger / ComputeRigCapacityAndBudget
@@ -272,6 +346,7 @@ struct LogisticsBuildContext {
     const std::vector<WorldVehicleEntry>* worldVehicles = nullptr;
     const std::vector<WorldVehicleEntry>* regionVehicles = nullptr;
     RoadRouteCache* routeCache = nullptr;
+    const TravelCostService* travelCost = nullptr;
     bool haveRoadGrid = false;
     uint64_t extraClearedMask = 0ULL;
     uint64_t levelClearedMask = 0ULL;

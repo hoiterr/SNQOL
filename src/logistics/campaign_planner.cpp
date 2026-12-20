@@ -1232,6 +1232,58 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
     auto resolveDeliveryMap = [](const std::string& m, const std::string& fallback) {
         return m.empty() ? fallback : m;
     };
+    auto travelLegCost = [&](const std::string& mapId, float x0, float z0, float x1,
+                             float z1, bool bypassBudget) -> TravelCost {
+        if (ctx.travelCost != nullptr) {
+            return ctx.travelCost->Leg(mapId, x0, z0, x1, z1, true, bypassBudget);
+        }
+        TravelCost tc;
+        tc.meters = Dist2D(x1 - x0, z1 - z0);
+        tc.basis = RouteCostBasis::Estimate;
+        return tc;
+    };
+    auto computeTripTravelCost = [&](const HorizonTrip& trip, bool haveStart,
+                                     const std::string& startMap, float startX, float startZ,
+                                     bool& roadUsedOut, bool bypassBudget) -> float {
+        float total = 0.0f;
+        bool havePrev = haveStart;
+        std::string prevMap = startMap;
+        float prevX = startX;
+        float prevZ = startZ;
+        bool sawLeg = false;
+        bool allRoad = true;
+        for (const HorizonTripStop& st : trip.stops) {
+            if (havePrev) {
+                sawLeg = true;
+                if (st.mapId == prevMap) {
+                    const TravelCost tc =
+                        travelLegCost(prevMap, prevX, prevZ, st.x, st.z, bypassBudget);
+                    total += tc.meters;
+                    if (tc.basis != RouteCostBasis::Road || !tc.feasible) {
+                        if (Dist2D(st.x - prevX, st.z - prevZ) >= 8.0f) allRoad = false;
+                    }
+                } else {
+                    // Never subtract coordinates across maps; the transfer is an explicit estimate.
+                    total += TravelCostService::kCrossMapTransferMeters;
+                    allRoad = false;
+                }
+            }
+            prevMap = st.mapId;
+            prevX = st.x;
+            prevZ = st.z;
+            havePrev = true;
+        }
+        roadUsedOut = sawLeg && allRoad;
+        return total;
+    };
+    auto updateTripTravelEstimate = [&](HorizonTrip& trip, bool haveStart,
+                                        const std::string& startMap, float startX,
+                                        float startZ, bool bypassBudget) {
+        bool roadUsed = false;
+        trip.estimatedMeters = computeTripTravelCost(
+            trip, haveStart, startMap, startX, startZ, roadUsed, bypassBudget);
+        trip.estimatedMetersIsEstimate = !roadUsed;
+    };
     auto scopeAllowsPhase = [&](HorizonNeedPhase phase) -> bool {
         if (plan.mode != RouteMode::Hauling) return true;
         switch (plan.haulScope) {
@@ -1475,72 +1527,10 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             if (trip.pickupMapId.empty()) return fallback;
             return TravelPos{true, trip.targetMapId, trip.pickupX, trip.pickupZ};
         };
-        std::map<std::array<int, 4>, std::pair<float, bool>> roadLegCache;
-        int roadLegQueryBudget = 16;
-        auto legMeters = [&](const std::string& mapId, float x0, float z0, float x1, float z1,
-                             bool& roadUsed) -> float {
-            roadUsed = false;
-            if (mapId == plan.currentMapId && ctx.haveRoadGrid && ctx.routeCache != nullptr &&
-                ctx.level.roadGrid != nullptr && Dist2D(x1 - x0, z1 - z0) >= 12.0f) {
-                const std::array<int, 4> key = {
-                    static_cast<int>(std::lround(x0 * 4.0f)),
-                    static_cast<int>(std::lround(z0 * 4.0f)),
-                    static_cast<int>(std::lround(x1 * 4.0f)),
-                    static_cast<int>(std::lround(z1 * 4.0f))};
-                if (const auto cit = roadLegCache.find(key); cit != roadLegCache.end()) {
-                    roadUsed = cit->second.second;
-                    return cit->second.first;
-                }
-                if (roadLegQueryBudget > 0) {
-                    --roadLegQueryBudget;
-                    const bool fromIsPlayer =
-                        ctx.gs.valid && std::fabs(x0 - ctx.gs.position.x) < 1e-3f &&
-                        std::fabs(z0 - ctx.gs.position.z) < 1e-3f;
-                    const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
-                        *ctx.level.roadGrid, x0, z0, x1, z1, ctx.levelClearedMask, true,
-                        !fromIsPlayer);
-                    if (rp.valid && rp.roadMeters > 0.0f) {
-                        roadUsed = true;
-                        roadLegCache.emplace(key, std::make_pair(rp.roadMeters, true));
-                        return rp.roadMeters;
-                    }
-                }
-                const float straight = Dist2D(x1 - x0, z1 - z0);
-                roadLegCache.emplace(key, std::make_pair(straight, false));
-                return straight;
-            }
-            return Dist2D(x1 - x0, z1 - z0);
-        };
         auto travelDistance = [&](const HorizonTrip& trip, const TravelPos& start,
                                   bool& roadUsedOut) -> float {
-            constexpr float kCrossMapTransferMeters = 350.0f;
-            float total = 0.0f;
-            bool havePrev = start.valid;
-            std::string prevMap = start.mapId;
-            float prevX = start.x;
-            float prevZ = start.z;
-            bool sawLeg = false;
-            bool allRoad = true;
-            for (const HorizonTripStop& st : trip.stops) {
-                if (havePrev) {
-                    sawLeg = true;
-                    if (st.mapId == prevMap) {
-                        bool legRoad = false;
-                        total += legMeters(prevMap, prevX, prevZ, st.x, st.z, legRoad);
-                        if (!legRoad) allRoad = false;
-                    } else {
-                        // Never subtract coordinates across maps; charge one gateway transfer.
-                        total += kCrossMapTransferMeters;
-                        allRoad = false;
-                    }
-                }
-                prevMap = st.mapId;
-                prevX = st.x;
-                prevZ = st.z;
-                havePrev = true;
-            }
-            roadUsedOut = sawLeg && allRoad;
-            return total;
+            return computeTripTravelCost(trip, start.valid, start.mapId, start.x, start.z,
+                                         roadUsedOut, false);
         };
         auto collectEligible = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
                                    const std::vector<int>& remaining,
@@ -2281,6 +2271,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             double meters = 0.0;
             int stops = 0;
             int nodes = 0;
+            int stagedUnits = 0;
             bool budgetHit = false;
             int lowerBound = 0;
             bool proven = false;
@@ -2553,6 +2544,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     std::vector<HorizonTrip> trips;
                     double totalMeters = 0.0;
                     int totalStops = 0;
+                    int totalStagedUnits = 0;
                     bool buildOk = true;
                     for (int pi : sequence) {
                         CandTrip cand;
@@ -2574,6 +2566,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         cand.trip.index = static_cast<int>(trips.size()) + 1;
                         totalMeters += cand.trip.estimatedMeters;
                         totalStops += static_cast<int>(cand.trip.stops.size());
+                        for (const HorizonTripItem& it : cand.trip.load) {
+                            if (it.isStagedSource) totalStagedUnits += it.count;
+                        }
                         pos = tripEndPosition(cand.trip, pos);
                         trips.push_back(std::move(cand.trip));
                     }
@@ -2585,7 +2580,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     const size_t tripCount = trips.size();
                     bool better = !patternBest.valid || tripCount < patternBest.trips.size();
                     if (!better && patternBest.valid && tripCount == patternBest.trips.size()) {
-                        if (totalMeters < patternBest.meters - 0.5) {
+                        if (totalStagedUnits != patternBest.stagedUnits) {
+                            better = totalStagedUnits > patternBest.stagedUnits;
+                        } else if (totalMeters < patternBest.meters - 0.5) {
                             better = true;
                         } else if (std::fabs(totalMeters - patternBest.meters) <= 0.5 &&
                                    totalStops < patternBest.stops) {
@@ -2597,6 +2594,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                         patternBest.trips = std::move(trips);
                         patternBest.meters = totalMeters;
                         patternBest.stops = totalStops;
+                        patternBest.stagedUnits = totalStagedUnits;
                     }
                 }
                 if (patternBest.valid) {
@@ -2611,7 +2609,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         }
 
         constexpr int kMaxHaulTrips = 4096;
-        for (int iter = 0;; ++iter) {
+        const bool skipGreedy = patternBest.valid && patternBest.proven;
+        for (int iter = 0; !skipGreedy; ++iter) {
             if (iter >= kMaxHaulTrips) {
                 plan.truncated = true;
                 break;
@@ -2744,7 +2743,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             greedyStops += static_cast<int>(t.stops.size());
         }
         bool usePattern = patternBest.valid &&
-                          (patternBest.trips.size() < plan.trips.size());
+                          (plan.trips.empty() ||
+                           patternBest.trips.size() < plan.trips.size());
         if (!usePattern && patternBest.valid &&
             patternBest.trips.size() == plan.trips.size()) {
             if (patternBest.meters < greedyMeters - 0.5) {
@@ -3510,26 +3510,10 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     mt.targetMapId = mt.stops.back().mapId;
                     mt.summary = "Mission: " + qTitle + " - Stage " +
                                  std::to_string(si + 1);
-                    float total = 0.0f;
-                    bool havePrev = ctx.gs.valid;
-                    std::string prevMap = plan.currentMapId;
-                    float px = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
-                    float pz = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
-                    for (const HorizonTripStop& stop : mt.stops) {
-                        if (havePrev) {
-                            if (stop.mapId == prevMap) {
-                                total += Dist2D(stop.x - px, stop.z - pz);
-                            } else {
-                                total += 350.0f;
-                            }
-                        }
-                        prevMap = stop.mapId;
-                        px = stop.x;
-                        pz = stop.z;
-                        havePrev = true;
-                    }
-                    mt.estimatedMeters = total;
-                    mt.estimatedMetersIsEstimate = true;
+                    updateTripTravelEstimate(
+                        mt, ctx.gs.valid, plan.currentMapId,
+                        ctx.gs.valid ? ctx.gs.position.x : 0.0f,
+                        ctx.gs.valid ? ctx.gs.position.z : 0.0f, false);
                     mt.index = static_cast<int>(plan.trips.size()) + 1;
                     plan.trips.push_back(std::move(mt));
                     ++stageTrips;
@@ -3627,6 +3611,39 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         plan.unservedCargoUnits = std::max(plan.unservedCargoUnits, missingTotal);
         if (!plan.shortfalls.empty() || plan.truncated) plan.coverageComplete = false;
     }
+
+    // Final connected itinerary costing: selected trips are always costed with the road
+    // service (bypassing the search budget) from the real start position and previous trip end.
+    {
+        bool havePrev = ctx.gs.valid;
+        std::string prevMap = plan.currentMapId;
+        float px = ctx.gs.valid ? ctx.gs.position.x : 0.0f;
+        float pz = ctx.gs.valid ? ctx.gs.position.z : 0.0f;
+        for (HorizonTrip& t : plan.trips) {
+            updateTripTravelEstimate(t, havePrev, prevMap, px, pz, false);
+            if (!t.stops.empty()) {
+                const HorizonTripStop& last = t.stops.back();
+                prevMap = last.mapId;
+                px = last.x;
+                pz = last.z;
+                havePrev = true;
+            } else if (!t.pickupMapId.empty()) {
+                prevMap = t.targetMapId;
+                px = t.pickupX;
+                pz = t.pickupZ;
+                havePrev = true;
+            }
+        }
+    }
+    plan.estimatedMetersIsEstimate = true;
+    for (const HorizonTrip& t : plan.trips) {
+        if (!t.estimatedMetersIsEstimate) {
+            plan.estimatedMetersIsEstimate = false;
+            break;
+        }
+    }
+    plan.roadBudgetExhausted =
+        ctx.travelCost != nullptr && ctx.travelCost->BudgetExhausted();
 
     // ---- Trailer advice ----
     plan.needsTrailer = needCargoTrailer || needLogTrailer;

@@ -415,6 +415,7 @@ struct TripSuggestion {
 };
 
 enum class RouteStopKind { Pickup, Dropoff, Accept, Visit };
+enum class RouteCostBasis : uint8_t { Estimate, Road };
 
 struct RouteStopItem {
     std::string cargoId;
@@ -440,6 +441,10 @@ struct RouteStop {
     bool completed = false;  // e.g. pickup zone already visited on this trip
     bool roadRouted = false;
     bool detouredAroundBlocker = false;
+    RouteCostBasis legBasis = RouteCostBasis::Estimate;
+    bool hasLegStart = false;
+    float legStartX = 0.0f;
+    float legStartZ = 0.0f;
     std::string avoidedBlockerTitle;
     bool crossedBuiltBridge = false;
     std::string crossedBuiltBridgeTitle;
@@ -489,6 +494,8 @@ struct RoutePlan {
     int peakSlots = 0;
     int bundledJobCount = 0;
     float totalMeters = 0.0f;
+    RouteCostBasis costBasis = RouteCostBasis::Estimate;
+    bool roadBudgetExhausted = false;
     float savedMeters = 0.0f;   // estimated distance saved vs doing bundled legs separately
     bool lowFuelForRoute = false;
     bool autoSuggested = false;       // zero-planning next-job autopilot when nothing is tracked
@@ -774,6 +781,8 @@ struct CampaignHorizonPlan {
     bool provenOptimal = false;
     int objectiveLowerBoundTrips = 0;
     double searchMs = 0.0;
+    bool roadBudgetExhausted = false;
+    bool estimatedMetersIsEstimate = true;
     std::vector<CampaignShortfall> shortfalls;
     std::string trailerReason;
     std::string trailerMapId;

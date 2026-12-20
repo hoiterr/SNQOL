@@ -1554,6 +1554,184 @@ void TestSecondPickupChoice(StringTable& st) {
           "packing.second_pickup_prefers_route_detour", "estimate mismatch");
 }
 
+void TestRoadDistances(StringTable& st) {
+    const fs::path dataDir = fs::current_path() / "data";
+    {
+        const std::string name = "distance.pedro_route_matches_road_replay";
+        LevelInfo pedro, mountain, northPort, whiteValley;
+        Check(LoadLevelJsonInfo(pedro, "level_us_02_04_new", dataDir.string(), false) &&
+                  LoadLevelJsonInfo(mountain, "level_us_02_02_new", dataDir.string(), false) &&
+                  LoadLevelJsonInfo(northPort, "level_us_02_01", dataDir.string(), false) &&
+                  LoadLevelJsonInfo(whiteValley, "level_us_02_03_new", dataDir.string(), false),
+              name, "could not load Pedro Bay fixture data");
+        auto grid = std::make_shared<RoadNavGrid>();
+        Check(grid->LoadFromFile((dataDir / "roads" / "level_us_02_04_new.rnav").string()),
+              name, "could not load Pedro road grid");
+        if (!grid->loaded()) return;
+        pedro.roadGrid = grid;
+        std::vector<LevelInfo> sibs{mountain, northPort, whiteValley};
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = pedro.id;
+        gs.position = {120.0f, 0.0f, -120.0f};
+        gs.forward = {0.0f, 0.0f, -1.0f};
+        SaveState save;
+        save.valid = true;
+        save.revision = 3701;
+        save.lastLevel = pedro.id;
+        save.tracked = "US_02_04_SERVICE_HUB_OBJ";
+        save.trackedMap = pedro.id;
+        save.cargoTelemetryValid = true;
+        save.cargoCapacityValid = true;
+        save.truckCargoCapacity = 2;
+        save.trailerCargoCapacity = 2;
+        save.trailerAttached = true;
+        for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
+            const RouteMode mode = modeIdx == 0 ? RouteMode::Mission : RouteMode::Hauling;
+            Config cfg;
+            cfg.hudPreset = 0;
+            cfg.routeSlotBudget = 4;
+            cfg.routeMode = static_cast<int>(mode);
+            RoutePlannerState plan;
+            plan.levelId = pedro.id;
+            plan.routeMode = mode;
+            plan.slotBudget = 4;
+            const MapLogistics o =
+                BuildMapLogistics(pedro, gs, save, cfg, st, sibs, &plan);
+            Check(!o.route.stops.empty(), name,
+                  modeIdx == 0 ? "Mission route empty" : "Haul route empty");
+            float prevX = gs.position.x, prevZ = gs.position.z;
+            float replay = 0.0f;
+            int checked = 0;
+            for (const RouteStop& s : o.route.stops) {
+                if (std::hypot(s.x - prevX, s.z - prevZ) > 12.0f) {
+                    const RoadPathResult road = grid->FindPathWithClearedMask(
+                        prevX, prevZ, s.x, s.z,
+                        grid->ComputeClearedMask(&save.finished, o.clearedBlockerMask), true);
+                    replay += road.roadMeters;
+                    const float tol = std::max(2.0f, road.roadMeters * 0.01f);
+                    Check(std::fabs(s.distFromPrev - road.roadMeters) <= tol, name,
+                          "stop distFromPrev=" + std::to_string(s.distFromPrev) +
+                              " roadReplay=" + std::to_string(road.roadMeters));
+                    Check(s.roadRouted || road.usedRoadNetwork == false, name,
+                          "road-routed stop marked estimate");
+                    Check(!s.legPoints.empty(), name, "road legPoints missing");
+                    ++checked;
+                }
+                prevX = s.x;
+                prevZ = s.z;
+            }
+            Check(checked > 0, name, "no measured legs in fixture");
+            Check(std::fabs(o.route.totalMeters - replay) <=
+                      std::max(2.0f, replay * 0.01f),
+                  name,
+                  "route totalMeters=" + std::to_string(o.route.totalMeters) +
+                      " roadReplay=" + std::to_string(replay));
+            Check(o.route.costBasis == RouteCostBasis::Road, name,
+                  "route costBasis is not Road");
+            Check(!o.route.roadBudgetExhausted, name, "route budget marked exhausted");
+        }
+    }
+
+    {
+        const std::string name = "distance.blocked_bridge_detour_retained_in_route";
+        LevelInfo br;
+        Check(LoadLevelJsonInfo(br, "level_us_01_01", dataDir.string(), false), name,
+              "could not load Black River fixture data");
+        auto grid = std::make_shared<RoadNavGrid>();
+        Check(grid->LoadFromFile((dataDir / "roads" / "level_us_01_01.rnav").string()), name,
+              "could not load Black River road grid");
+        if (!grid->loaded()) return;
+        const RoadBlocker* blocker = nullptr;
+        for (const RoadBlocker& rb : grid->blockers()) {
+            if (rb.questId == "US_01_01_BUILD_A_BRIDGE_OBJ") {
+                blocker = &rb;
+                break;
+            }
+        }
+        Check(blocker != nullptr, name, "main bridge blocker missing");
+        if (blocker == nullptr) return;
+        br.roadGrid = grid;
+        br.loaded = true;
+        const float sx = blocker->x - 130.0f;
+        const float sz = blocker->z + 10.0f;
+        const float gx = blocker->x + 130.0f;
+        const float gz = blocker->z - 10.0f;
+        br.zones = {
+            MkZone("BR_PICK", "Bridge Approach", sx, sz, {"pickup"},
+                   {{"CargoWoodenPlanks", -1}}),
+            MkZone("BR_DROP", "Bridge Far Side", gx, gz, {"dropoff"}),
+        };
+        br.zoneIndex["BR_PICK"] = 0;
+        br.zoneIndex["BR_DROP"] = 1;
+        Quest q;
+        q.id = "BR_Q_CROSS";
+        q.kind = "task";
+        QuestStage qs;
+        qs.deliveries = {{br.id, "BR_DROP", "CargoWoodenPlanks", 1}};
+        q.stages = {qs};
+        br.quests = {q};
+        br.questIndex[q.id] = 0;
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = br.id;
+        gs.position = {sx, 0.0f, sz};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 4;
+        RoutePlannerState plan;
+        plan.levelId = br.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 4;
+        SaveState blockedSave;
+        blockedSave.valid = true;
+        blockedSave.revision = 7400;
+        blockedSave.lastLevel = br.id;
+        blockedSave.cargoTelemetryValid = true;
+        blockedSave.cargoCapacityValid = true;
+        blockedSave.truckCargoCapacity = 4;
+        SaveState builtSave = blockedSave;
+        builtSave.revision = 7401;
+        builtSave.finished.insert("US_01_01_BUILD_A_BRIDGE_OBJ");
+        const MapLogistics blocked =
+            BuildMapLogistics(br, gs, blockedSave, cfg, st, {}, &plan);
+        const MapLogistics built =
+            BuildMapLogistics(br, gs, builtSave, cfg, st, {}, &plan);
+        Check(!blocked.route.stops.empty() && !built.route.stops.empty(), name,
+              "route empty");
+        if (blocked.route.stops.empty() || built.route.stops.empty()) return;
+        const RouteStop& blockedDrop = blocked.route.stops.back();
+        const RouteStop& builtDrop = built.route.stops.back();
+        Check(blockedDrop.distFromPrev > builtDrop.distFromPrev + 100.0f, name,
+              "blocked=" + std::to_string(blockedDrop.distFromPrev) +
+                  " built=" + std::to_string(builtDrop.distFromPrev));
+        const RoadPathResult blockedRoad = grid->FindPathWithClearedMask(
+            sx, sz, gx, gz,
+            grid->ComputeClearedMask(&blockedSave.finished, blocked.clearedBlockerMask),
+            true);
+        Check(std::fabs(blockedDrop.distFromPrev - blockedRoad.roadMeters) <=
+                  std::max(2.0f, blockedRoad.roadMeters * 0.01f),
+              name, "blocked route distance not from road graph");
+        Check(blockedDrop.roadRouted && !blockedDrop.legPoints.empty(), name,
+              "blocked detour stop not road routed");
+        Check(blocked.route.costBasis == RouteCostBasis::Road, name,
+              "blocked route costBasis is not Road");
+        Check(!blocked.campaign.trips.empty(), name, "blocked campaign has no trip");
+        if (!blocked.campaign.trips.empty()) {
+            const HorizonTrip& t = blocked.campaign.trips.front();
+            Check(!t.estimatedMetersIsEstimate, name,
+                  "Haul trip estimate not road unified");
+            const float tol = std::max(2.0f, blockedRoad.roadMeters * 0.01f);
+            Check(std::fabs(t.estimatedMeters - blockedRoad.roadMeters) <= tol, name,
+                  "Haul trip estimate=" + std::to_string(t.estimatedMeters) +
+                      " road=" + std::to_string(blockedRoad.roadMeters));
+        }
+    }
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -1636,6 +1814,7 @@ int main() {
     TestStagingCampaign(strings);
     TestPackingGrid(strings);
     TestSecondPickupChoice(strings);
+    TestRoadDistances(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "
