@@ -1649,7 +1649,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                              const std::vector<int>& order,
                              const std::vector<int>& remaining,
                              const std::vector<std::unordered_map<std::string, int>>& stocks,
-                             const TravelPos& startPos, CandTrip& out) -> bool {
+                             const TravelPos& startPos, CandTrip& out,
+                             const std::vector<int>* fixedTakes = nullptr,
+                             bool allowSecondPickup = true) -> bool {
             if (order.empty()) return false;
             if (hubIdx < 0 || static_cast<size_t>(hubIdx) >= hubs.size()) return false;
             const HubInfo& hub = hubs[static_cast<size_t>(hubIdx)];
@@ -1715,9 +1717,21 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (sit == candStock.end() || sit->second == 0) continue;
                 const int stockAvail =
                     (sit->second < 0) ? std::numeric_limits<int>::max() : sit->second;
-                int take = std::min(remaining[static_cast<size_t>(gi)],
+                int take = 0;
+                if (fixedTakes != nullptr) {
+                    if (static_cast<size_t>(gi) >= fixedTakes->size() ||
+                        (*fixedTakes)[static_cast<size_t>(gi)] <= 0) {
+                        continue;
+                    }
+                    take = std::min((*fixedTakes)[static_cast<size_t>(gi)],
+                                    std::min(remaining[static_cast<size_t>(gi)], stockAvail));
+                    take = std::min(take, fit);
+                    if (oversizedTrailer) take = std::min(take, 1);
+                } else {
+                    take = std::min(remaining[static_cast<size_t>(gi)],
                                     std::min(stockAvail, fit));
-                if (oversizedTrailer) take = std::min(take, 1);
+                    if (oversizedTrailer) take = std::min(take, 1);
+                }
                 if (take <= 0) continue;
 
                 HorizonTripItem item;
@@ -1768,7 +1782,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             const bool primaryHasTracked = std::any_of(
                 primaryStopItems.begin(), primaryStopItems.end(),
                 [](const HorizonTripItem& it) { return it.tracked; });
-            if (capRemaining > 0 && !oversizedTrailer && !overrideExists &&
+            if (allowSecondPickup && capRemaining > 0 && !oversizedTrailer && !overrideExists &&
                 !primaryHasTracked) {
                 std::vector<int> remainingAfterPrimary = remaining;
                 for (const TripUsage& u : usage) {
@@ -1868,7 +1882,24 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                             usage2.push_back(TripUsage{gi2, take2, static_cast<int>(hj)});
                         }
                         if (items2.empty()) continue;
-                        const float legDist = Dist2D(sh.x - hub.x, sh.z - hub.z);
+                        // Score the actual route detour of the second pickup, not just
+                        // hub-to-hub distance: hub -> second pickup -> its dropoff vs direct.
+                        float legDist = Dist2D(sh.x - hub.x, sh.z - hub.z);
+                        float dropX = sh.x, dropZ = sh.z;
+                        bool haveDrop = false;
+                        for (const HorizonTripItem& it2 : items2) {
+                            if (zoneCoords(targetMapId, it2.dropoffZoneId, dropX, dropZ)) {
+                                haveDrop = true;
+                                break;
+                            }
+                        }
+                        if (haveDrop) {
+                            const float direct = Dist2D(dropX - hub.x, dropZ - hub.z);
+                            const float viaSecond =
+                                Dist2D(sh.x - hub.x, sh.z - hub.z) +
+                                Dist2D(dropX - sh.x, dropZ - sh.z);
+                            legDist = std::max(0.0f, viaSecond - direct);
+                        }
                         bool better2 = bestSecond.hubIdx < 0;
                         if (!better2) {
                             if (addedCap2 != bestSecond.addedCap) {
@@ -2239,6 +2270,346 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         // Bound lookahead work deterministically; later groups fall back to base scores.
         int lookaheadCandidateBudget = 24;
 
+        // ---- Feasible load-pattern packing search ----
+        // For single-hub/same-map Haul demand, enumerate feasible mixed load patterns per
+        // trip and run an exact BFS over remaining demand/stock with a deterministic state
+        // budget. The existing greedy/lookahead solver remains the fallback and comparator
+        // for multi-hub, cross-map, oversized or budget-exhausted cases.
+        struct PatternPlanResult {
+            bool valid = false;
+            std::vector<HorizonTrip> trips;
+            double meters = 0.0;
+            int stops = 0;
+            int nodes = 0;
+            bool budgetHit = false;
+            int lowerBound = 0;
+            bool proven = false;
+            double searchMs = 0.0;
+        };
+        PatternPlanResult patternBest;
+        {
+            const auto patternStart = std::chrono::steady_clock::now();
+            bool eligible = !groups.empty();
+            std::string patternTargetMap;
+            bool patternLogsMode = false;
+            if (eligible) {
+                patternTargetMap = groups.front().need.mapId;
+                patternLogsMode = groups.front().need.isLog;
+                if (patternTargetMap != plan.currentMapId) eligible = false;
+                if (groups.size() > 8) eligible = false;
+                for (const PlanGroup& g : groups) {
+                    if (!eligible) break;
+                    if (g.need.mapId != patternTargetMap || g.need.isLog != patternLogsMode ||
+                        !scopeAllowsPhase(g.need.phase) || g.remaining <= 0) {
+                        eligible = false;
+                        break;
+                    }
+                    if (!patternLogsMode && !unlimitedCap) {
+                        const int unitSlots = std::max(1, g.need.slotsPerUnit);
+                        if (unitSlots > baseCap) eligible = false;
+                    }
+                }
+            }
+            if (eligible) {
+                const int capSlots =
+                    patternLogsMode ? logCapUnits : (unlimitedCap ? 1000000 : baseCap);
+                int lowerBound = 1;
+                int totalSlots = 0;
+                for (const PlanGroup& g : groups) {
+                    const int unitSlots =
+                        patternLogsMode ? 1 : std::max(1, g.need.slotsPerUnit);
+                    totalSlots += g.remaining * unitSlots;
+                    int maxPerTrip = capSlots > 0 ? capSlots / unitSlots : g.remaining;
+                    if (maxPerTrip <= 0) maxPerTrip = 1;
+                    lowerBound = std::max(
+                        lowerBound, (g.remaining + maxPerTrip - 1) / maxPerTrip);
+                }
+                if (capSlots > 0) {
+                    lowerBound =
+                        std::max(lowerBound, (totalSlots + capSlots - 1) / capSlots);
+                }
+                patternBest.lowerBound = lowerBound;
+                constexpr size_t kMaxPatterns = 256;
+                constexpr int kStateBudget = 4096;
+                for (size_t hi = 0; hi < hubs.size(); ++hi) {
+                    const HubInfo& hub = hubs[hi];
+                    if (overrideExists &&
+                        !(hub.mapId == plan.currentMapId && hub.zoneId == overrideHub)) {
+                        continue;
+                    }
+                    if (hub.mapId != patternTargetMap) continue;
+                    std::map<std::string, int> needByCargo;
+                    for (const PlanGroup& g : groups) {
+                        needByCargo[g.need.cargoId] += g.remaining;
+                    }
+                    bool covers = true;
+                    for (const auto& [cid, need] : needByCargo) {
+                        const auto sit = hub.stock.find(cid);
+                        if (sit == hub.stock.end() || sit->second == 0 ||
+                            (sit->second > 0 && sit->second < need)) {
+                            covers = false;
+                            break;
+                        }
+                    }
+                    if (!covers) continue;
+
+                    std::vector<std::string> cargoIds;
+                    std::vector<int> initialStock;
+                    std::map<std::string, int> cargoIndex;
+                    for (const PlanGroup& g : groups) {
+                        if (cargoIndex.count(g.need.cargoId) != 0) continue;
+                        const int ci = static_cast<int>(cargoIds.size());
+                        cargoIndex.emplace(g.need.cargoId, ci);
+                        cargoIds.push_back(g.need.cargoId);
+                        initialStock.push_back(hub.stock.at(g.need.cargoId));
+                    }
+                    std::vector<std::vector<int>> patterns;
+                    std::vector<int> curTakes(groups.size(), 0);
+                    std::vector<int> curStockUse(cargoIds.size(), 0);
+                    bool patternCapHit = false;
+                    std::function<void(size_t, int)> enumerate = [&](size_t pos, int slotsLeft) {
+                        if (patternCapHit) return;
+                        if (patterns.size() >= kMaxPatterns) {
+                            patternCapHit = true;
+                            return;
+                        }
+                        if (pos == groups.size()) {
+                            bool any = false;
+                            for (int t : curTakes) {
+                                if (t > 0) {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            if (any) patterns.push_back(curTakes);
+                            return;
+                        }
+                        const PlanGroup& g = groups[pos];
+                        const int unitSlots =
+                            patternLogsMode ? 1 : std::max(1, g.need.slotsPerUnit);
+                        int maxTake = slotsLeft / unitSlots;
+                        maxTake = std::min(maxTake, g.remaining);
+                        const int ci = cargoIndex[g.need.cargoId];
+                        if (initialStock[ci] >= 0) {
+                            maxTake = std::min(maxTake, initialStock[ci] - curStockUse[ci]);
+                        }
+                        maxTake = std::max(0, maxTake);
+                        for (int take = maxTake; take >= 0; --take) {
+                            curTakes[pos] = take;
+                            if (take > 0) curStockUse[ci] += take;
+                            enumerate(pos + 1, slotsLeft - take * unitSlots);
+                            if (take > 0) curStockUse[ci] -= take;
+                            if (patternCapHit) break;
+                        }
+                        curTakes[pos] = 0;
+                    };
+                    enumerate(0, capSlots);
+                    if (patternCapHit) patternBest.budgetHit = true;
+                    if (patterns.empty()) continue;
+                    auto patternSlots = [&](const std::vector<int>& takes) {
+                        int total = 0;
+                        for (size_t gi = 0; gi < takes.size(); ++gi) {
+                            if (takes[gi] <= 0) continue;
+                            const int unitSlots =
+                                patternLogsMode ? 1
+                                                : std::max(1, groups[gi].need.slotsPerUnit);
+                            total += takes[gi] * unitSlots;
+                        }
+                        return total;
+                    };
+                    auto patternUnits = [](const std::vector<int>& takes) {
+                        int total = 0;
+                        for (int t : takes) total += t;
+                        return total;
+                    };
+                    std::sort(patterns.begin(), patterns.end(), [&](const auto& a, const auto& b) {
+                        const int sa = patternSlots(a), sb = patternSlots(b);
+                        if (sa != sb) return sa > sb;
+                        const int ua = patternUnits(a), ub = patternUnits(b);
+                        if (ua != ub) return ua > ub;
+                        return a < b;
+                    });
+                    std::vector<std::vector<int>> cargoUse;
+                    cargoUse.reserve(patterns.size());
+                    for (const auto& takes : patterns) {
+                        std::vector<int> use(cargoIds.size(), 0);
+                        for (size_t gi = 0; gi < takes.size(); ++gi) {
+                            if (takes[gi] <= 0) continue;
+                            const int ci = cargoIndex[groups[gi].need.cargoId];
+                            use[ci] += takes[gi];
+                        }
+                        cargoUse.push_back(std::move(use));
+                    }
+                    struct PatternNode {
+                        std::vector<int> rem;
+                        std::vector<int> stock;
+                        int parent = -1;
+                        int pattern = -1;
+                    };
+                    auto stateKey = [](const std::vector<int>& rem,
+                                       const std::vector<int>& stock) {
+                        std::string key;
+                        key.reserve((rem.size() + stock.size()) * 8 + 2);
+                        for (int v : rem) {
+                            key += std::to_string(v);
+                            key.push_back(',');
+                        }
+                        key.push_back('|');
+                        for (int v : stock) {
+                            key += std::to_string(v);
+                            key.push_back(',');
+                        }
+                        return key;
+                    };
+                    PatternNode start;
+                    for (const PlanGroup& g : groups) start.rem.push_back(g.remaining);
+                    start.stock = initialStock;
+                    std::vector<PatternNode> nodes;
+                    nodes.push_back(std::move(start));
+                    std::unordered_map<std::string, int> seen;
+                    seen.emplace(stateKey(nodes[0].rem, nodes[0].stock), 0);
+                    std::vector<int> frontier{0};
+                    int goal = -1;
+                    int expanded = 0;
+                    bool budgetHit = false;
+                    while (!frontier.empty() && goal < 0 && !budgetHit) {
+                        std::vector<int> next;
+                        for (int ni : frontier) {
+                            if (expanded++ >= kStateBudget) {
+                                budgetHit = true;
+                                break;
+                            }
+                            const std::vector<int> baseRem = nodes[ni].rem;
+                            const std::vector<int> baseStock = nodes[ni].stock;
+                            for (size_t pi = 0; pi < patterns.size(); ++pi) {
+                                std::vector<int> rem = baseRem;
+                                const auto& takes = patterns[pi];
+                                bool ok = true;
+                                for (size_t gi = 0; gi < takes.size(); ++gi) {
+                                    if (takes[gi] <= 0) continue;
+                                    if (takes[gi] > rem[gi]) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    rem[gi] -= takes[gi];
+                                }
+                                if (!ok) continue;
+                                std::vector<int> stock = baseStock;
+                                for (size_t ci = 0; ci < cargoUse[pi].size(); ++ci) {
+                                    const int use = cargoUse[pi][ci];
+                                    if (use <= 0 || stock[ci] < 0) continue;
+                                    if (use > stock[ci]) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    stock[ci] -= use;
+                                }
+                                if (!ok) continue;
+                                const std::string key = stateKey(rem, stock);
+                                if (seen.find(key) != seen.end()) continue;
+                                bool done = true;
+                                for (int r : rem) {
+                                    if (r > 0) {
+                                        done = false;
+                                        break;
+                                    }
+                                }
+                                const int idx = static_cast<int>(nodes.size());
+                                PatternNode nn;
+                                nn.rem = std::move(rem);
+                                nn.stock = std::move(stock);
+                                nn.parent = ni;
+                                nn.pattern = static_cast<int>(pi);
+                                nodes.push_back(std::move(nn));
+                                seen.emplace(key, idx);
+                                if (done) {
+                                    goal = idx;
+                                    break;
+                                }
+                                next.push_back(idx);
+                            }
+                            if (goal >= 0 || budgetHit) break;
+                        }
+                        frontier = std::move(next);
+                    }
+                    patternBest.nodes += expanded;
+                    if (budgetHit) patternBest.budgetHit = true;
+                    if (goal < 0) continue;
+
+                    std::vector<int> sequence;
+                    for (int at = goal; at >= 0 && nodes[at].pattern >= 0;
+                         at = nodes[at].parent) {
+                        sequence.push_back(nodes[at].pattern);
+                    }
+                    std::reverse(sequence.begin(), sequence.end());
+
+                    std::vector<int> orderAll(groups.size(), 0);
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        orderAll[gi] = static_cast<int>(gi);
+                    }
+                    std::vector<int> simRemaining = remainingByGroup;
+                    auto simStocks = remainingStocks;
+                    TravelPos pos = currentStartPos();
+                    std::vector<HorizonTrip> trips;
+                    double totalMeters = 0.0;
+                    int totalStops = 0;
+                    bool buildOk = true;
+                    for (int pi : sequence) {
+                        CandTrip cand;
+                        if (!buildCand(static_cast<int>(hi), patternTargetMap,
+                                       patternLogsMode, orderAll, simRemaining, simStocks, pos,
+                                       cand, &patterns[static_cast<size_t>(pi)], false)) {
+                            buildOk = false;
+                            break;
+                        }
+                        if (cand.usage.empty()) {
+                            buildOk = false;
+                            break;
+                        }
+                        applyUsage(cand, simRemaining, simStocks);
+                        cand.trip.tentative = !trips.empty();
+                        if (cand.trip.tentative) {
+                            for (HorizonTripStop& st : cand.trip.stops) st.tentative = true;
+                        }
+                        cand.trip.index = static_cast<int>(trips.size()) + 1;
+                        totalMeters += cand.trip.estimatedMeters;
+                        totalStops += static_cast<int>(cand.trip.stops.size());
+                        pos = tripEndPosition(cand.trip, pos);
+                        trips.push_back(std::move(cand.trip));
+                    }
+                    if (!buildOk) continue;
+                    for (int r : simRemaining) {
+                        if (r > 0) buildOk = false;
+                    }
+                    if (!buildOk || trips.empty()) continue;
+                    const size_t tripCount = trips.size();
+                    bool better = !patternBest.valid || tripCount < patternBest.trips.size();
+                    if (!better && patternBest.valid && tripCount == patternBest.trips.size()) {
+                        if (totalMeters < patternBest.meters - 0.5) {
+                            better = true;
+                        } else if (std::fabs(totalMeters - patternBest.meters) <= 0.5 &&
+                                   totalStops < patternBest.stops) {
+                            better = true;
+                        }
+                    }
+                    if (better) {
+                        patternBest.valid = true;
+                        patternBest.trips = std::move(trips);
+                        patternBest.meters = totalMeters;
+                        patternBest.stops = totalStops;
+                    }
+                }
+                if (patternBest.valid) {
+                    patternBest.proven =
+                        static_cast<int>(patternBest.trips.size()) <= patternBest.lowerBound;
+                }
+            }
+            patternBest.searchMs =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - patternStart)
+                    .count();
+        }
+
         constexpr int kMaxHaulTrips = 4096;
         for (int iter = 0;; ++iter) {
             if (iter >= kMaxHaulTrips) {
@@ -2366,6 +2737,37 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             best.trip.index = static_cast<int>(plan.trips.size()) + 1;
             plan.trips.push_back(std::move(best.trip));
         }
+        double greedyMeters = 0.0;
+        int greedyStops = 0;
+        for (const HorizonTrip& t : plan.trips) {
+            greedyMeters += t.estimatedMeters;
+            greedyStops += static_cast<int>(t.stops.size());
+        }
+        bool usePattern = patternBest.valid &&
+                          (patternBest.trips.size() < plan.trips.size());
+        if (!usePattern && patternBest.valid &&
+            patternBest.trips.size() == plan.trips.size()) {
+            if (patternBest.meters < greedyMeters - 0.5) {
+                usePattern = true;
+            } else if (std::fabs(patternBest.meters - greedyMeters) <= 0.5 &&
+                       patternBest.stops < greedyStops) {
+                usePattern = true;
+            }
+        }
+        if (usePattern) {
+            plan.trips = std::move(patternBest.trips);
+            std::fill(remainingByGroup.begin(), remainingByGroup.end(), 0);
+        }
+        plan.searchNodesExpanded = patternBest.nodes;
+        plan.searchNodeBudget = patternBest.lowerBound > 0 ? 4096 : 0;
+        plan.searchBudgetHit = patternBest.budgetHit;
+        plan.objectiveLowerBoundTrips = patternBest.lowerBound;
+        plan.provenOptimal =
+            patternBest.proven ||
+            (patternBest.lowerBound > 0 &&
+             static_cast<int>(plan.trips.size()) <= patternBest.lowerBound);
+        plan.searchMs = patternBest.searchMs;
+        if (patternBest.budgetHit) plan.truncated = true;
         int unservedAfterHaul = 0;
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const int rem = gi < remainingByGroup.size() ? std::max(0, remainingByGroup[gi]) : 0;

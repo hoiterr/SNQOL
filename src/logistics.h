@@ -767,6 +767,13 @@ struct CampaignHorizonPlan {
     bool coverageComplete = true;
     bool truncated = false;
     int unservedCargoUnits = 0;
+    // Solver work/status: deterministic node count, budget cut-off, and trip lower bound.
+    int searchNodesExpanded = 0;
+    int searchNodeBudget = 0;
+    bool searchBudgetHit = false;
+    bool provenOptimal = false;
+    int objectiveLowerBoundTrips = 0;
+    double searchMs = 0.0;
     std::vector<CampaignShortfall> shortfalls;
     std::string trailerReason;
     std::string trailerMapId;

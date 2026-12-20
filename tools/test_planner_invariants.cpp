@@ -1422,6 +1422,138 @@ void TestStagingCampaign(StringTable& st) {
     }
 }
 
+void TestPackingGrid(StringTable& st) {
+    // Oracle formula applies only to this deliberately simple fixture: one source,
+    // unit planks (1 slot), beams (2 slots), two destinations.
+    int failures = 0;
+    std::string first;
+    for (int autoBundle = 0; autoBundle <= 1; ++autoBundle) {
+        for (int cap = 2; cap <= 8; ++cap) {
+            for (int a = 1; a <= 6; ++a) {
+                for (int b = 1; b <= 6; ++b) {
+                    H3Fixture fx(st, cap, a, b, autoBundle != 0, true);
+                    const MapLogistics o = fx.Build();
+                    const int minimum =
+                        std::max((a + 2 * b + cap - 1) / cap,
+                                 (b + cap / 2 - 1) / (cap / 2));
+                    bool bad = static_cast<int>(o.campaign.trips.size()) != minimum;
+                    if (!bad &&
+                        (o.campaign.objectiveLowerBoundTrips != minimum ||
+                         !o.campaign.provenOptimal || o.campaign.searchNodesExpanded <= 0)) {
+                        bad = true;
+                    }
+                    std::string why;
+                    if (!bad) {
+                        const ReplayResult rr = ReplayRoute(o);
+                        if (rr.peak > cap || rr.negative || rr.unbalanced) bad = true;
+                        std::map<std::string, int> tripByCargo;
+                        for (const HorizonTripItem& it : o.campaign.trips.front().load) {
+                            tripByCargo[it.cargoId] += it.count;
+                        }
+                        std::map<std::string, int> planByCargo;
+                        for (const LoadPlanItem& li : o.loadPlan.items) {
+                            planByCargo[li.cargoId] += li.take;
+                        }
+                        if (rr.picked != tripByCargo || planByCargo != tripByCargo ||
+                            o.loadPlan.units != o.campaign.trips.front().loadUnits) {
+                            bad = true;
+                        }
+                    }
+                    if (bad) {
+                        if (first.empty()) {
+                            first = "auto=" + std::to_string(autoBundle) +
+                                    " cap=" + std::to_string(cap) +
+                                    " planks=" + std::to_string(a) +
+                                    " beams=" + std::to_string(b) +
+                                    " runs=" + std::to_string(o.campaign.trips.size()) +
+                                    " minimum=" + std::to_string(minimum);
+                        }
+                        ++failures;
+                    }
+                }
+            }
+        }
+    }
+    Check(failures == 0, "packing.grid_matches_minimum_runs",
+          "failures=" + std::to_string(failures) + " first=" + first);
+}
+
+void TestSecondPickupChoice(StringTable& st) {
+    // Two second-pickup candidates have the same extra capacity; the one on the route
+    // to the destination (not merely the closer hub) should be chosen.
+    LevelInfo lvl;
+    lvl.id = "level_invariant_second_choice";
+    lvl.loaded = true;
+    lvl.zones = {
+        MkZone("H_NORTH", "North", 0.0f, 0.0f, {"pickup"},
+               {{"CargoWoodenPlanks", 2}}),
+        MkZone("H_SIDE", "Side Yard", 60.0f, 0.0f, {"pickup"},
+               {{"CargoMetalPlanks", 2}}),
+        MkZone("H_ONWAY", "On Way Yard", 0.0f, 70.0f, {"pickup"},
+               {{"CargoMetalPlanks", 2}}),
+        MkZone("DROP_BRIDGE", "Bridge", 0.0f, 150.0f, {"dropoff"}),
+        MkZone("DROP_MILL", "Mill", 0.0f, 300.0f, {"dropoff"}),
+    };
+    for (size_t i = 0; i < lvl.zones.size(); ++i) lvl.zoneIndex[lvl.zones[i].name] = i;
+    Quest qp;
+    qp.id = "Q_PLANKS";
+    qp.kind = "task";
+    QuestStage qps;
+    qps.deliveries = {{lvl.id, "DROP_BRIDGE", "CargoWoodenPlanks", 2}};
+    qp.stages = {qps};
+    Quest qb;
+    qb.id = "Q_BEAMS";
+    qb.kind = "task";
+    QuestStage qbs;
+    qbs.deliveries = {{lvl.id, "DROP_MILL", "CargoMetalPlanks", 2}};
+    qb.stages = {qbs};
+    lvl.quests = {qp, qb};
+    lvl.questIndex[qp.id] = 0;
+    lvl.questIndex[qb.id] = 1;
+    GameState gs;
+    gs.valid = true;
+    gs.levelId = lvl.id;
+    gs.position = {0.0f, 0.0f, 0.0f};
+    gs.forward = {1.0f, 0.0f, 0.0f};
+    SaveState sv;
+    sv.valid = true;
+    sv.revision = 7300;
+    sv.lastLevel = lvl.id;
+    sv.cargoTelemetryValid = true;
+    sv.cargoCapacityValid = true;
+    sv.truckCargoCapacity = 6;
+    Config cfg;
+    cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+    cfg.haulScope = 1;
+    cfg.routeSlotBudget = 6;
+    RoutePlannerState plan;
+    plan.levelId = lvl.id;
+    plan.routeMode = RouteMode::Hauling;
+    plan.haulScope = 1;
+    plan.slotBudget = 6;
+    const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+    Check(o.campaign.trips.size() == 1, "packing.second_pickup_prefers_route_detour",
+          "trips=" + std::to_string(o.campaign.trips.size()));
+    if (o.campaign.trips.empty()) return;
+    const HorizonTrip& t = o.campaign.trips.front();
+    bool pickedOnWay = false, pickedSide = false;
+    for (const HorizonTripStop& s : t.stops) {
+        if (s.kind == RouteStopKind::Pickup && s.zoneId == "H_ONWAY") pickedOnWay = true;
+        if (s.kind == RouteStopKind::Pickup && s.zoneId == "H_SIDE") pickedSide = true;
+    }
+    Check(pickedOnWay && !pickedSide, "packing.second_pickup_prefers_route_detour",
+          "side=" + std::to_string(pickedSide) + " onway=" + std::to_string(pickedOnWay));
+    float replay = 0.0f;
+    float px = gs.position.x, pz = gs.position.z;
+    for (const HorizonTripStop& s : t.stops) {
+        replay += std::hypot(s.x - px, s.z - pz);
+        px = s.x;
+        pz = s.z;
+    }
+    Check(std::fabs(t.estimatedMeters - replay) < 1.0f,
+          "packing.second_pickup_prefers_route_detour", "estimate mismatch");
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -1502,6 +1634,8 @@ int main() {
     TestStagingEvidence(strings);
     TestStagingArrival(strings);
     TestStagingCampaign(strings);
+    TestPackingGrid(strings);
+    TestSecondPickupChoice(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "
