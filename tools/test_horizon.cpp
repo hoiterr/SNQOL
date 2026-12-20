@@ -6576,6 +6576,209 @@ int main(int argc, char** argv) {
                 }
                 assert(pinSurvived);
 
+                // 38d-pack. Multi-trip packing + leg distance: three slots, two 1-slot
+                // planks and two 2-slot beams from the same hub to two destinations.
+                // Expect two mixed runs (not three greedy first-fit runs), no duplicate
+                // cargo or overpacking, and an estimate equal to the straight-line replay
+                // of the proposed stop order including the return-to-pickup leg.
+                {
+                    LevelInfo mixLvl = hLvl;
+                    mixLvl.quests.clear();
+                    mixLvl.questIndex.clear();
+
+                    Quest qMixPlanks;
+                    qMixPlanks.id = "Q_MIX_A_PLANKS";
+                    qMixPlanks.name = "Bridge Planks";
+                    qMixPlanks.kind = "task";
+                    QuestStage qMixPlanksStage;
+                    qMixPlanksStage.zones = {zDrop1.name};
+                    qMixPlanksStage.deliveries = {
+                        {mixLvl.id, zDrop1.name, "CargoWoodenPlanks", 2}};
+                    qMixPlanks.stages = {qMixPlanksStage};
+
+                    Quest qMixBeams;
+                    qMixBeams.id = "Q_MIX_B_BEAMS";
+                    qMixBeams.name = "Mill Beams";
+                    qMixBeams.kind = "task";
+                    QuestStage qMixBeamsStage;
+                    qMixBeamsStage.zones = {zDrop2.name};
+                    qMixBeamsStage.deliveries = {
+                        {mixLvl.id, zDrop2.name, "CargoMetalPlanks", 2}};
+                    qMixBeams.stages = {qMixBeamsStage};
+
+                    mixLvl.quests = {qMixPlanks, qMixBeams};
+                    for (size_t i = 0; i < mixLvl.quests.size(); ++i) {
+                        mixLvl.questIndex[mixLvl.quests[i].id] = i;
+                    }
+
+                    SaveState mixSave = hSave;
+                    mixSave.tracked.clear();
+                    mixSave.trackedMap.clear();
+                    mixSave.trackedMaps.clear();
+                    mixSave.active.clear();
+                    mixSave.truckCargoCapacity = 3;
+                    mixSave.trailerCargoCapacity = 0;
+                    mixSave.trailerAttached = false;
+
+                    Config mixCfg = hCfg;
+                    mixCfg.routeMode = static_cast<int>(RouteMode::Hauling);
+                    mixCfg.haulScope = 1;
+                    mixCfg.routeSlotBudget = 3;
+
+                    RoutePlannerState mixPlan;
+                    mixPlan.levelId = mixLvl.id;
+                    mixPlan.routeMode = RouteMode::Hauling;
+                    mixPlan.haulScope = 1;
+                    mixPlan.slotBudget = 3;
+
+                    const MapLogistics mixLogi = BuildMapLogistics(
+                        mixLvl, hGs, mixSave, mixCfg, strings, {}, &mixPlan);
+
+                    assert(mixLogi.campaign.valid);
+                    assert(mixLogi.campaign.trips.size() == 2);
+
+                    std::map<std::string, int> expectedByCargo;
+                    for (const Quest& q : mixLvl.quests) {
+                        for (const QuestStage& st : q.stages) {
+                            for (const StageDelivery& sd : st.deliveries) {
+                                expectedByCargo[sd.cargo] += sd.count;
+                            }
+                        }
+                    }
+                    std::map<std::string, int> deliveredByCargo;
+                    const int slotCap = mixSave.truckCargoCapacity;
+                    for (const HorizonTrip& trip : mixLogi.campaign.trips) {
+                        assert(trip.loadSlots <= slotCap);
+                        std::set<std::string> seenInTrip;
+                        int itemSlots = 0;
+                        std::set<std::string> cargoKinds;
+                        for (const HorizonTripItem& it : trip.load) {
+                            assert(it.count > 0);
+                            const std::string key =
+                                it.cargoId + "|" + it.questId + "|" + it.dropoffZoneId;
+                            assert(seenInTrip.insert(key).second);
+                            cargoKinds.insert(it.cargoId);
+                            itemSlots += it.slots;
+                            deliveredByCargo[it.cargoId] += it.count;
+                        }
+                        assert(cargoKinds.size() >= 2);
+                        assert(itemSlots == trip.loadSlots);
+                    }
+                    assert(deliveredByCargo == expectedByCargo);
+
+                    // Straight-line replay of the proposed stop order across trips,
+                    // including the return from each run's last dropoff to the next pickup.
+                    float replayMeters = 0.0f;
+                    float plannerMeters = 0.0f;
+                    bool havePrev = true;
+                    std::string prevMap = hGs.levelId;
+                    float prevX = hGs.position.x;
+                    float prevZ = hGs.position.z;
+                    for (const HorizonTrip& trip : mixLogi.campaign.trips) {
+                        const float before = replayMeters;
+                        for (const HorizonTripStop& st : trip.stops) {
+                            if (havePrev && st.mapId == prevMap) {
+                                replayMeters +=
+                                    std::hypot(st.x - prevX, st.z - prevZ);
+                            }
+                            prevMap = st.mapId;
+                            prevX = st.x;
+                            prevZ = st.z;
+                            havePrev = true;
+                        }
+                        const float legReplay = replayMeters - before;
+                        assert(trip.estimatedMeters > 0.0f);
+                        assert(trip.estimatedMetersIsEstimate);  // synthetic fixture has no road grid
+                        assert(std::fabs(trip.estimatedMeters - legReplay) < 1.0f);
+                        plannerMeters += trip.estimatedMeters;
+                    }
+
+                    // Chosen first load matches loadPlan, route.stops and the active board hub.
+                    const HorizonTrip& firstTrip = mixLogi.campaign.trips.front();
+                    assert(mixLogi.loadPlan.valid);
+                    assert(mixLogi.loadPlan.zoneId == firstTrip.hubZoneId);
+                    std::map<std::string, int> firstTripByCargo;
+                    for (const HorizonTripItem& it : firstTrip.load) {
+                        firstTripByCargo[it.cargoId] += it.count;
+                    }
+                    std::map<std::string, int> loadPlanByCargo;
+                    for (const LoadPlanItem& li : mixLogi.loadPlan.items) {
+                        loadPlanByCargo[li.cargoId] += li.take;
+                    }
+                    assert(loadPlanByCargo == firstTripByCargo);
+                    assert(mixLogi.loadPlan.units == firstTrip.loadUnits);
+                    assert(mixLogi.loadPlan.slots == firstTrip.loadSlots);
+                    std::map<std::tuple<std::string, std::string, std::string>, int>
+                        firstTripByLeg;
+                    for (const HorizonTripItem& it : firstTrip.load) {
+                        firstTripByLeg[{it.cargoId, it.questId, it.dropoffZoneId}] += it.count;
+                    }
+                    std::map<std::tuple<std::string, std::string, std::string>, int>
+                        loadPlanByLeg;
+                    for (const LoadPlanItem& li : mixLogi.loadPlan.items) {
+                        for (const LoadPlanAllocation& al : li.allocations) {
+                            loadPlanByLeg[{li.cargoId, al.questId, al.dropoffZoneId}] += al.count;
+                        }
+                    }
+                    assert(loadPlanByLeg == firstTripByLeg);
+
+                    std::map<std::string, int> routePickupByCargo;
+                    std::map<std::string, int> routeDropByCargo;
+                    for (const RouteStop& st : mixLogi.route.stops) {
+                        if (st.kind == RouteStopKind::Pickup &&
+                            st.zoneId == firstTrip.hubZoneId) {
+                            for (const RouteStopItem& it : st.items) {
+                                routePickupByCargo[it.cargoId] += it.count;
+                            }
+                        }
+                        if (st.kind == RouteStopKind::Dropoff) {
+                            for (const RouteStopItem& it : st.items) {
+                                if (firstTripByCargo.count(it.cargoId) != 0) {
+                                    routeDropByCargo[it.cargoId] += it.count;
+                                }
+                            }
+                        }
+                    }
+                    assert(routePickupByCargo == firstTripByCargo);
+                    assert(routeDropByCargo == firstTripByCargo);
+                    assert(mixLogi.route.stops.size() == firstTrip.stops.size());
+                    for (size_t si = 0; si < firstTrip.stops.size(); ++si) {
+                        const HorizonTripStop& want = firstTrip.stops[si];
+                        const RouteStop& got = mixLogi.route.stops[si];
+                        assert(got.kind == want.kind);
+                        assert(got.zoneId == want.zoneId);
+                        std::map<std::tuple<std::string, std::string, std::string>, int>
+                            wantItems;
+                        std::map<std::tuple<std::string, std::string, std::string>, int>
+                            gotItems;
+                        for (const HorizonTripItem& it : want.items) {
+                            const std::string zoneKey =
+                                want.kind == RouteStopKind::Pickup ? std::string{}
+                                                                   : it.dropoffZoneId;
+                            wantItems[{it.cargoId, it.questId, zoneKey}] += it.count;
+                        }
+                        for (const RouteStopItem& it : got.items) {
+                            const std::string zoneKey =
+                                got.kind == RouteStopKind::Pickup ? std::string{} : got.zoneId;
+                            gotItems[{it.cargoId, it.questId, zoneKey}] += it.count;
+                        }
+                        assert(gotItems == wantItems);
+                    }
+
+                    bool activeHubMatches = false;
+                    for (const BulkHubOption& hub : mixLogi.bulkHubOptions) {
+                        if (hub.isActive && hub.zoneId == mixLogi.loadPlan.zoneId) {
+                            activeHubMatches = true;
+                        }
+                    }
+                    assert(activeHubMatches);
+
+                    assert(std::fabs(plannerMeters - replayMeters) < 1.0f);
+                    std::cout << "[PASS] 38d-pack: 2 mixed runs, replay="
+                              << static_cast<int>(replayMeters) << "m, planner="
+                              << static_cast<int>(plannerMeters) << "m\n";
+                }
+
                 // 38e. Render 3 verification PNGs:
                 //  (1) /tmp/verify_driving_keepout.png: 1080p Bottom-Right Full-Map + Oil Rig Drill + simulated native top-right text
                 //  (2) /tmp/verify_drawer_hauling.png: Stopped Drawer in Bulk Hauling with destination breakdown + ALT+K

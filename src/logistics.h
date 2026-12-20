@@ -688,6 +688,8 @@ struct HorizonTrip {
     std::vector<HorizonTripItem> load;
     std::vector<HorizonTripStop> stops;
     float estimatedMeters = 0.0f;
+    // True when any leg fell back to straight-line / cross-map cost instead of a road route.
+    bool estimatedMetersIsEstimate = true;
     std::string summary;
 };
 

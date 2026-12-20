@@ -2577,6 +2577,49 @@ void OptimizeRoutePlan(LogisticsBuildContext& ctx) {
                     if (rs.items.empty() && rs.headline == bs.headline) return true;
                     continue;
                 }
+                // The chosen bulk trip load is authoritative for its pickup/dropoff stops:
+                // reconcile overlapping legacy quantities (trim overpacked suggestions and
+                // adopt missing campaign items) so route stops match loadPlan after the merge.
+                if (rs.kind == RouteStopKind::Pickup || rs.kind == RouteStopKind::Dropoff) {
+                    std::map<std::pair<std::string, std::string>, RouteStopItem> bulkItems;
+                    for (const RouteStopItem& bi : bs.items) {
+                        const auto key = std::make_pair(bi.cargoId, bi.questId);
+                        auto [it, inserted] = bulkItems.emplace(key, bi);
+                        if (!inserted) {
+                            it->second.count += bi.count;
+                            it->second.slots += bi.slots;
+                        }
+                    }
+                    bool overlap = false;
+                    for (const RouteStopItem& ri : rs.items) {
+                        if (bulkItems.count(std::make_pair(ri.cargoId, ri.questId)) != 0) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                    if (overlap) {
+                        rs.items.clear();
+                        for (const RouteStopItem& bi : bs.items) {
+                            const auto key = std::make_pair(bi.cargoId, bi.questId);
+                            auto it = bulkItems.find(key);
+                            if (it == bulkItems.end()) continue;
+                            rs.items.push_back(it->second);
+                            bulkItems.erase(it);
+                        }
+                        int slotsSum = 0;
+                        std::string detail;
+                        for (const RouteStopItem& ri : rs.items) {
+                            slotsSum += std::max(0, ri.slots);
+                            if (!detail.empty()) detail += " + ";
+                            detail += ri.cargoName + " x" + std::to_string(ri.count);
+                            detail += ri.hasLogs ? " [log]" : (" [" + std::to_string(ri.slots) + "s]");
+                        }
+                        rs.deltaSlots =
+                            (rs.kind == RouteStopKind::Pickup) ? slotsSum : -slotsSum;
+                        rs.detail = std::move(detail);
+                        return true;
+                    }
+                }
                 // Aggregate per (cargo, quest): legacy auto-suggested route items carry
                 // stageIndex -1 for the same physical job as a stage-tagged campaign item.
                 std::map<std::pair<std::string, std::string>, int> bulkCounts;

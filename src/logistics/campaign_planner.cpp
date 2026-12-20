@@ -5,6 +5,7 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1153,6 +1154,8 @@ struct CandTrip {
     std::vector<TripUsage> usage;
     int hubIndex = -1;
     double score = 0.0;
+    int lookaheadTrips = 0;
+    float simulatedMeters = 0.0f;
 };
 
 struct TrailerResource {
@@ -1439,28 +1442,107 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             items.push_back(item);
         };
 
-        auto buildCand = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
-                             CandTrip& out) -> bool {
+        struct TravelPos {
+            bool valid = false;
+            std::string mapId;
+            float x = 0.0f;
+            float z = 0.0f;
+        };
+        auto tripEndPosition = [](const HorizonTrip& trip, const TravelPos& fallback) -> TravelPos {
+            if (!trip.stops.empty()) {
+                const HorizonTripStop& last = trip.stops.back();
+                return TravelPos{true, last.mapId, last.x, last.z};
+            }
+            if (trip.pickupMapId.empty()) return fallback;
+            return TravelPos{true, trip.targetMapId, trip.pickupX, trip.pickupZ};
+        };
+        std::map<std::array<int, 4>, std::pair<float, bool>> roadLegCache;
+        int roadLegQueryBudget = 16;
+        auto legMeters = [&](const std::string& mapId, float x0, float z0, float x1, float z1,
+                             bool& roadUsed) -> float {
+            roadUsed = false;
+            if (mapId == plan.currentMapId && ctx.haveRoadGrid && ctx.routeCache != nullptr &&
+                ctx.level.roadGrid != nullptr && Dist2D(x1 - x0, z1 - z0) >= 12.0f) {
+                const std::array<int, 4> key = {
+                    static_cast<int>(std::lround(x0 * 4.0f)),
+                    static_cast<int>(std::lround(z0 * 4.0f)),
+                    static_cast<int>(std::lround(x1 * 4.0f)),
+                    static_cast<int>(std::lround(z1 * 4.0f))};
+                if (const auto cit = roadLegCache.find(key); cit != roadLegCache.end()) {
+                    roadUsed = cit->second.second;
+                    return cit->second.first;
+                }
+                if (roadLegQueryBudget > 0) {
+                    --roadLegQueryBudget;
+                    const bool fromIsPlayer =
+                        ctx.gs.valid && std::fabs(x0 - ctx.gs.position.x) < 1e-3f &&
+                        std::fabs(z0 - ctx.gs.position.z) < 1e-3f;
+                    const RoadPathResult& rp = ctx.routeCache->GetOrComputeWithClearedMask(
+                        *ctx.level.roadGrid, x0, z0, x1, z1, ctx.levelClearedMask, true,
+                        !fromIsPlayer);
+                    if (rp.valid && rp.roadMeters > 0.0f) {
+                        roadUsed = true;
+                        roadLegCache.emplace(key, std::make_pair(rp.roadMeters, true));
+                        return rp.roadMeters;
+                    }
+                }
+                const float straight = Dist2D(x1 - x0, z1 - z0);
+                roadLegCache.emplace(key, std::make_pair(straight, false));
+                return straight;
+            }
+            return Dist2D(x1 - x0, z1 - z0);
+        };
+        auto travelDistance = [&](const HorizonTrip& trip, const TravelPos& start,
+                                  bool& roadUsedOut) -> float {
+            constexpr float kCrossMapTransferMeters = 350.0f;
+            float total = 0.0f;
+            bool havePrev = start.valid;
+            std::string prevMap = start.mapId;
+            float prevX = start.x;
+            float prevZ = start.z;
+            bool sawLeg = false;
+            bool allRoad = true;
+            for (const HorizonTripStop& st : trip.stops) {
+                if (havePrev) {
+                    sawLeg = true;
+                    if (st.mapId == prevMap) {
+                        bool legRoad = false;
+                        total += legMeters(prevMap, prevX, prevZ, st.x, st.z, legRoad);
+                        if (!legRoad) allRoad = false;
+                    } else {
+                        // Never subtract coordinates across maps; charge one gateway transfer.
+                        total += kCrossMapTransferMeters;
+                        allRoad = false;
+                    }
+                }
+                prevMap = st.mapId;
+                prevX = st.x;
+                prevZ = st.z;
+                havePrev = true;
+            }
+            roadUsedOut = sawLeg && allRoad;
+            return total;
+        };
+        auto collectEligible = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
+                                   const std::vector<int>& remaining,
+                                   const std::unordered_map<std::string, int>& stock) {
+            std::vector<int> eligible;
             const HubInfo& hub = hubs[static_cast<size_t>(hubIdx)];
             const bool sameMap = (hub.mapId == targetMapId);
             const bool crossFromCurrent =
                 (!sameMap && hub.mapId == plan.currentMapId && mapReachable(targetMapId));
-            if (!sameMap && !crossFromCurrent) return false;
-            const HorizonMapForecast* targetFc = nullptr;
-            if (const auto fit = mapFcById.find(targetMapId); fit != mapFcById.end()) {
-                targetFc = fit->second;
+            if (!sameMap && !crossFromCurrent) return eligible;
+            if (crossFromCurrent) {
+                const auto fit = mapFcById.find(targetMapId);
+                if (fit == mapFcById.end() || fit->second->gatewayZonePath.empty() ||
+                    fit->second->gatewayMapPath.empty()) {
+                    return eligible;
+                }
             }
-            if (crossFromCurrent &&
-                (targetFc == nullptr || targetFc->gatewayZonePath.empty() ||
-                 targetFc->gatewayMapPath.empty())) {
-                return false;
-            }
-
-            std::vector<int> eligible;
             eligible.reserve(groups.size());
             for (size_t gi = 0; gi < groups.size(); ++gi) {
                 const PlanGroup& g = groups[gi];
-                if (g.remaining <= 0) continue;
+                if (gi >= remaining.size() || remaining[gi] <= 0) continue;
                 if (g.need.mapId != targetMapId) continue;
                 if (!scopeAllowsPhase(g.need.phase)) continue;
                 if (g.need.isLog != logsMode) continue;
@@ -1468,12 +1550,14 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     !(hub.mapId == plan.currentMapId && hub.zoneId == overrideHub)) {
                     continue;
                 }
-                const auto sit = hub.remainingStock.find(g.need.cargoId);
-                if (sit == hub.remainingStock.end() || sit->second == 0) continue;
+                const auto sit = stock.find(g.need.cargoId);
+                if (sit == stock.end() || sit->second == 0) continue;
                 eligible.push_back(static_cast<int>(gi));
             }
-            if (eligible.empty()) return false;
-
+            return eligible;
+        };
+        auto makeBaseOrder = [&](const std::string& targetMapId, std::vector<int> eligible) {
+            if (eligible.empty()) return eligible;
             const int seedIdx = eligible.front();
             const PlanGroup& seed = groups[static_cast<size_t>(seedIdx)];
             float seedX = 0.0f, seedZ = 0.0f;
@@ -1507,6 +1591,59 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (a.questOrder != b.questOrder) return a.questOrder < b.questOrder;
                 return a.need.cargoId < b.need.cargoId;
             });
+            return eligible;
+        };
+        constexpr size_t kMaxOrdersPerTarget = 4;
+        auto generateOrders = [&](const std::vector<int>& base) {
+            std::vector<std::vector<int>> orders;
+            std::set<std::vector<int>> seen;
+            auto add = [&](std::vector<int> ord) {
+                if (ord.empty() || orders.size() >= kMaxOrdersPerTarget) return;
+                if (seen.insert(ord).second) orders.push_back(std::move(ord));
+            };
+            add(base);
+            if (base.size() > 1) {
+                std::vector<int> slotDesc = base;
+                std::stable_sort(slotDesc.begin(), slotDesc.end(), [&](int a, int b) {
+                    return std::max(1, groups[static_cast<size_t>(a)].need.slotsPerUnit) >
+                           std::max(1, groups[static_cast<size_t>(b)].need.slotsPerUnit);
+                });
+                add(slotDesc);
+                const size_t maxSeeds = std::min<size_t>(base.size() - 1, 2);
+                for (size_t pos = 1; pos <= maxSeeds && orders.size() < kMaxOrdersPerTarget;
+                     ++pos) {
+                    std::vector<int> ord;
+                    ord.reserve(base.size());
+                    ord.push_back(base[pos]);
+                    for (size_t k = 0; k < base.size(); ++k) {
+                        if (k != pos) ord.push_back(base[k]);
+                    }
+                    add(std::move(ord));
+                }
+            }
+            return orders;
+        };
+
+        auto buildCand = [&](int hubIdx, const std::string& targetMapId, bool logsMode,
+                             const std::vector<int>& order,
+                             const std::vector<int>& remaining,
+                             const std::unordered_map<std::string, int>& stock,
+                             const TravelPos& startPos, CandTrip& out) -> bool {
+            if (order.empty()) return false;
+            const HubInfo& hub = hubs[static_cast<size_t>(hubIdx)];
+            const bool sameMap = (hub.mapId == targetMapId);
+            const bool crossFromCurrent =
+                (!sameMap && hub.mapId == plan.currentMapId && mapReachable(targetMapId));
+            if (!sameMap && !crossFromCurrent) return false;
+            const HorizonMapForecast* targetFc = nullptr;
+            if (const auto fit = mapFcById.find(targetMapId); fit != mapFcById.end()) {
+                targetFc = fit->second;
+            }
+            if (crossFromCurrent &&
+                (targetFc == nullptr || targetFc->gatewayZonePath.empty() ||
+                 targetFc->gatewayMapPath.empty())) {
+                return false;
+            }
 
             HorizonTrip trip;
             trip.pickupMapId = hub.mapId;
@@ -1520,15 +1657,18 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             trip.capacitySlots = logsMode ? logCapUnits : (unlimitedCap ? 0 : baseCap);
             trip.needsTrailer = logsMode && needLogTrailer;
 
-            std::unordered_map<std::string, int> candStock = hub.remainingStock;
+            std::unordered_map<std::string, int> candStock = stock;
             int capRemaining = logsMode ? logCapUnits : baseCap;
             bool oversizedTrailer = false;
             std::vector<TripUsage> usage;
 
-            for (int gi : eligible) {
+            for (int gi : order) {
                 if (capRemaining <= 0) break;
-                PlanGroup& g = groups[static_cast<size_t>(gi)];
-                if (g.remaining <= 0) continue;
+                if (gi < 0 || static_cast<size_t>(gi) >= groups.size()) continue;
+                if (static_cast<size_t>(gi) >= remaining.size() || remaining[static_cast<size_t>(gi)] <= 0) {
+                    continue;
+                }
+                const PlanGroup& g = groups[static_cast<size_t>(gi)];
                 if (!scopeAllowsPhase(g.need.phase)) continue;
                 const int unitSlots = logsMode ? 1 : std::max(1, g.need.slotsPerUnit);
                 int fit = capRemaining / std::max(1, unitSlots);
@@ -1550,7 +1690,8 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 if (sit == candStock.end() || sit->second == 0) continue;
                 const int stockAvail =
                     (sit->second < 0) ? std::numeric_limits<int>::max() : sit->second;
-                int take = std::min(g.remaining, std::min(stockAvail, fit));
+                int take = std::min(remaining[static_cast<size_t>(gi)],
+                                    std::min(stockAvail, fit));
                 if (oversizedTrailer) take = std::min(take, 1);
                 if (take <= 0) continue;
 
@@ -1746,32 +1887,9 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             for (HorizonTripStop& s : postGatewayStops) trip.stops.push_back(std::move(s));
             for (HorizonTripStop& s : orderedDrops) trip.stops.push_back(std::move(s));
 
-            float est = 0.0f;
-            if (plan.trips.empty() && hub.mapId == plan.currentMapId && ctx.gs.valid) {
-                est += Dist2D(hub.x - ctx.gs.position.x, hub.z - ctx.gs.position.z);
-            }
-            bool haveLast = false;
-            float lastX = 0.0f, lastZ = 0.0f;
-            std::string lastMap;
-            for (const HorizonTripStop& st : trip.stops) {
-                if (st.isGateway) {
-                    est += 350.0f;
-                    haveLast = false;
-                    continue;
-                }
-                if (!haveLast || st.mapId != lastMap) {
-                    lastX = st.x;
-                    lastZ = st.z;
-                    lastMap = st.mapId;
-                    haveLast = true;
-                    continue;
-                }
-                est += Dist2D(st.x - lastX, st.z - lastZ);
-                lastX = st.x;
-                lastZ = st.z;
-            }
-            if (!sameMap) est += 400.0f * static_cast<float>(std::max(1, mapHopsOf(targetMapId)));
-            trip.estimatedMeters = est;
+            bool roadUsed = false;
+            trip.estimatedMeters = travelDistance(trip, startPos, roadUsed);
+            trip.estimatedMetersIsEstimate = !roadUsed;
 
             int nowUnits = 0, trackedUnits = 0, futureUnits = 0, lockedUnits = 0, nowSlots = 0;
             for (const HorizonTripItem& it : trip.load) {
@@ -1840,9 +1958,80 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             return true;
         };
 
+        std::vector<int> remainingByGroup(groups.size(), 0);
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            remainingByGroup[gi] = std::max(0, groups[gi].remaining);
+        }
+        auto currentStartPos = [&]() -> TravelPos {
+            if (!plan.trips.empty()) {
+                return tripEndPosition(plan.trips.back(), TravelPos{});
+            }
+            if (ctx.gs.valid) {
+                return TravelPos{true, plan.currentMapId, ctx.gs.position.x, ctx.gs.position.z};
+            }
+            return TravelPos{};
+        };
+        auto applyUsage = [&](const CandTrip& cand, std::vector<int>& remaining,
+                              std::unordered_map<std::string, int>& stock) {
+            for (const TripUsage& u : cand.usage) {
+                if (u.groupIndex < 0 || static_cast<size_t>(u.groupIndex) >= remaining.size()) {
+                    continue;
+                }
+                int& rem = remaining[static_cast<size_t>(u.groupIndex)];
+                rem = std::max(0, rem - u.take);
+            }
+            for (const HorizonTripItem& it : cand.trip.load) {
+                auto sit = stock.find(it.cargoId);
+                if (sit != stock.end() && sit->second > 0) {
+                    sit->second = std::max(0, sit->second - it.count);
+                }
+            }
+        };
+        auto simulateLookahead = [&](const CandTrip& current, int hubIdx,
+                                     const std::string& targetMapId, bool logsMode,
+                                     const TravelPos& startPos, int& extraTripsOut,
+                                     float& extraMetersOut) {
+            extraTripsOut = 0;
+            extraMetersOut = 0.0f;
+            std::vector<int> simRemaining = remainingByGroup;
+            std::unordered_map<std::string, int> simStock =
+                hubs[static_cast<size_t>(hubIdx)].remainingStock;
+            applyUsage(current, simRemaining, simStock);
+            TravelPos pos = tripEndPosition(current.trip, startPos);
+            // Bound lookahead to the next two runs; state is debited once per simulated run.
+            for (int run = 0; run < 2; ++run) {
+                std::vector<int> eligible = collectEligible(
+                    hubIdx, targetMapId, logsMode, simRemaining, simStock);
+                if (eligible.empty()) break;
+                const std::vector<int> order =
+                    makeBaseOrder(targetMapId, std::move(eligible));
+                CandTrip sim;
+                if (!buildCand(hubIdx, targetMapId, logsMode, order, simRemaining, simStock, pos,
+                               sim)) {
+                    break;
+                }
+                ++extraTripsOut;
+                extraMetersOut += sim.trip.estimatedMeters;
+                applyUsage(sim, simRemaining, simStock);
+                pos = tripEndPosition(sim.trip, pos);
+            }
+        };
+        auto usageKey = [](const CandTrip& cand) {
+            std::vector<std::pair<int, int>> key;
+            key.reserve(cand.usage.size());
+            for (const TripUsage& u : cand.usage) key.emplace_back(u.groupIndex, u.take);
+            std::sort(key.begin(), key.end());
+            return key;
+        };
+        constexpr double kLookaheadRunPenalty = 1500000.0;
+        constexpr double kLookaheadMeterPenalty = 100.0;
+        // Bound lookahead work deterministically; later groups fall back to base scores.
+        int lookaheadCandidateBudget = 24;
+
         for (int iter = 0; iter < 96; ++iter) {
             CandTrip best;
             bool haveBest = false;
+            const TravelPos startPos = currentStartPos();
             for (size_t hi = 0; hi < hubs.size(); ++hi) {
                 const HubInfo& hub = hubs[hi];
                 if (overrideExists &&
@@ -1865,42 +2054,96 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                     }
                     for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
                         const bool logsMode = (modeIdx == 1);
-                        CandTrip cand;
-                        if (!buildCand(static_cast<int>(hi), mf.mapId, logsMode, cand)) continue;
+                        std::vector<int> eligible = collectEligible(
+                            static_cast<int>(hi), mf.mapId, logsMode, remainingByGroup,
+                            hub.remainingStock);
+                        if (eligible.empty()) continue;
+                        const std::vector<int> baseOrder =
+                            makeBaseOrder(mf.mapId, std::move(eligible));
+                        const std::vector<std::vector<int>> orders = generateOrders(baseOrder);
+
+                        std::vector<CandTrip> combos;
+                        std::set<std::vector<std::pair<int, int>>> seenUsage;
+                        for (const std::vector<int>& order : orders) {
+                            CandTrip cand;
+                            if (!buildCand(static_cast<int>(hi), mf.mapId, logsMode, order,
+                                           remainingByGroup, hub.remainingStock, startPos,
+                                           cand)) {
+                                continue;
+                            }
+                            if (!seenUsage.insert(usageKey(cand)).second) continue;
+                            combos.push_back(std::move(cand));
+                        }
+                        if (combos.empty()) continue;
+                        const bool useLookahead =
+                            combos.size() > 1 &&
+                            lookaheadCandidateBudget >= static_cast<int>(combos.size());
+                        if (useLookahead) {
+                            lookaheadCandidateBudget -= static_cast<int>(combos.size());
+                        }
+
+                        CandTrip groupBest;
+                        bool haveGroup = false;
+                        double groupBestComboScore = 0.0;
+                        for (CandTrip& cand : combos) {
+                            int lookaheadTrips = 0;
+                            float lookaheadMeters = 0.0f;
+                            if (useLookahead) {
+                                simulateLookahead(cand, static_cast<int>(hi), mf.mapId, logsMode,
+                                                  startPos, lookaheadTrips, lookaheadMeters);
+                            }
+                            cand.lookaheadTrips = lookaheadTrips;
+                            cand.simulatedMeters = cand.trip.estimatedMeters + lookaheadMeters;
+                            const double comboScore =
+                                cand.score -
+                                static_cast<double>(lookaheadTrips) * kLookaheadRunPenalty -
+                                static_cast<double>(lookaheadMeters) * kLookaheadMeterPenalty;
+                            bool betterCombo = !haveGroup;
+                            if (!betterCombo) {
+                                if (comboScore > groupBestComboScore + 0.5) {
+                                    betterCombo = true;
+                                } else if (std::fabs(comboScore - groupBestComboScore) <= 0.5) {
+                                    if (cand.trip.loadUnits > groupBest.trip.loadUnits) {
+                                        betterCombo = true;
+                                    } else if (cand.trip.loadUnits == groupBest.trip.loadUnits &&
+                                               cand.simulatedMeters <
+                                                   groupBest.simulatedMeters) {
+                                        betterCombo = true;
+                                    }
+                                }
+                            }
+                            if (betterCombo) {
+                                groupBest = std::move(cand);
+                                groupBestComboScore = comboScore;
+                                haveGroup = true;
+                            }
+                        }
+                        if (!haveGroup) continue;
                         bool better = !haveBest;
                         if (!better) {
-                            if (cand.score > best.score + 0.5) {
+                            if (groupBest.score > best.score + 0.5) {
                                 better = true;
-                            } else if (std::fabs(cand.score - best.score) <= 0.5) {
-                                if (cand.trip.loadUnits > best.trip.loadUnits) better = true;
-                                else if (cand.trip.loadUnits == best.trip.loadUnits &&
-                                         cand.trip.estimatedMeters < best.trip.estimatedMeters) {
+                            } else if (std::fabs(groupBest.score - best.score) <= 0.5) {
+                                if (groupBest.trip.loadUnits > best.trip.loadUnits) {
+                                    better = true;
+                                } else if (groupBest.trip.loadUnits == best.trip.loadUnits &&
+                                           groupBest.trip.estimatedMeters <
+                                               best.trip.estimatedMeters) {
                                     better = true;
                                 }
                             }
                         }
                         if (better) {
-                            best = std::move(cand);
+                            best = std::move(groupBest);
                             haveBest = true;
                         }
                     }
                 }
             }
             if (!haveBest) break;
-            for (const TripUsage& u : best.usage) {
-                if (u.groupIndex < 0 || static_cast<size_t>(u.groupIndex) >= groups.size()) continue;
-                PlanGroup& g = groups[static_cast<size_t>(u.groupIndex)];
-                g.remaining = std::max(0, g.remaining - u.take);
-            }
-            if (best.hubIndex >= 0 && static_cast<size_t>(best.hubIndex) < hubs.size()) {
-                HubInfo& h = hubs[static_cast<size_t>(best.hubIndex)];
-                for (const HorizonTripItem& it : best.trip.load) {
-                    auto sit = h.remainingStock.find(it.cargoId);
-                    if (sit != h.remainingStock.end() && sit->second > 0) {
-                        sit->second = std::max(0, sit->second - it.count);
-                    }
-                }
-            }
+            if (best.hubIndex < 0 || static_cast<size_t>(best.hubIndex) >= hubs.size()) break;
+            applyUsage(best, remainingByGroup,
+                       hubs[static_cast<size_t>(best.hubIndex)].remainingStock);
             best.trip.index = static_cast<int>(plan.trips.size()) + 1;
             plan.trips.push_back(std::move(best.trip));
         }
