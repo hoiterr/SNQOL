@@ -525,6 +525,8 @@ bool ClampDropoffToCarried(std::vector<RouteStopItem>& items,
 
 struct RoutePlannerState {
     std::string levelId;
+    // Constraint keys: exact "questId\ncargoId" scopes one cargo leg; wildcard "questId\n*"
+    // scopes every cargo of that quest. Exclusions outrank selections and all auto-fill.
     std::set<std::string> selectedKeys;        // TripSuggestion::key values toggled by Alt+1..4
     std::set<std::string> visitedPickupKeys;   // RouteStop::visitKey auto-checked on dwell or Alt+N
     std::string dwellKey;                      // pickup visitKey currently dwelling at
@@ -537,7 +539,7 @@ struct RoutePlannerState {
     RouteMode routeMode = RouteMode::Mission;  // Alt+K: Mission Completion vs Bulk Hauling
     int haulScope = 0;                         // 0 = Open+Future Stages, 1 = Open Only, 2 = Incl. Locked
     std::string bulkHubOverrideZoneId;         // Optional manual Bulk Hub override picked in F12
-    std::set<std::string> excludedKeys;        // Legs explicitly unchecked in F12 (blocked from autoBundle)
+    std::set<std::string> excludedKeys;        // Legs unchecked in F12; excluded from every planner/filler
     uint64_t revision = 0;                     // bumped on hotkey/dwell/quest state mutations
 };
 
@@ -759,6 +761,8 @@ struct CampaignHorizonPlan {
     bool capacityKnown = false;
     std::vector<HorizonMapForecast> maps;
     std::vector<HorizonQuestForecast> quests;
+    // Ordered rest-of-itinerary across all stages/quests: trips[0] is the concrete current
+    // trip (tentative=false); later trips and their stops carry tentative=true until replanned.
     std::vector<HorizonTrip> trips;
     std::vector<HorizonUnlockStep> unlockSteps;
     std::vector<BulkHubOption> hubOptions;

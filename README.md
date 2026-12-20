@@ -351,6 +351,15 @@ data/                      66 levels (maps + enriched JSON + strings.json)
 data/names.json            level id -> display name ("Pedro Bay"), user-editable
 ```
 
+## Planner constraints and itinerary
+
+`RoutePlannerState` constraint keys are `questId + "\n" + cargoId` for one cargo leg or
+`questId + "\n*"` for every cargo of a quest. Exclusions outrank selections and apply to
+campaign planning, tracked routes, and all auto-fill paths; selections are planned when
+feasible and may span multiple trips. `CampaignHorizonPlan::trips` is the ordered
+rest-of-itinerary in both Mission and Hauling modes: the first trip is concrete, later
+trips/stops are marked `tentative = true` and are replanned after each state change.
+
 ## Provenance
 
 - Map imagery, zone types, tasks, and contracts: `maprunner.info` CDN

@@ -1361,6 +1361,10 @@ void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& le
     const TripSuggestion* bestAuto = nullptr;
     for (const TripSuggestion& cand : ctx.uniqueCandidates) {
         if (cand.dropoffZoneId.empty() && !cand.hasPickup) continue;
+        if (!cand.cargoId.empty() &&
+            IsPlannerKeyExcluded(ctx.planner, cand.questId, cand.cargoId)) {
+            continue;
+        }
         if (allowOffMapHaulFallback && cand.fromBulkHub && !cand.hasLogs) {
             bestAuto = &cand;
             break;
@@ -1373,6 +1377,10 @@ void EmitAutoPilotLeg(const LogisticsBuildContext& ctx, std::vector<LegSpec>& le
     if (!bestAuto) {
         for (const TripSuggestion& cand : ctx.uniqueCandidates) {
             if (cand.dropoffZoneId.empty() && !cand.hasPickup) continue;
+            if (!cand.cargoId.empty() &&
+                IsPlannerKeyExcluded(ctx.planner, cand.questId, cand.cargoId)) {
+                continue;
+            }
             bestAuto = &cand;
             break;
         }
@@ -1453,6 +1461,10 @@ void CoalesceLegsIntoRawStops(const LogisticsBuildContext& ctx, const std::vecto
 
     std::vector<CraftInputLink> craftInputLinks;
     for (const LegSpec& leg : legs) {
+        if (!leg.item.cargoId.empty() &&
+            IsPlannerKeyExcluded(ctx.planner, leg.item.questId, leg.item.cargoId)) {
+            continue;
+        }
         int pkIdx = -1;
         int accIdx = -1;
         if (leg.needsAccept && !leg.acceptZoneId.empty()) {

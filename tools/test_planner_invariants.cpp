@@ -1732,6 +1732,273 @@ void TestRoadDistances(StringTable& st) {
     }
 }
 
+void TestConstraints(StringTable& st) {
+    // Wildcard and exact exclusions survive campaign planning and later auto-fill.
+    for (bool autoBundle : {false, true}) {
+        for (const std::string& key :
+             {"H3_Q_BEAMS\n*", "H3_Q_BEAMS\nCargoMetalPlanks"}) {
+            H3Fixture fx(st, 6, 2, 2, autoBundle, true);
+            fx.plan.excludedKeys.insert(key);
+            const MapLogistics o = fx.Build();
+            const std::string name = "constraints.excluded_keys_survive_campaign";
+            Check(PickupCountFor(o, "H3_NORTH", "CargoWoodenPlanks") == 2, name,
+                  "non-excluded planks missing for key=" + key);
+            Check(PickupCountFor(o, "H3_NORTH", "CargoMetalPlanks") == 0 &&
+                      PickupCountFor(o, "H3_SOUTH", "CargoMetalPlanks") == 0,
+                  name, "excluded beams still picked for key=" + key);
+            Check(DropCountFor(o, "H3_MILL", "CargoMetalPlanks") == 0, name,
+                  "excluded beams still delivered for key=" + key);
+            int planBeams = 0;
+            for (const LoadPlanItem& li : o.loadPlan.items) {
+                if (li.cargoId == "CargoMetalPlanks") planBeams += li.take;
+            }
+            Check(planBeams == 0, name, "excluded beams in loadPlan for key=" + key);
+            for (const HorizonTrip& t : o.campaign.trips) {
+                for (const HorizonTripStop& s : t.stops) {
+                    for (const HorizonTripItem& it : s.items) {
+                        Check(!(it.cargoId == "CargoMetalPlanks" &&
+                                it.questId == "H3_Q_BEAMS"),
+                              name, "excluded beams in campaign trip for key=" + key);
+                    }
+                }
+            }
+            for (const RouteStop& s : o.route.stops) {
+                for (const RouteStopItem& it : s.items) {
+                    Check(!(it.cargoId == "CargoMetalPlanks" &&
+                            it.questId == "H3_Q_BEAMS"),
+                          name, "excluded beams in visible route for key=" + key);
+                }
+            }
+        }
+    }
+
+    // Excluding an active/tracked cargo job must remove it from campaign and route.
+    {
+        const std::string name = "constraints.excluded_tracked_active_job";
+        H3Fixture fx(st, 6, 2, 2, false, true);
+        fx.save.tracked = "H3_Q_BEAMS";
+        fx.save.trackedMap = fx.level.id;
+        ObjectiveState obj;
+        obj.id = "H3_Q_BEAMS";
+        obj.map = fx.level.id;
+        obj.stageIndex = 0;
+        obj.zones = {"H3_MILL"};
+        obj.cargos.push_back(
+            CargoNeed{fx.level.id, "H3_MILL", "CargoMetalPlanks", 0, 2, 0});
+        fx.save.active = {obj};
+        fx.plan.excludedKeys.insert("H3_Q_BEAMS\nCargoMetalPlanks");
+        const MapLogistics o = fx.Build();
+        Check(PickupCountFor(o, "H3_NORTH", "CargoMetalPlanks") == 0 &&
+                  PickupCountFor(o, "H3_SOUTH", "CargoMetalPlanks") == 0,
+              name, "excluded tracked cargo still picked");
+        Check(DropCountFor(o, "H3_MILL", "CargoMetalPlanks") == 0, name,
+              "excluded tracked cargo still dropped");
+        for (const RouteStop& s : o.route.stops) {
+            for (const RouteStopItem& it : s.items) {
+                Check(!(it.cargoId == "CargoMetalPlanks" &&
+                        it.questId == "H3_Q_BEAMS"),
+                      name, "excluded tracked cargo in visible route");
+            }
+        }
+    }
+
+    // Selected key wins a finite shared stock over an earlier-order quest and can span trips.
+    {
+        const std::string name = "constraints.selected_key_planned_with_scarce_stock";
+        LevelInfo lvl;
+        lvl.id = "level_invariant_selected";
+        lvl.loaded = true;
+        lvl.zones = {
+            MkZone("SEL_HUB", "Selected Hub", 0.0f, 0.0f, {"pickup"},
+                   {{"CargoWoodenPlanks", 2}}),
+            MkZone("SEL_DROP", "Selected Drop", 200.0f, 0.0f, {"dropoff"}),
+        };
+        lvl.zoneIndex["SEL_HUB"] = 0;
+        lvl.zoneIndex["SEL_DROP"] = 1;
+        Quest qa;
+        qa.id = "SEL_Q_A";
+        qa.kind = "task";
+        QuestStage sa;
+        sa.deliveries = {{lvl.id, "SEL_DROP", "CargoWoodenPlanks", 2}};
+        qa.stages = {sa};
+        Quest qb;
+        qb.id = "SEL_Q_B";
+        qb.kind = "task";
+        QuestStage sb;
+        sb.deliveries = {{lvl.id, "SEL_DROP", "CargoWoodenPlanks", 2}};
+        qb.stages = {sb};
+        lvl.quests = {qa, qb};
+        lvl.questIndex[qa.id] = 0;
+        lvl.questIndex[qb.id] = 1;
+        GameState gs;
+        gs.valid = true;
+        gs.levelId = lvl.id;
+        gs.position = {0.0f, 0.0f, 0.0f};
+        gs.forward = {1.0f, 0.0f, 0.0f};
+        SaveState sv;
+        sv.valid = true;
+        sv.revision = 7500;
+        sv.lastLevel = lvl.id;
+        sv.cargoTelemetryValid = true;
+        sv.cargoCapacityValid = true;
+        sv.truckCargoCapacity = 4;
+        Config cfg;
+        cfg.routeMode = static_cast<int>(RouteMode::Hauling);
+        cfg.haulScope = 1;
+        cfg.routeSlotBudget = 4;
+        RoutePlannerState plan;
+        plan.levelId = lvl.id;
+        plan.routeMode = RouteMode::Hauling;
+        plan.haulScope = 1;
+        plan.slotBudget = 4;
+        plan.selectedKeys.insert("SEL_Q_B\nCargoWoodenPlanks");
+        const MapLogistics o = BuildMapLogistics(lvl, gs, sv, cfg, st, {}, &plan);
+        int qaPlanned = 0, qbPlanned = 0;
+        for (const HorizonTrip& t : o.campaign.trips) {
+            for (const HorizonTripStop& s : t.stops) {
+                for (const HorizonTripItem& it : s.items) {
+                    if (s.kind == RouteStopKind::Pickup &&
+                        it.cargoId == "CargoWoodenPlanks") {
+                        if (it.questId == qa.id) qaPlanned += it.count;
+                        if (it.questId == qb.id) qbPlanned += it.count;
+                    }
+                }
+            }
+        }
+        Check(qbPlanned == 2, name,
+              "selected quest not planned, qb=" + std::to_string(qbPlanned));
+        Check(PickupCountFor(o, "SEL_HUB", "CargoWoodenPlanks") == 2, name,
+              "total pickup exceeds stock");
+        Check(!o.campaign.coverageComplete, name,
+              "unserved other quest not reported");
+        Check(HasShortfall(o, qa.id, "CargoWoodenPlanks", 2), name,
+              "other quest shortfall missing");
+
+        // Selected demand larger than capacity must span trips, never overpack silently.
+        H3Fixture big(st, 2, 5, 0, false, true);
+        big.plan.selectedKeys.insert("H3_Q_PLANKS\nCargoWoodenPlanks");
+        const MapLogistics bigO = big.Build();
+        Check(bigO.campaign.trips.size() >= 3, name,
+              "selected over-capacity trips=" +
+                  std::to_string(bigO.campaign.trips.size()));
+        Check(PickupCountFor(bigO, "H3_NORTH", "CargoWoodenPlanks") == 5, name,
+              "selected over-capacity units not all planned");
+        for (const HorizonTrip& t : bigO.campaign.trips) {
+            Check(t.loadSlots <= 2, name,
+                  "trip over capacity=" + std::to_string(t.loadSlots));
+        }
+    }
+
+    // Manual unlimited slot budget and overpack configuration survive campaign authority.
+    {
+        const std::string name = "constraints.manual_unlimited_and_overpack";
+        H3Fixture fx(st, 8, 8, 0, false, true);
+        fx.plan.slotBudgetManual = true;
+        fx.plan.slotBudget = 2;
+        fx.cfg.routeSlotBudget = 2;
+        const MapLogistics limited = fx.Build();
+        Check(limited.campaign.trips.size() >= 4, name,
+              "manual 2-slot trips=" +
+                  std::to_string(limited.campaign.trips.size()));
+        for (const HorizonTrip& t : limited.campaign.trips) {
+            Check(t.loadSlots <= 2, name,
+                  "manual budget trip loadSlots=" + std::to_string(t.loadSlots));
+        }
+        RoutePlannerState unlimitedPlan = fx.plan;
+        unlimitedPlan.slotBudget = 0;
+        Config unlimitedCfg = fx.cfg;
+        unlimitedCfg.routeSlotBudget = 0;
+        const MapLogistics unlimited = BuildMapLogistics(
+            fx.level, fx.gs, fx.save, unlimitedCfg, st, {}, &unlimitedPlan);
+        Check(unlimited.campaign.trips.size() == 1, name,
+              "unlimited trips=" + std::to_string(unlimited.campaign.trips.size()));
+        Check(unlimited.campaign.trips[0].loadSlots == 8, name,
+              "unlimited loadSlots=" +
+                  std::to_string(unlimited.campaign.trips[0].loadSlots));
+
+        RoutePlannerState overPlan = fx.plan;
+        overPlan.allowOverpack = true;
+        const MapLogistics overpack = fx.Build();
+        (void)overpack;
+        const MapLogistics over = BuildMapLogistics(
+            fx.level, fx.gs, fx.save, fx.cfg, st, {}, &overPlan);
+        Check(over.loadPlan.overpack, name, "overpack flag not retained in loadPlan");
+        Check(over.campaign.trips.size() >= 2, name,
+              "overpack trips=" + std::to_string(over.campaign.trips.size()));
+    }
+
+    // Hub override stays authoritative for the chosen hub.
+    {
+        const std::string name = "constraints.hub_override_survives_campaign";
+        H3Fixture fx(st, 6, 2, 2, false, true);
+        fx.plan.bulkHubOverrideZoneId = "H3_NORTH";
+        const MapLogistics o = fx.Build();
+        Check(o.loadPlan.zoneId == "H3_NORTH", name,
+              "active load hub=" + o.loadPlan.zoneId);
+        Check(PickupCountFor(o, "H3_NORTH", "CargoWoodenPlanks") == 2, name,
+              "override hub pickup missing");
+        Check(PickupCountFor(o, "H3_NORTH", "CargoMetalPlanks") == 2, name,
+              "override hub beams missing");
+        for (const RouteStop& s : o.route.stops) {
+            if (s.kind != RouteStopKind::Pickup) continue;
+            Check(s.zoneId == "H3_NORTH", name,
+                  "route pickup outside override hub=" + s.zoneId);
+        }
+    }
+
+    // Auto-bundle is explicit in Haul mode: disabled adds no quick-win bundles; enabled may.
+    {
+        const std::string name = "constraints.auto_bundle_false_vs_true";
+        H3Fixture off(st, 6, 2, 2, false, true);
+        off.save.carriedCargos["CargoWoodenPlanks"] =
+            CarriedCargo{"CargoWoodenPlanks", 2, 0, 0.0f};
+        off.save.totalCarriedUnits = 2;
+        const MapLogistics oFalse = off.Build();
+        int falseSelected = 0;
+        for (const TripSuggestion& qw : oFalse.quickWins) {
+            if (qw.selected) ++falseSelected;
+        }
+        Check(falseSelected == 0, name,
+              "autoBundle=false auto-selected " + std::to_string(falseSelected));
+        H3Fixture on = off;
+        on.plan.autoBundle = true;
+        const MapLogistics oTrue = on.Build();
+        int trueSelected = 0;
+        for (const TripSuggestion& qw : oTrue.quickWins) {
+            if (qw.selected) ++trueSelected;
+        }
+        Check(trueSelected >= 1, name, "autoBundle=true added no auto-selected bundle");
+    }
+
+    // Both modes expose the remaining ordered itinerary with tentative later trips.
+    {
+        const std::string name = "itinerary.rest_exposed_with_tentative_flags";
+        H3Fixture fx(st, 3, 2, 2, false, true);
+        const MapLogistics haul = fx.Build();
+        Check(haul.campaign.trips.size() >= 2, name, "Haul expected >=2 trips");
+        if (haul.campaign.trips.size() >= 2) {
+            Check(!haul.campaign.trips.front().tentative, name,
+                  "first Haul trip marked tentative");
+            Check(haul.campaign.trips.back().tentative, name,
+                  "later Haul trip not tentative");
+            bool laterStopTentative = false;
+            for (const HorizonTripStop& s : haul.campaign.trips.back().stops) {
+                if (s.tentative) laterStopTentative = true;
+            }
+            Check(laterStopTentative, name, "later Haul stop not tentative");
+        }
+        M3Fixture mfx(st);
+        const MapLogistics mission = mfx.Build();
+        Check(mission.campaign.trips.size() >= 2, name, "Mission expected >=2 trips");
+        if (mission.campaign.trips.size() >= 2) {
+            Check(!mission.campaign.trips.front().tentative, name,
+                  "first Mission trip marked tentative");
+            Check(mission.campaign.trips.back().tentative, name,
+                  "later Mission trip not tentative");
+        }
+    }
+}
+
 void TestExistingPackingFixtures(StringTable& st) {
     // Six slots, North planks -> South beams -> Bridge -> Mill, one run.
     {
@@ -1815,6 +2082,7 @@ int main() {
     TestPackingGrid(strings);
     TestSecondPickupChoice(strings);
     TestRoadDistances(strings);
+    TestConstraints(strings);
     TestExistingPackingFixtures(strings);
     if (gFailures == 0) {
         std::cout << "[PASS] test_planner_invariants: route projection, mission projection, "

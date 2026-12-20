@@ -520,6 +520,25 @@ void ComputeRigCapacityAndBudget(LogisticsBuildContext& ctx);
 void SolveTrackedMission(LogisticsBuildContext& ctx);
 void BuildAfterDropPreview(LogisticsBuildContext& ctx);
 
+// Shared constraint-key semantics: wildcard "quest\n*" (or legacy "quest\n") excludes or
+// selects every cargo of that quest; exact "quest\ncargo" targets one cargo leg.
+inline bool IsPlannerKeyExcluded(const RoutePlannerState* planner, const std::string& questId,
+                                 const std::string& cargoId) {
+    if (planner == nullptr || questId.empty()) return false;
+    if (planner->excludedKeys.count(questId + "\n*") != 0) return true;
+    if (planner->excludedKeys.count(questId + "\n") != 0) return true;
+    return !cargoId.empty() &&
+           planner->excludedKeys.count(questId + "\n" + cargoId) != 0;
+}
+inline bool IsPlannerKeySelected(const RoutePlannerState* planner, const std::string& questId,
+                                 const std::string& cargoId) {
+    if (planner == nullptr || questId.empty()) return false;
+    if (planner->selectedKeys.count(questId + "\n*") != 0) return true;
+    if (planner->selectedKeys.count(questId + "\n") != 0) return true;
+    return !cargoId.empty() &&
+           planner->selectedKeys.count(questId + "\n" + cargoId) != 0;
+}
+
 // --- Stage 3.5: campaign_planner.cpp ---
 // Full region/stage quest forecast, map/gateway graph, unlock chain, and mode-specific
 // multi-trip / campaign itinerary planning.

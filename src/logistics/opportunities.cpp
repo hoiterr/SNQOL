@@ -3371,14 +3371,19 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
                          });
     }
 
-    // Determine which road-verified suggestions are bundled into the multi-stop route plan
+    // Determine which road-verified suggestions are bundled into the multi-stop route plan.
+    // Haul mode does not silently turn auto-bundle on when the user disabled it.
     const bool haulAutoFill = (ctx.routeMode == RouteMode::Hauling) && !ctx.out.onboardHold;
-    ctx.autoBundle = (ctx.planner && ctx.planner->autoBundle) || haulAutoFill;
+    ctx.autoBundle = (ctx.planner != nullptr && ctx.planner->autoBundle);
     ctx.overpackCandidates = 0;
     ctx.overpackTripMeters = 0.0f;
     std::set<std::string> overpackCounted;
     if (ctx.planner) {
         for (const TripSuggestion& ts : ctx.uniqueCandidates) {
+            if (IsPlannerKeyExcluded(ctx.planner, ts.questId, ts.cargoId) ||
+                ctx.planner->excludedKeys.count(ts.key) != 0) {
+                continue;
+            }
             if (ctx.planner->selectedKeys.count(ts.key) ||
                 ctx.planner->selectedKeys.count(ts.questId + "\n*")) {
                 ctx.activeBundledKeys.insert(ts.key);
@@ -3430,9 +3435,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
         auto tryBundleCandidate = [&](const TripSuggestion& ts, bool allowSiblingFinish) -> bool {
             if (autoAdded >= maxBundleLegs) return false;
             if (ctx.activeBundledKeys.count(ts.key)) return false;
-            if (ctx.planner != nullptr &&
-                (ctx.planner->excludedKeys.count(ts.key) != 0 ||
-                 ctx.planner->excludedKeys.count(ts.questId + "\n*") != 0)) {
+            if (IsPlannerKeyExcluded(ctx.planner, ts.questId, ts.cargoId) ||
+                (ctx.planner != nullptr &&
+                 ctx.planner->excludedKeys.count(ts.key) != 0)) {
                 return false;
             }
             if (ts.hasLogs) return false;
@@ -3543,7 +3548,9 @@ void RefineAndSelectQuickWins(LogisticsBuildContext& ctx,
     for (LoadPlanItem& li : ctx.out.loadPlan.items) {
         for (LoadPlanAllocation& alloc : li.allocations) {
             const bool excluded =
-                ctx.planner != nullptr && ctx.planner->excludedKeys.count(alloc.tripKey) != 0;
+                IsPlannerKeyExcluded(ctx.planner, alloc.questId, li.cargoId) ||
+                (ctx.planner != nullptr &&
+                 ctx.planner->excludedKeys.count(alloc.tripKey) != 0);
             alloc.selected =
                 !excluded &&
                 (alloc.isTracked || campaignLoadActive ||

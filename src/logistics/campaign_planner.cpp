@@ -1122,6 +1122,7 @@ struct PlanGroup {
     int remaining = 0;
     int carriedCovered = 0;
     bool isCraftInput = false;
+    bool selected = false;
     std::string craftTargetZoneId;
     std::string craftTargetZoneName;
     std::string dropoffMapId;
@@ -1368,11 +1369,13 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         const HorizonQuestForecast& qf = plan.quests[qi];
         for (size_t ni = 0; ni < qf.cargoNeeds.size(); ++ni) {
             const HorizonCargoNeed& need = qf.cargoNeeds[ni];
+            if (IsPlannerKeyExcluded(ctx.planner, need.questId, need.cargoId)) continue;
             PlanGroup g;
             g.need = need;
             g.questOrder = static_cast<int>(qi);
             g.needIndex = static_cast<int>(ni);
             g.remaining = need.remainingUnits;
+            g.selected = IsPlannerKeySelected(ctx.planner, need.questId, need.cargoId);
             g.dropoffMapId = need.mapId;
             g.dropoffZoneId = need.zoneId;
             g.dropoffZoneName = need.zoneName;
@@ -1422,6 +1425,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 ig.needIndex = src.needIndex;
                 ig.remaining = cnt;
                 ig.isCraftInput = true;
+                ig.selected = src.selected;
                 ig.craftTargetZoneId = need.craftZoneId;
                 ig.craftTargetZoneName = craftZoneName;
                 ig.dropoffMapId = need.mapId;
@@ -1433,6 +1437,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
     }
     auto groupLess = [&](const PlanGroup& a, const PlanGroup& b) {
         if (a.need.tracked != b.need.tracked) return a.need.tracked;
+        if (a.selected != b.selected) return a.selected;
         const int pa = PhaseRank(a.need.phase);
         const int pb = PhaseRank(b.need.phase);
         if (pa != pb) return pa < pb;
@@ -2851,6 +2856,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
         struct MissionStageState {
             std::vector<MissionNeedState> needs;
             std::vector<MissionVisitState> visits;
+            bool excludedNeed = false;
         };
         std::set<std::string> simulatedFinished;
         std::unordered_map<std::string, int> missionStockLeft;
@@ -3157,6 +3163,7 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             return progress;
         };
         auto missionStageComplete = [](const MissionStageState& state) {
+            if (state.excludedNeed) return false;
             for (const MissionNeedState& need : state.needs) {
                 if (need.remaining > 0) return false;
             }
@@ -3197,6 +3204,13 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
             }
         }
         queueQuest(targetQuestId);
+        // Explicitly pinned quests join the itinerary after the tracked target when feasible.
+        if (ctx.planner != nullptr) {
+            for (const std::string& key : ctx.planner->selectedKeys) {
+                const size_t nl = key.find('\n');
+                queueQuest(nl == std::string::npos ? key : key.substr(0, nl));
+            }
+        }
 
         std::string itineraryMap = plan.currentMapId;
         for (const std::string& qid : itineraryQuests) {
@@ -3248,6 +3262,10 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                 auto addNeed = [&](const std::string& cargoId, int remaining,
                                    const std::string& mapId, const std::string& zoneId) {
                     if (cargoId.empty() || remaining <= 0) return;
+                    if (IsPlannerKeyExcluded(ctx.planner, q.id, cargoId)) {
+                        state.excludedNeed = true;
+                        return;
+                    }
                     std::string zm = mapId.empty() ? fallbackMap : mapId;
                     std::string zone = zoneId;
                     const LevelInfo* dlv = findLevel(zm);
@@ -3528,7 +3546,12 @@ void PlanCampaignFromForecast(LogisticsBuildContext& ctx, CampaignHorizonPlan& p
                             plan.truncated ? "Mission search budget exhausted"
                                            : "Missing stock, source or capacity for stage");
                     }
-                    if (stageState.needs.empty()) {
+                    if (stageState.excludedNeed) {
+                        CampaignShortfall sf;
+                        sf.questId = q.id;
+                        sf.reason = "Excluded by user";
+                        plan.shortfalls.push_back(std::move(sf));
+                    } else if (stageState.needs.empty()) {
                         CampaignShortfall sf;
                         sf.questId = q.id;
                         sf.reason = "Stage visit/action requirements unsatisfied";
