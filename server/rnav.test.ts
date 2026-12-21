@@ -30,7 +30,7 @@ test('all 66 real .rnav files parse cleanly with valid headers and road coverage
   for (const file of files) {
     const buf = fs.readFileSync(path.join(DATA_ROADS_DIR, file));
     const grid = parseRnavBuffer(buf);
-    assert.equal(grid.version, 1, `${file}: version must be 1`);
+    assert.ok(grid.version === 1 || grid.version === 2, `${file}: version must be 1 or 2`);
     assert.ok(grid.gridW > 0 && grid.gridH > 0, `${file}: positive grid dimensions`);
     assert.ok(grid.cellMeters > 0, `${file}: positive cellMeters`);
     assert.ok(grid.roadCells > 0, `${file}: must have road cells`);

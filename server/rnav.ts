@@ -338,7 +338,7 @@ export function parseRnavBuffer(buf: Buffer): ParsedRnavGrid {
 
   let off = 4;
   const version = buf.readUInt32LE(off); off += 4;
-  if (version !== 1) {
+  if (version !== 1 && version !== 2) {
     throw new Error(`Unsupported RNAV version: ${version}`);
   }
   const gridW = buf.readUInt16LE(off); off += 2;
