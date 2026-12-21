@@ -34,7 +34,7 @@ export function TopBar({
         </div>
         <div className="flex items-baseline gap-2.5 whitespace-nowrap">
           <span className="text-sm font-semibold tracking-tight text-slate-50">
-            VXNQR SnowRunner QoL
+            SNQOL SnowRunner QoL
           </span>
           <span className="hidden sm:inline text-xs font-mono-num text-slate-400">
             {mapCount > 0 ? `${mapCount} maps` : 'Tactical Inspector'}

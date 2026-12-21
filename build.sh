@@ -252,20 +252,20 @@ needs_link() {
 }
 
 echo "== Compiler: $CXX ($CXX_KIND)"
-echo "== VXNQRQoL.asi"
+echo "== SNQOL.asi"
 ALL_MOD_SRCS=("${MOD_SRCS[@]}" "${IMGUI_SRCS[@]}")
 compile_units "${ALL_MOD_SRCS[@]}"
 MOD_OBJS=()
 for src in "${ALL_MOD_SRCS[@]}"; do
     MOD_OBJS+=("$(obj_for "$src")")
 done
-if needs_link dist/VXNQRQoL.asi "${MOD_OBJS[@]}"; then
-    echo "   [ld] linking dist/VXNQRQoL.asi"
-    "$CXX" -shared -o dist/VXNQRQoL.asi \
+if needs_link dist/SNQOL.asi "${MOD_OBJS[@]}"; then
+    echo "   [ld] linking dist/SNQOL.asi"
+    "$CXX" -shared -o dist/SNQOL.asi \
         "${MOD_OBJS[@]}" "${LIBS[@]}" \
         "${LINK_STATIC_FLAGS[@]}"
 else
-    echo "   [cache] dist/VXNQRQoL.asi up to date"
+    echo "   [cache] dist/SNQOL.asi up to date"
 fi
 
 echo "== dinput8.dll"

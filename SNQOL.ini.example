@@ -1,5 +1,5 @@
-# VXNQR SnowRunner QoL Configuration
-# Copy to Sources\Bin\VXNQRQoL.ini. Missing keys take the built-in defaults.
+# SNQOL SnowRunner QoL Configuration
+# Copy to Sources\Bin\SNQOL.ini. Missing keys take the built-in defaults.
 # Every setting can also be edited live in-game via the keyboard-driven Settings tab (F1 or F12).
 # Hotkeys are Windows virtual-key codes (decimal or 0x hex; 0 = Unbound):
 # F1=112, F2=113, F3=114, F4=115, F5=116, F6=117, F7=118, F8=119, F9=120, F10=121, F11=122, F12=123,
@@ -134,5 +134,5 @@ HeadingOffsetDeg=0
 # Wait this long after the active vehicle resolves before loading the map texture (5000 ms verified safe).
 DataDelayMs=5000
 LogPointers=1
-# Diagnostic: save backbuffer (game + overlay) to VXNQRQoL-capture.png on startup.
+# Diagnostic: save backbuffer (game + overlay) to SNQOL-capture.png on startup.
 CaptureOnStart=0

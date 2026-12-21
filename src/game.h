@@ -38,7 +38,7 @@ bool ReadLiveSave(uintptr_t base, SaveState& out, const StringTable* strings = n
                   bool readOnlyProbe = false);
 
 // Read-only diagnostic dump of cached SSL VM roots and live mission state to
-// VXNQRQoL-probe.txt (triggered via F6).
+// SNQOL-probe.txt (triggered via F6).
 bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameState& gsSnapshot,
                       const SaveState& save, const StringTable* strings = nullptr);
 

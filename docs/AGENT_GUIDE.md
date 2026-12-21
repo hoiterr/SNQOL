@@ -1,4 +1,4 @@
-# Working on VXNQR QoL without the game
+# Working on SNQOL QoL without the game
 
 This repo is a read-only memory overlay for SnowRunner (Windows x64). Agents without a
 running game can still change routing, progression, UI, tests, data and documentation.
@@ -36,10 +36,10 @@ Host tests (Linux clang, no game): build everything through CMake/CTest so the s
 `src/logistics/*.cpp` translation units stay linked correctly.
 
 ```bash
-cmake -S . -B /tmp/vxnqr-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+cmake -S . -B /tmp/snqol-cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build /tmp/vxnqr-cmake --parallel
-ctest --test-dir /tmp/vxnqr-cmake --output-on-failure   # expect 8/8 suites passing
+cmake --build /tmp/snqol-cmake --parallel
+ctest --test-dir /tmp/snqol-cmake --output-on-failure   # expect 8/8 suites passing
 ```
 
 Test binaries: `snapshot`, `test_horizon`, `test_safety`, `test_ui_theme`,
@@ -52,11 +52,11 @@ Windows ASI (needs llvm-mingw; `./build.sh` finds it in `~/.local/share/llvm-min
 `tools/toolchain`):
 
 ```bash
-./build.sh        # -> dist/VXNQRQoL.asi + dist/dinput8.dll
+./build.sh        # -> dist/SNQOL.asi + dist/dinput8.dll
 ./install.sh      # copies into the local Steam install; not needed by other agents
 ```
 
-Existing `VXNQRQoL.ini` files are preserved by `install.sh`; it migrates only the legacy
+Existing `SNQOL.ini` files are preserved by `install.sh`; it migrates only the legacy
 default `HotkeyCycleRouteMode=77` (Alt+M) to `75` (Alt+K) and keeps a backup.
 
 `dist/` binaries are committed. Rebuild and re-commit them with source changes that affect
@@ -91,8 +91,8 @@ When you add a field, add it to `docs/MEMORY_MAPPINGS.md` with its verification 
 
 Live facts come from two files next to the ASI in the game's `Sources/Bin`:
 
-- `VXNQRQoL.log` — rolling log. Grep the lines listed in `MEMORY_MAPPINGS.md` §11.
-- `VXNQRQoL-probe.txt` — written by `F6`; contains roots, truck state, HUD cargo state and the
+- `SNQOL.log` — rolling log. Grep the lines listed in `MEMORY_MAPPINGS.md` §11.
+- `SNQOL-probe.txt` — written by `F6`; contains roots, truck state, HUD cargo state and the
   **Spawned Cargo Diagnostics** section (dict class/size, per-entry cargo id, slot, position,
   raw fields 0..9).
 

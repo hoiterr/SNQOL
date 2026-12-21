@@ -295,8 +295,8 @@ void TestIniRoundTripParity() {
     CHECK(ConfigsEqual(def, defParsed));
     CHECK(CountTotalModifiedFields(defParsed) == 0);
 
-    // Verify VXNQRQoL.ini.example parses cleanly and matches 100% of all 90 defaults.
-    std::ifstream exFile("VXNQRQoL.ini.example", std::ios::binary);
+    // Verify SNQOL.ini.example parses cleanly and matches 100% of all 90 defaults.
+    std::ifstream exFile("SNQOL.ini.example", std::ios::binary);
     if (exFile.is_open()) {
         const std::string exText((std::istreambuf_iterator<char>(exFile)),
                                  std::istreambuf_iterator<char>());

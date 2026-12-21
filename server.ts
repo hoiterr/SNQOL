@@ -608,7 +608,7 @@ export class ErrorOverlay extends HTMLElement {}
 
   const PORT = Number(process.env.PORT || 3000);
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VXNQR SnowRunner QoL Inspector listening on http://localhost:${PORT}`);
+    console.log(`SNQOL SnowRunner QoL Inspector listening on http://localhost:${PORT}`);
   });
 }
 

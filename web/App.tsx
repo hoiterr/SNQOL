@@ -37,7 +37,7 @@ import { MissionsView } from './components/MissionsView';
 import { ProbeInspectorView } from './components/ProbeInspectorView';
 
 const DEFAULT_LEVEL_ID = 'level_us_01_01';
-const SESSION_STORAGE_KEY = 'vxnqr_mission_sessions_v1';
+const SESSION_STORAGE_KEY = 'snqol_mission_sessions_v1';
 
 const EMPTY_SESSION: MissionSessionState = {
   trackedQuestId: null,

@@ -1,4 +1,4 @@
-# VXNQR SnowRunner QoL
+# SNQOL SnowRunner QoL
 
 Client-side quality-of-life mod for **SnowRunner** (Steam app `1465360`,
 build `26218478`, `SnowRunner.exe` SHA-256
@@ -221,14 +221,14 @@ The map texture is also loaded only after the active vehicle has been valid for
 ./install.sh "/path/to/SnowRunner/Sources/Bin"
 ```
 
-The installer copies `dinput8.dll`, `VXNQRQoL.asi`, and `data/`, and writes a
-default `VXNQRQoL.ini` if one does not exist. Restart SnowRunner afterwards.
+The installer copies `dinput8.dll`, `SNQOL.asi`, and `data/`, and writes a
+default `SNQOL.ini` if one does not exist. Restart SnowRunner afterwards.
 
 If you already use another ASI loader as `dinput8.dll`, do not replace it: copy
-only `VXNQRQoL.asi` and `data/`, and let your loader load the ASI. The installer
-backs up an existing `dinput8.dll` to `dinput8.dll.vxnqr-backup`.
+only `SNQOL.asi` and `data/`, and let your loader load the ASI. The installer
+backs up an existing `dinput8.dll` to `dinput8.dll.snqol-backup`.
 
-Uninstall: remove `dinput8.dll`, `VXNQRQoL.asi`, `data/`, `VXNQRQoL.ini`, the
+Uninstall: remove `dinput8.dll`, `SNQOL.asi`, `data/`, `SNQOL.ini`, the
 logs, and restore the backup if present.
 
 ## Build
@@ -241,7 +241,7 @@ The native Windows binaries cross-compile with `llvm-mingw` (preferred when
 LLVM_MINGW=/path/to/llvm-mingw/bin ./build.sh
 ```
 
-Outputs: `dist/VXNQRQoL.asi` and `dist/dinput8.dll`.
+Outputs: `dist/SNQOL.asi` and `dist/dinput8.dll`.
 
 Host unit & regression tests (7 CTest suites, Linux/macOS):
 
@@ -270,13 +270,13 @@ required), with optional read-only XInput gamepad `LB` chords
 
 | Key | Action |
 |---|---|
-| `F1` | open Dispatch Board directly on the keyboard-driven **Settings** tab (live-saves `VXNQRQoL.ini`) |
+| `F1` | open Dispatch Board directly on the keyboard-driven **Settings** tab (live-saves `SNQOL.ini`) |
 | `F2` | cycle HUD density (`Full` → `Focused` → `Minimal` → `Hidden`) |
 | `F3` | toggle the minimap HUD strip |
 | `F4` | toggle rotate-with-player / north-up |
-| `F5` | capture the backbuffer to `VXNQRQoL-capture.png` |
+| `F5` | capture the backbuffer to `SNQOL-capture.png` |
 | `F6` | dump live pointers, SSL field-name audit, UI/driving telemetry, and addon probe to the log |
-| `F7` | reload `VXNQRQoL.ini` |
+| `F7` | reload `SNQOL.ini` |
 | `F8` | toggle minimap |
 | `F9` | toggle telemetry status strip |
 | `F10` | toggle tracked job card |

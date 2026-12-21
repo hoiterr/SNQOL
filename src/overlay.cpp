@@ -993,7 +993,7 @@ void HandleHotkeys() {
         g_frameLogiGen = 0;
         g_lockedPlanApplied = false;
         g_minimalSaveRev = ~0ULL;
-        PushToast("Config reloaded · VXNQRQoL.ini", IM_COL32(46, 213, 125, 255));
+        PushToast("Config reloaded · SNQOL.ini", IM_COL32(46, 213, 125, 255));
         Log("hotkey: config reloaded");
     }
     static auto lastWinch = std::chrono::steady_clock::now() - std::chrono::seconds(10);
@@ -1030,7 +1030,7 @@ void HandleHotkeys() {
     if (Pressed(g_config.hotkeyCapture)) {
         g_capturePending = true;
         g_captureLevel.clear();
-        PushToast("Captured -> VXNQRQoL-capture.png", IM_COL32(64, 198, 255, 255));
+        PushToast("Captured -> SNQOL-capture.png", IM_COL32(64, 198, 255, 255));
     }
     if (Pressed(g_config.hotkeyDump)) {
         GameState gs;
@@ -1593,7 +1593,7 @@ void CaptureBackbuffer() {
             }
         }
         g_context->Unmap(staging, 0);
-        const std::string path = Narrow(PathJoin(g_modDir, L"VXNQRQoL-capture.png"));
+        const std::string path = Narrow(PathJoin(g_modDir, L"SNQOL-capture.png"));
         if (stbi_write_png(path.c_str(), static_cast<int>(desc.Width),
                            static_cast<int>(desc.Height), 4, rgba.data(),
                            static_cast<int>(desc.Width * 4))) {
@@ -1763,10 +1763,10 @@ bool InstallOverlay() {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"VXNQRDummyWindow";
+    wc.lpszClassName = L"SNQOLDummyWindow";
     RegisterClassExW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"VXNQR", WS_OVERLAPPEDWINDOW, 0, 0, 8, 8,
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"SNQOL", WS_OVERLAPPEDWINDOW, 0, 0, 8, 8,
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
         Log("overlay: dummy window creation failed");

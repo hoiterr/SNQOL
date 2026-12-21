@@ -7,7 +7,7 @@ This document records all verified static RVAs, native C++ singletons, Saber Scr
 > **Target Binary Identity**
 > - File: `Sources/Bin/SnowRunner.exe` (`46,810,152` bytes, PE32+ x64, `ImageBase = 0x140000000`)
 > - SHA-256: `D46623B23808D19A40F7EBEEC15332D11F97317637EC4D4E072A501BC78A77C8`
-> - **Steam-DRM note**: On disk, `.text` (`0x1000..0x21BF17F`) and `.bind` (`0x2DCD000..0x2E06248`) are encrypted (entropy `8.000`). Only `.rdata` (`0x21C0000..0x29A6A30`) and `.data` (`0x29A7000..0x2BB92C0`) are plaintext on disk. All `.text` RVAs, container layouts, and SSL object offsets below were live-verified against the decrypted runtime process (`VXNQRQoL-probe.txt` v2/v3) and cross-checked against `initial.pak -> [ssl_cache]\initial_release.sslbundle`.
+> - **Steam-DRM note**: On disk, `.text` (`0x1000..0x21BF17F`) and `.bind` (`0x2DCD000..0x2E06248`) are encrypted (entropy `8.000`). Only `.rdata` (`0x21C0000..0x29A6A30`) and `.data` (`0x29A7000..0x2BB92C0`) are plaintext on disk. All `.text` RVAs, container layouts, and SSL object offsets below were live-verified against the decrypted runtime process (`SNQOL-probe.txt` v2/v3) and cross-checked against `initial.pak -> [ssl_cache]\initial_release.sslbundle`.
 
 ---
 
@@ -547,7 +547,7 @@ live-save: spawned-cargo entries=... resolved=... nearby=... packed=... loose=..
 mission[live slot 0]: tracked=... carried=3(loose=0) [CargoServiceSpareParts:3p+0l]
 ```
 
-`F6` writes `VXNQRQoL-probe.txt` next to the ASI: base/pool, roots (SaveSystem, TrackedCtrl, GameSession, NetEntityMgr), truck pos, carried cargo, HUD slot state, **Spawned Cargo Diagnostics** (dict class/size, per-entry cargo id/slot/pos/raw fields 0..9), `combine::TRUCK_CARGOES`, tracked objective detail, first live waypoint.
+`F6` writes `SNQOL-probe.txt` next to the ASI: base/pool, roots (SaveSystem, TrackedCtrl, GameSession, NetEntityMgr), truck pos, carried cargo, HUD slot state, **Spawned Cargo Diagnostics** (dict class/size, per-entry cargo id/slot/pos/raw fields 0..9), `combine::TRUCK_CARGOES`, tracked objective detail, first live waypoint.
 
 ---
 
@@ -1547,7 +1547,7 @@ use the one referenced by the active HUD controller rather than the first match.
 - **Status:** *schema-verified / unit-tested (offline synthetic buffers); live-audit via `F6` probe*.
 - Parses `sslCLASS_INFO` (`+0x58` `members`, `+0x60` `memberCount`, `+0x88` `fieldTable`, `+0x90` `numFields`) against `g_sslStringPool` once per class pointer and caches `fieldName -> fieldIndex` in `SslFieldCache`.
 - Every SSL read in `src/game.cpp` queries `SslFieldCache` by canonical field name (`SslFields::*`) and falls back to the live-verified Steam build `26218478` index if a descriptor is unreadable.
-- `F6` writes `--- Dynamic Field-Name Resolution Audit ---` to `VXNQRQoL-probe.txt` showing `live` vs `fallback` hits and any `SHIFTED` index deltas after a game patch.
+- `F6` writes `--- Dynamic Field-Name Resolution Audit ---` to `SNQOL-probe.txt` showing `live` vs `fallback` hits and any `SHIFTED` index deltas after a game patch.
 
 ### 13.2 PE64 / MSVC x64 RTTI Patch Fallback (`src/game/sig_scan.h/.cpp`)
 - **Status:** *unit-tested on synthetic PE64 images; dormant on build `26218478` (hash match uses exact verified RVAs)*.

@@ -574,16 +574,16 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
         "Enables or disables the Stopped Dispatch Drawer."));
 
     fields.push_back(MakeHotkeyField<&Config::hotkeyReload>(
-        "HotkeyReload", {}, C::Hotkeys, "Reload VXNQRQoL.ini",
-        "Reloads VXNQRQoL.ini live from disk without restarting the game."));
+        "HotkeyReload", {}, C::Hotkeys, "Reload SNQOL.ini",
+        "Reloads SNQOL.ini live from disk without restarting the game."));
 
     fields.push_back(MakeHotkeyField<&Config::hotkeyDump>(
         "HotkeyDump", {}, C::Hotkeys, "Dump Diagnostic Log",
-        "Writes current memory, save, and logistics state to VXNQRQoL.log."));
+        "Writes current memory, save, and logistics state to SNQOL.log."));
 
     fields.push_back(MakeHotkeyField<&Config::hotkeyCapture>(
         "HotkeyCapture", {}, C::Hotkeys, "Capture Overlay PNG",
-        "Saves a backbuffer screenshot (game + overlay) to VXNQRQoL-capture.png."));
+        "Saves a backbuffer screenshot (game + overlay) to SNQOL-capture.png."));
 
     // -------------------------------------------------------------------------
     // 6. Calibration & Debug (8 fields)
@@ -619,11 +619,11 @@ std::vector<ConfigFieldDesc> BuildConfigSchema() {
 
     fields.push_back(MakeBoolField<&Config::logPointers>(
         "LogPointers", {}, C::CalibrationDebug, "Log Memory Pointers",
-        "Records resolved game pointer diagnostics to VXNQRQoL.log."));
+        "Records resolved game pointer diagnostics to SNQOL.log."));
 
     fields.push_back(MakeBoolField<&Config::captureOnStart>(
         "CaptureOnStart", {}, C::CalibrationDebug, "Capture PNG on Startup",
-        "Diagnostic: automatically saves VXNQRQoL-capture.png shortly after launch."));
+        "Diagnostic: automatically saves SNQOL-capture.png shortly after launch."));
 
     return fields;
 }
@@ -818,8 +818,8 @@ Config ParseConfigIniText(std::string_view iniText) {
 std::string SerializeConfigIniText(const Config& cfg) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << "# VXNQR SnowRunner QoL Configuration\n"
-        << "# Copy to Sources\\Bin\\VXNQRQoL.ini (missing keys use built-in defaults).\n"
+    out << "# SNQOL SnowRunner QoL Configuration\n"
+        << "# Copy to Sources\\Bin\\SNQOL.ini (missing keys use built-in defaults).\n"
         << "# Hotkeys are Windows virtual-key codes (F1=112/0x70 .. F12=123/0x7B, Home=36, Ins=45, 0=Unbound).\n";
 
     for (int ci = 0; ci < kConfigCategoryCount; ++ci) {

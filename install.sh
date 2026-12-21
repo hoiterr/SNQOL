@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install VXNQRQoL into SnowRunner's Sources\Bin.
+# Install SNQOL into SnowRunner's Sources\Bin.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +10,7 @@ if [[ ! -d "$GAME" ]]; then
     echo "Usage: $0 [/path/to/SnowRunner/Sources/Bin]" >&2
     exit 1
 fi
-if [[ ! -f "$ROOT/dist/dinput8.dll" || ! -f "$ROOT/dist/VXNQRQoL.asi" ]]; then
+if [[ ! -f "$ROOT/dist/dinput8.dll" || ! -f "$ROOT/dist/SNQOL.asi" ]]; then
     echo "dist/ is missing; run ./build.sh first" >&2
     exit 1
 fi
@@ -20,30 +20,30 @@ install_file() {
     mv -f "$tmp" "$dst"
 }
 
-if [[ -f "$GAME/dinput8.dll" && ! -f "$GAME/dinput8.dll.vxnqr-backup" ]]; then
-    cp "$GAME/dinput8.dll" "$GAME/dinput8.dll.vxnqr-backup"
-    echo "Backed up existing dinput8.dll -> dinput8.dll.vxnqr-backup"
+if [[ -f "$GAME/dinput8.dll" && ! -f "$GAME/dinput8.dll.snqol-backup" ]]; then
+    cp "$GAME/dinput8.dll" "$GAME/dinput8.dll.snqol-backup"
+    echo "Backed up existing dinput8.dll -> dinput8.dll.snqol-backup"
 fi
 
 install_file "$ROOT/dist/dinput8.dll" "$GAME/dinput8.dll"
-install_file "$ROOT/dist/VXNQRQoL.asi" "$GAME/VXNQRQoL.asi"
+install_file "$ROOT/dist/SNQOL.asi" "$GAME/SNQOL.asi"
 mkdir -p "$GAME/data"
 cp -rf "$ROOT/data/." "$GAME/data/"
-if [[ ! -f "$GAME/VXNQRQoL.ini" ]]; then
-    install_file "$ROOT/VXNQRQoL.ini.example" "$GAME/VXNQRQoL.ini"
-    echo "Wrote default VXNQRQoL.ini"
+if [[ ! -f "$GAME/SNQOL.ini" ]]; then
+    install_file "$ROOT/SNQOL.ini.example" "$GAME/SNQOL.ini"
+    echo "Wrote default SNQOL.ini"
 else
     # Migrate the legacy default Alt+M (VK 77) to the corrected Alt+K (VK 75). Only touches
     # the exact old default value; any custom binding is preserved. Backup kept beside the INI.
-    if grep -qE '^[[:space:]]*HotkeyCycleRouteMode=77[[:space:]]*$' "$GAME/VXNQRQoL.ini"; then
-        cp -p "$GAME/VXNQRQoL.ini" "$GAME/VXNQRQoL.ini.pre-migration.bak"
+    if grep -qE '^[[:space:]]*HotkeyCycleRouteMode=77[[:space:]]*$' "$GAME/SNQOL.ini"; then
+        cp -p "$GAME/SNQOL.ini" "$GAME/SNQOL.ini.pre-migration.bak"
         sed -i -E 's/^([[:space:]]*HotkeyCycleRouteMode=)77([[:space:]]*)$/\175\2/' \
-            "$GAME/VXNQRQoL.ini"
+            "$GAME/SNQOL.ini"
         echo "Migrated HotkeyCycleRouteMode 77 -> 75 (Alt+M -> Alt+K); backup saved"
     fi
 fi
 
 echo "Installed into: $GAME"
-echo "Restart SnowRunner. Logs: VXNQRQoL.log, VXNQRQoL-proxy.log"
-echo "Uninstall: remove dinput8.dll, VXNQRQoL.asi, data/, VXNQRQoL.ini;"
-echo "           restore dinput8.dll.vxnqr-backup if it exists."
+echo "Restart SnowRunner. Logs: SNQOL.log, SNQOL-proxy.log"
+echo "Uninstall: remove dinput8.dll, SNQOL.asi, data/, SNQOL.ini;"
+echo "           restore dinput8.dll.snqol-backup if it exists."

@@ -5891,7 +5891,7 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
     try {
         static std::mutex s_probeWriteMutex;
         std::lock_guard<std::mutex> probeLock(s_probeWriteMutex);
-        FILE* f = _wfopen(PathJoin(modDir, L"VXNQRQoL-probe.txt").c_str(), L"w");
+        FILE* f = _wfopen(PathJoin(modDir, L"SNQOL-probe.txt").c_str(), L"w");
         if (!f) return false;
 
         const GameState& probeGs = gsSnapshot;
@@ -5917,7 +5917,7 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
             g_sslCache.gameSessionObj != 0 &&
             ValidateGameSession(g_sslCache.poolBase, g_sslCache.gameSessionObj, objStorage, netMgr);
 
-        std::fprintf(f, "=== VXNQR Live SSL Diagnostic Dump ===\n");
+        std::fprintf(f, "=== SNQOL Live SSL Diagnostic Dump ===\n");
         std::fprintf(f, "base=%p poolBase=%016llX classMetaCached=%zu\n",
                      reinterpret_cast<void*>(base),
                      static_cast<unsigned long long>(g_sslCache.poolBase),
@@ -6382,7 +6382,7 @@ bool DumpLiveSslProbe(uintptr_t base, const std::wstring& modDir, const GameStat
         }
 
         std::fclose(f);
-        Log("probe: wrote VXNQRQoL-probe.txt (liveOk=%d tracked=%s)", liveOk ? 1 : 0,
+        Log("probe: wrote SNQOL-probe.txt (liveOk=%d tracked=%s)", liveOk ? 1 : 0,
             live.tracked.c_str());
         return true;
     } catch (...) {

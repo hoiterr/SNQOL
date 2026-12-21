@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Minimal dinput8 proxy: forwards the real DirectInput8 exports and loads
-// VXNQRQoL.asi from the game directory. SnowRunner imports DINPUT8.dll, so the
+// SNQOL.asi from the game directory. SnowRunner imports DINPUT8.dll, so the
 // loader picks this file up before the system copy.
 #include <windows.h>
 #include <dinput.h>
@@ -54,7 +54,7 @@ void ProxyLog(const char* text, DWORD error) {
     std::wstring log(path);
     const size_t slash = log.find_last_of(L"\\/");
     if (slash != std::wstring::npos) log.resize(slash);
-    log += L"\\VXNQRQoL-proxy.log";
+    log += L"\\SNQOL-proxy.log";
 
     HANDLE file = CreateFileW(log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -74,13 +74,13 @@ DWORD WINAPI LoaderThread(LPVOID instance) {
     const size_t slash = asi.find_last_of(L"\\/");
     if (slash != std::wstring::npos) asi.resize(slash + 1);
     else asi.clear();
-    asi += L"VXNQRQoL.asi";
+    asi += L"SNQOL.asi";
 
     HMODULE mod = LoadLibraryW(asi.c_str());
     if (!mod) {
-        ProxyLog("LoadLibraryW(VXNQRQoL.asi) failed", GetLastError());
+        ProxyLog("LoadLibraryW(SNQOL.asi) failed", GetLastError());
     } else {
-        ProxyLog("VXNQRQoL.asi loaded", 0);
+        ProxyLog("SNQOL.asi loaded", 0);
     }
     return 0;
 }

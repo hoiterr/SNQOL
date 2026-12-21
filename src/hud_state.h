@@ -215,7 +215,7 @@ inline std::string FormatPassByLandmarkLabel(const char* shortTag,
     return std::string(shortTag) + " · " + zoneName;
 }
 
-// Formats a Windows Virtual-Key code (from VXNQRQoL.ini) into a crisp keycap label
+// Formats a Windows Virtual-Key code (from SNQOL.ini) into a crisp keycap label
 // so the in-game F12 Legend & Controls tab always reflects custom player keybinds.
 inline std::string FormatVirtualKeyName(int vk) {
     if (vk <= 0) return "UNBOUND";

@@ -61,7 +61,7 @@ export function ProbeInspectorView({
       <section className="w-full lg:w-[420px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0F172A] flex flex-col min-h-0 p-4 gap-3">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h1 className="text-sm font-semibold text-slate-50">VXNQRQoL-probe.txt Input</h1>
+            <h1 className="text-sm font-semibold text-slate-50">SNQOL-probe.txt Input</h1>
             <p className="text-xs text-slate-400">
               Paste or open an in-game memory probe dump (F9) to audit live SSL roots, bridge
               phases, and onboard cargo provenance.
@@ -106,14 +106,14 @@ export function ProbeInspectorView({
         </div>
 
         <label htmlFor="probe-dump-textarea" className="sr-only">
-          VXNQRQoL probe dump text
+          SNQOL probe dump text
         </label>
         <textarea
           id="probe-dump-textarea"
           value={rawText}
           onChange={(e) => onChangeRawText(e.target.value)}
           spellCheck={false}
-          placeholder="Paste VXNQRQoL-probe.txt contents here, or click Load Sample Probe in the top bar..."
+          placeholder="Paste SNQOL-probe.txt contents here, or click Load Sample Probe in the top bar..."
           className="flex-1 min-h-[220px] w-full resize-none bg-[#0B1120] border border-slate-800 rounded-md p-3 font-mono-num text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-sky-500 leading-relaxed"
         />
       </section>
@@ -124,7 +124,7 @@ export function ProbeInspectorView({
           <div className="max-w-lg mx-auto my-12 bg-[#0F172A] border border-slate-800 rounded-lg p-6 text-center space-y-3">
             <h2 className="text-base font-semibold text-slate-100">No Probe Loaded</h2>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Load a <span className="font-mono-num text-slate-200">VXNQRQoL-probe.txt</span> file
+              Load a <span className="font-mono-num text-slate-200">SNQOL-probe.txt</span> file
               captured from the C++20 overlay to verify{' '}
               <span className="font-mono-num text-slate-200">SaveSystem</span>,{' '}
               <span className="font-mono-num text-slate-200">TrackedCtrl</span>,{' '}

@@ -224,7 +224,7 @@ void DrawMenuHiddenNotice(ImDrawList* dl, const GameState& gs, const Config& cfg
 
     const char* modeTag = gs.inMapScreen ? "MAP" : "MENU";
     char buf[96];
-    std::snprintf(buf, sizeof(buf), "VXNQR · HUD PAUSED (%s) · %s BOARD", modeTag,
+    std::snprintf(buf, sizeof(buf), "SNQOL · HUD PAUSED (%s) · %s BOARD", modeTag,
                   FormatVirtualKeyName(cfg.hotkeyToggleBoard).c_str());
     const ImVec2 ts = fSmall->CalcTextSizeA(sz, 360.0f * s, 0.0f, buf);
     const float pw = ts.x + 18.0f * s;

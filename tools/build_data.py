@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the VXNQR QoL dataset from maprunner.info and the installed game.
+"""Build the SNQOL QoL dataset from maprunner.info and the installed game.
 
 Outputs (relative to the project root):
   data/levels/<level_id>.json   map bounds, zones, tasks/contests
@@ -41,7 +41,7 @@ BASE = "https://cdn2.maprunner.info"
 VER = "20.3.0"
 HEADERS = {
     "Referer": "https://3d.maprunner.info/",
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) VXNQR-QoL-data/1.0",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SNQOL-QoL-data/1.0",
 }
 XOR_KEY = b"UI_TUNING_RELIANT_NAME"
 

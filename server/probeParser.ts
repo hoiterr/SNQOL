@@ -285,7 +285,7 @@ export function parseProbeText(raw: string): ParsedProbeReport {
   };
 }
 
-export const SAMPLE_PROBE_TEXT = `VXNQRQoL Memory Probe Dump
+export const SAMPLE_PROBE_TEXT = `SNQOL Memory Probe Dump
 Timestamp: 2026-04-12 21:44:18 UTC
 Build: SnowRunner Steam 1465360 (26218478)
 Level: level_us_01_01

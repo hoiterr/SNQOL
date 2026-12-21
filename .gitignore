@@ -14,13 +14,13 @@ __pycache__/
 # Runtime output
 *.log
 *.dmp
-VXNQRQoL-capture.png
-VXNQRQoL-probe.txt
+SNQOL-capture.png
+SNQOL-probe.txt
 horizon_preview.png
 
 # Web companion build artifacts
 /node_modules/
 /.playwright-cli/
 
-# Mod binaries are tracked: dist/VXNQRQoL.asi and dist/dinput8.dll.
+# Mod binaries are tracked: dist/SNQOL.asi and dist/dinput8.dll.
 

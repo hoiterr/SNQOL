@@ -449,7 +449,7 @@ DWORD WINAPI InitThread(LPVOID self) {
     try {
         g_modDir = ModuleDir(static_cast<HMODULE>(self));
         LogInit(g_modDir);
-        Log("=== VXNQR SnowRunner QoL ===");
+        Log("=== SNQOL SnowRunner QoL ===");
         Log("module dir: %s", Narrow(g_modDir).c_str());
 
         Config initialCfg = LoadConfig(g_modDir);

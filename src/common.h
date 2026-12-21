@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// VXNQR SnowRunner QoL mod - Win32 paths, logging, config, SHA-256, safe reads.
+// SNQOL SnowRunner QoL mod - Win32 paths, logging, config, SHA-256, safe reads.
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN

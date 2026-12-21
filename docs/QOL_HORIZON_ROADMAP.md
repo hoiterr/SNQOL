@@ -1,6 +1,6 @@
 # SnowRunner QoL — Full-Project Audit & Horizon Roadmap
 
-This document captures a full-stack review of **VXNQR SnowRunner QoL** across **runtime efficiency**, **gameplay/UI ergonomics**, **new SnowRunner features**, and the **Horizon Phase 1 foundation** (`tools/build_roads.py`, `src/road_graph.*`, `src/progression.*`, `data/roads/`) built to unlock road-following navigation, tactical map zoom, and clear mission progression without conflicting with concurrent HUD/routing work.
+This document captures a full-stack review of **SNQOL SnowRunner QoL** across **runtime efficiency**, **gameplay/UI ergonomics**, **new SnowRunner features**, and the **Horizon Phase 1 foundation** (`tools/build_roads.py`, `src/road_graph.*`, `src/progression.*`, `data/roads/`) built to unlock road-following navigation, tactical map zoom, and clear mission progression without conflicting with concurrent HUD/routing work.
 
 ---
 
@@ -93,7 +93,7 @@ This document captures a full-stack review of **VXNQR SnowRunner QoL** across **
 
 ## 5. Turnkey Integration Plan (After Concurrent HUD/Routing Audit Completes)
 
-1. **`build.sh`**: Append `src/road_graph.cpp src/progression.cpp` to `VXNQRQoL.asi` sources.
+1. **`build.sh`**: Append `src/road_graph.cpp src/progression.cpp` to `SNQOL.asi` sources.
 2. **`DataManager` (`src/data.*`)**: Load `data/roads/<level>.rnav` into `LevelData::roadGrid` and `data/roads/trucks.json` into `DataManager::worldVehicles_`; add `D3D11_RESOURCE_MISC_GENERATE_MIPS` for crisp zoomed-out minimap rendering.
 3. **`BuildMapLogistics` (`src/logistics.cpp`)**:
    - Replace Euclidean `Dist2D` warehouse/route-corridor/TSP leg costs with `roadCache.GetOrCompute(level.roadGrid, ..., &save.finished)` `roadMeters` + `EvalPolylineProximity`.

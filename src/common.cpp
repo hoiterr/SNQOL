@@ -32,7 +32,7 @@ std::string Lower(std::string s) {
 
 void LogInit(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(g_logMutex);
-    g_logPath = PathJoin(dir, L"VXNQRQoL.log");
+    g_logPath = PathJoin(dir, L"SNQOL.log");
     g_logFile.open(std::filesystem::path(g_logPath), std::ios::out | std::ios::app);
 }
 
@@ -141,7 +141,7 @@ float ParseFloat(const std::string& s, float fallback) {
 namespace {
 
 std::filesystem::path ConfigPath(const std::wstring& dir) {
-    return std::filesystem::path(PathJoin(dir, L"VXNQRQoL.ini"));
+    return std::filesystem::path(PathJoin(dir, L"SNQOL.ini"));
 }
 
 }  // namespace

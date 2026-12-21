@@ -1188,7 +1188,7 @@ BoardPageResult DrawLegendKeysTab(ImDrawList* dl, const BoardMetrics& bm, const 
          "Toggle Minimap / Co-Driver & Cargo HUD", theme.textPrimary},
         {FormatVirtualKeyName(cfg.hotkeyToggleBoard) + " · " + prevTabK + "/" + nextTabK,
          "Dispatch Board · Switch Tabs (Esc closes)", theme.amber},
-        {FormatVirtualKeyName(cfg.hotkeyReload), "Reload VXNQRQoL.ini Live", theme.emerald},
+        {FormatVirtualKeyName(cfg.hotkeyReload), "Reload SNQOL.ini Live", theme.emerald},
     };
     const BoundKeyRow kRouteKeys[] = {
         {FormatAltChordName(cfg.hotkeyCycleRouteMode),

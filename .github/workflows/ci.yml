@@ -71,7 +71,7 @@ jobs:
 
       - name: Verify zero non-Windows DLL imports
         run: |
-          for bin in dist/VXNQRQoL.asi dist/dinput8.dll; do
+          for bin in dist/SNQOL.asi dist/dinput8.dll; do
             echo "== Imports for $bin =="
             x86_64-w64-mingw32-objdump -p "$bin" | grep "DLL Name"
             if x86_64-w64-mingw32-objdump -p "$bin" | grep -iE "DLL Name:.*(winpthread|libstdc\+\+|libgcc)"; then

@@ -690,7 +690,7 @@ void TestFitTextCache() {
 }
 
 void TestHudLayoutPlanKeepouts() {
-    // 1. Exact VXNQRQoL-capture.png reproduction: 1080p, hudScale=1.05, Bottom-Right Full-Map,
+    // 1. Exact SNQOL-capture.png reproduction: 1080p, hudScale=1.05, Bottom-Right Full-Map,
     //    active tracked objective -> speed plate above full-map must clear native top-right text!
     {
         Config cfg{};
