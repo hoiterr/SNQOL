@@ -86,6 +86,7 @@ struct H3Fixture {
         b0.deliveries = {{level.id, "H3_MILL", "CargoMetalPlanks", beams}};
         beamsQuest.stages = {b0};
         level.quests = {planksQuest, beamsQuest};
+        level.questIndex.clear();
         level.questIndex[planksQuest.id] = 0;
         level.questIndex[beamsQuest.id] = 1;
 
@@ -213,6 +214,7 @@ struct M3Fixture {
         target.stages = {t0, t1};
 
         level.quests = {unlock, target};
+        level.questIndex.clear();
         level.questIndex[unlock.id] = 0;
         level.questIndex[target.id] = 1;
 
@@ -938,6 +940,7 @@ LevelInfo StagingLevel() {
     s0.deliveries = {{lvl.id, "ST_DROP", "CargoWoodenPlanks", 2}};
     q.stages = {s0};
     lvl.quests = {q};
+    lvl.questIndex.clear();
     lvl.questIndex[q.id] = 0;
     return lvl;
 }
@@ -1134,6 +1137,7 @@ void TestStagingArrival(StringTable& st) {
     s1.deliveries = {{lvl.id, "Z1", "CargoWoodenPlanks", 1}};
     q.stages = {s0, s1};
     lvl.quests = {q};
+    lvl.questIndex.clear();
     lvl.questIndex[q.id] = 0;
 
     SaveState sv;
@@ -1542,6 +1546,7 @@ void TestSecondPickupChoice(StringTable& st) {
     qbs.deliveries = {{lvl.id, "DROP_MILL", "CargoMetalPlanks", 2}};
     qb.stages = {qbs};
     lvl.quests = {qp, qb};
+    lvl.questIndex.clear();
     lvl.questIndex[qp.id] = 0;
     lvl.questIndex[qb.id] = 1;
     GameState gs;
@@ -1705,6 +1710,7 @@ void TestRoadDistances(StringTable& st) {
         qs.deliveries = {{br.id, "BR_DROP", "CargoWoodenPlanks", 1}};
         q.stages = {qs};
         br.quests = {q};
+        br.questIndex.clear();
         br.questIndex[q.id] = 0;
         GameState gs;
         gs.valid = true;
@@ -1862,6 +1868,7 @@ void TestConstraints(StringTable& st) {
         sb.deliveries = {{lvl.id, "SEL_DROP", "CargoWoodenPlanks", 2}};
         qb.stages = {sb};
         lvl.quests = {qa, qb};
+        lvl.questIndex.clear();
         lvl.questIndex[qa.id] = 0;
         lvl.questIndex[qb.id] = 1;
         GameState gs;
@@ -2212,6 +2219,7 @@ void TestRandomizedOracle(StringTable& st) {
                  avail[static_cast<size_t>(d.cargoIdx)], d.count});
         }
         lvl.quests = quests;
+        lvl.questIndex.clear();
         for (int q = 0; q < numQuests; ++q) {
             lvl.questIndex[lvl.quests[static_cast<size_t>(q)].id] = q;
         }
