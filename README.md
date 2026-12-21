@@ -2,20 +2,20 @@
 
 # SNQOL — SnowRunner Quality of Life
 
-**A save-safe in-game HUD, multi-stop cargo co-pilot, and 66-map tactical route planner for SnowRunner.**
+**A save-safe in-game HUD, rotating terrain minimap, and multi-stop cargo co-pilot for SnowRunner.**
 
 [![Platform](https://img.shields.io/badge/SnowRunner-PC%20%2F%20Steam%20%26%20Proton-1e293b?style=flat-square&logo=steam&logoColor=38bdf8)](#quick-install)
 [![Save Safe](https://img.shields.io/badge/Memory%20Writes-Zero%20(Read--Only)-14532d?style=flat-square&labelColor=0f172a)](#highlights)
-[![Maps](https://img.shields.io/badge/Maps%20Included-66%20Levels-0c4a6e?style=flat-square&labelColor=0f172a)](#companion-web-tactical-planner)
+[![Maps](https://img.shields.io/badge/Maps%20Included-66%20Levels-0c4a6e?style=flat-square&labelColor=0f172a)](#highlights)
 [![Controls](https://img.shields.io/badge/Controls-100%25%20Keyboard%20%26%20Gamepad-78350f?style=flat-square&labelColor=0f172a)](#controls)
 
-[Features](#highlights) · [Screenshots](#in-game-showcase) · [Web Planner](#companion-web-tactical-planner) · [Quick Install](#quick-install) · [Controls](#controls) · [Build & Technical Docs](#technical--developer-notes)
+[Features](#highlights) · [Screenshots](#in-game-showcase) · [Quick Install](#quick-install) · [Controls](#controls) · [Build & Technical Docs](#technical--developer-notes)
 
 <br />
 
 <img src="docs/screenshots/hud-driving.jpg" alt="SNQOL in-game driving HUD over Pedro Bay, Alaska showing the rotating terrain minimap, hazard warnings, top compass bar, and bottom cargo bay" width="100%" />
 
-<sub><em>In-game Driving HUD on Pedro Bay, Alaska — rotating terrain minimap with route guidance &amp; hazard pins, live tilt &amp; fuel-range gauges, top compass bar, and active cargo bay.</em></sub>
+<sub><em>In-game Driving HUD on Pedro Bay, Alaska — rotating terrain minimap with road-following route &amp; hazard pins, live tilt &amp; fuel-range gauges, top compass bar, and active cargo bay.</em></sub>
 
 </div>
 
@@ -23,7 +23,7 @@
 
 ## Highlights
 
-SNQOL eliminates menu-hopping and wasted trips without changing how SnowRunner plays. It runs as a lightweight read-only overlay—**no save edits, no `.pak` modifications, and zero game-memory writes.**
+SNQOL eliminates menu-hopping and wasted trips without changing how SnowRunner plays. It runs as a lightweight read-only DirectX 11 overlay—**no save edits, no `.pak` modifications, and zero game-memory writes.**
 
 <table>
   <tr>
@@ -52,53 +52,27 @@ SNQOL eliminates menu-hopping and wasted trips without changing how SnowRunner p
 
 ## In-Game Showcase
 
+<p align="center">
+  <img src="docs/screenshots/hud-stopped-dispatch.jpg" alt="Stopped En-Route Dispatch drawer showing along-the-way job suggestions and next route stops" width="100%" />
+  <br />
+  <strong>En-Route Dispatch Drawer (Auto-Opens When Parked)</strong><br />
+  <sub>Bundle nearby &amp; along-the-way jobs with <code>Alt+1</code>–<code>Alt+4</code> and preview upcoming multi-stop legs without leaving the road.</sub>
+</p>
+
+<br />
+
 <table>
   <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/hud-stopped-dispatch.jpg" alt="Stopped En-Route Dispatch drawer showing along-the-way job suggestions and next route stops" width="100%" />
-      <p align="center"><strong>En-Route Dispatch Drawer (Auto-Opens When Parked)</strong><br /><sub>Bundle nearby &amp; along-the-way jobs with <code>Alt+1</code>–<code>Alt+4</code> and preview upcoming stops at a glance.</sub></p>
-    </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/dispatch-board-cargo.jpg" alt="F12 Dispatch Board Route and Cargo tab showing regional supply sources and prioritized open jobs" width="100%" />
       <p align="center"><strong>Dispatch Board — Route &amp; Cargo Grid (<code>F12</code>)</strong><br /><sub>Total map demand, local vs. sibling-map supply hubs, suggested loads, and bridge/unlock priority tags.</sub></p>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <img src="docs/screenshots/dispatch-board-missions.jpg" alt="F12 Dispatch Board Missions tab showing in-progress, ready, at-giver, and locked missions" width="100%" />
       <p align="center"><strong>Dispatch Board — Mission Progression Lifecycle</strong><br /><sub>Instantly see what is active, ready from the menu, waiting at a task giver, or locked—and how many jobs each quest unlocks.</sub></p>
     </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/web-tactical-map.png" alt="Companion Web Tactical Map showing Black River road-following A* route detouring around Wooden Bridge" width="100%" />
-      <p align="center"><strong>Companion Web Tactical Map &amp; Route Planner</strong><br /><sub>Explore all 66 maps in your browser with road-following A* routes, bridge-blocker toggles, and cargo zone lookup.</sub></p>
-    </td>
   </tr>
 </table>
-
----
-
-## Companion Web Tactical Planner
-
-Plan complex multi-map hauls on a second monitor or before launching the game. The bundled web app uses the exact same `.rnav` road network and mission dataset as the in-game mod:
-
-- **Road-Following A\* Routing**: Click any two points or zones to compute true road routes, automatically detouring around unbuilt bridges and roadblocks until you mark them built.
-- **Parallel Mission Planning**: Filter contracts, tasks, and infrastructure repairs, check slot counts and prerequisites, and jump straight to any task giver on the map.
-- **Live Probe Inspector**: Paste or open an in-game `F6` diagnostic dump to inspect live truck position, packed/loose cargo, and bridge states on the map.
-
-<details>
-<summary><strong>Preview the Missions &amp; Parallel Operations view &amp; launch instructions</strong></summary>
-
-<br />
-
-<img src="docs/screenshots/web-missions.png" alt="Web Tactical Inspector Missions and Parallel Operations table for Black River" width="100%" />
-
-```bash
-npm install
-npm run dev
-# Open http://localhost:3000
-```
-
-</details>
 
 ---
 
@@ -202,7 +176,6 @@ python3 tools/build_data.py --jobs 8
 <summary><strong>Architecture, Memory Mappings &amp; Provenance</strong></summary>
 
 - **Core C++20 Mod (`src/`)**: Modular ImGui DX11 overlay (`src/ui/*.cpp`, `src/ui_theme.*`, `src/board_nav.*`), binary `.rnav` A\* road router (`src/road_graph.*`), spatial multi-stop logistics &amp; horizon planner (`src/logistics/*.cpp`, `src/progression.*`, `src/copilot_advisors.*`), declarative 90-field INI schema (`src/config_schema.*`), and read-only SSL/Havok telemetry (`src/game.*`, `src/game/ssl_schema.*`, `src/game/sig_scan.*`).
-- **Companion Web App (`web/`, `server/`, `server.ts`)**: React + TypeScript + Express tactical map inspector sharing the exact `data/` JSON/PNG/RNAV assets.
 - **Memory &amp; SSL Documentation**: Full verified RVAs, SSL container layouts, and class schemas live in [`docs/MEMORY_MAPPINGS.md`](docs/MEMORY_MAPPINGS.md).
 - **Data Provenance**: Map imagery, zones, tasks, and contracts sourced from `maprunner.info` CDN (`20.3.0`); localized English cargo, zone, and quest names extracted from SnowRunner's `strings_english.str` (`data/strings.json`, user-editable map names in `data/names.json`).
 

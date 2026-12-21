@@ -18,9 +18,5 @@ SNQOL-capture.png
 SNQOL-probe.txt
 horizon_preview.png
 
-# Web companion build artifacts
-/node_modules/
-/.playwright-cli/
-
 # Mod binaries are tracked: dist/SNQOL.asi and dist/dinput8.dll.
 
